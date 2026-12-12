@@ -167,13 +167,13 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   if (fmt == mtl_format_ && type == texture_type_ && level_start == 0 && level_count == desc_.MipLevels &&
       slice_start == 0 && slice_count == array_size())
     return resource_id_;
-  uint32_t key[6] = {fmt, type, level_start, level_count, slice_start, slice_count};
+  ViewKey vk = {{fmt, type, level_start, level_count, slice_start, slice_count}};
   std::lock_guard<std::mutex> g(views_lock_);
-  for (auto &v : views_) {
-    if (!memcmp(v.key, key, sizeof(key)) && (!need_object || v.is_object)) {
-      last_view_ = v.handle;
-      return v.id;
-    }
+  const auto &lookup = need_object ? views_obj_map_ : views_map_;
+  if (auto it = lookup.find(vk); it != lookup.end()) {
+    const View &v = views_[it->second];
+    last_view_ = v.handle;
+    return v.id;
   }
   d3dmtl_texture_view_create a = {};
   a.device = device()->handle();
@@ -187,11 +187,14 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
   a.view = need_object ? D3DMTL_TEX_VIEW_NEED_OBJECT : 0;
   if (backend_call(D3DMTL_CALL_TEXTURE_VIEW_CREATE, &a) != D3DMTL_OK) return 0;
   View v;
-  memcpy(v.key, key, sizeof(key));
+  memcpy(v.key, vk.k, sizeof(vk.k));
   v.handle = a.view;
   v.id = a.resource_id;
   v.is_object = need_object || ((a.view & 1ull) == 0);
+  const size_t idx = views_.size();
   views_.push_back(v);
+  views_map_[vk] = idx;
+  if (v.is_object) views_obj_map_[vk] = idx;
   last_view_ = v.handle;
   return v.id;
 }
@@ -199,20 +202,24 @@ uint64_t Resource::view_id(uint32_t fmt, uint32_t type, uint32_t level_start, ui
 d3dmtl_handle Resource::view_handle(uint32_t fmt, uint32_t type, uint32_t level, uint32_t slice) {
   if (!view_id(fmt, type, level, 1, slice, 1, true)) return 0;
   std::lock_guard<std::mutex> g(views_lock_);
-  uint32_t key[6] = {fmt, type, level, 1, slice, 1};
-  for (auto &v : views_)
-    if (!memcmp(v.key, key, sizeof(key)) && v.is_object) return v.handle;
+  ViewKey vk = {{fmt, type, level, 1, slice, 1}};
+  if (auto it = views_obj_map_.find(vk); it != views_obj_map_.end())
+    return views_[it->second].handle;
   return 0;
 }
 
 bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t count, bool writable, uint64_t *id,
                           uint32_t *elem_off, bool rgb32) {
   // Cached like texture views; the key marks buffer views with type 0xffffffff.
-  uint32_t key[6] = {fmt, 0xffffffffu, (uint32_t)first, (uint32_t)(first >> 32), count,
-                     (uint32_t)writable | (rgb32 ? 2u : 0u)};
+  ViewKey vk = {{fmt, 0xffffffffu, (uint32_t)first, (uint32_t)(first >> 32), count,
+                 (uint32_t)writable | (rgb32 ? 2u : 0u)}};
   std::lock_guard<std::mutex> g(views_lock_);
-  for (auto &v : views_)
-    if (!memcmp(v.key, key, sizeof(key))) { *id = v.id; *elem_off = v.elem_off; return true; }
+  if (auto it = views_map_.find(vk); it != views_map_.end()) {
+    const View &v = views_[it->second];
+    *id = v.id;
+    *elem_off = v.elem_off;
+    return true;
+  }
   d3dmtl_buffer_view_create a = {};
   a.device = device()->handle();
   a.buffer = handle_;
@@ -224,11 +231,13 @@ bool Resource::typed_view(uint32_t fmt, uint32_t esize, uint64_t first, uint32_t
   a.flags = rgb32 ? D3DMTL_BUF_VIEW_RGB32 : 0u;
   if (backend_call(D3DMTL_CALL_BUFFER_VIEW_CREATE, &a) != D3DMTL_OK) return false;
   View v;
-  memcpy(v.key, key, sizeof(key));
+  memcpy(v.key, vk.k, sizeof(vk.k));
   v.handle = a.view;
   v.id = a.resource_id;
   v.elem_off = a.element_offset;
+  const size_t idx = views_.size();
   views_.push_back(v);
+  views_map_.emplace(vk, idx);
   *id = v.id;
   *elem_off = v.elem_off;
   return true;

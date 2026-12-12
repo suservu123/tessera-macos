@@ -23,7 +23,7 @@ DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
 DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS  := $(wildcard include/*.h src/common/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
 
-all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_nanite_batch $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_rt_remap $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv $(B)/m4_p2_checks $(B)/m4_hairworks $(B)/m4_port_upgrades $(B)/m4_sr_tier d3d11
+all: $(B)/libd3d12mtl.dylib $(B)/m1a_clear_readback $(B)/m1_triangle $(B)/m2_compute $(B)/m2_texture $(B)/m2_mesh $(B)/m3_compat $(B)/m3_indirect $(B)/m3_formats $(B)/m3_null $(B)/m4_gs $(B)/m4_clears $(B)/m4_atomic64 $(B)/m4_waveappend $(B)/m4_listmerge $(B)/m4_heapalias $(B)/m4_asyncpso $(B)/m4_uavcounter $(B)/m4_bindless $(B)/m4_listmerge_render $(B)/m4_missinginput $(B)/m4_culldist $(B)/m4_resolve $(B)/m4_queuewait $(B)/m4_nanite_batch $(B)/m4_queries $(B)/m4_atomic64ps $(B)/m4_atomic64hsr $(B)/m4_native16 $(B)/m4_latevertex $(B)/m4_latetex $(B)/m4_logicop $(B)/m4_dualsrc $(B)/m4_tess $(B)/m4_passbarrier $(B)/m4_rt_remap $(B)/m4_wavebin $(B)/m4_recordindex $(B)/m4_vsmraster $(B)/m4_meshshader $(B)/m4_enhanced_barriers $(B)/m4_stagebarrier $(B)/m4_tiled_resources $(B)/m4_raytracing $(B)/m4_denoiser $(B)/m4_dxm_fg $(B)/m4_vrs_pred $(B)/m4_constdiv $(B)/m4_p2_checks $(B)/m4_hairworks $(B)/m4_port_upgrades $(B)/m4_sr_tier $(B)/m4_rootsig_remap $(B)/m4_dmc5_opts d3d11
 
 $(B)/obj/%.o: src/frontend/%.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
@@ -170,6 +170,7 @@ test: all
 	MTL_DEBUG_LAYER=1 D3D12MTL_GS_COLLAPSE=0 $(B)/m4_gs
 	MTL_DEBUG_LAYER=1 $(B)/m4_clears
 	MTL_DEBUG_LAYER=1 D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_atomic64
+	MTL_DEBUG_LAYER=1 D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1 D3D12MTL_A64_SW_XCHG=0 D3D12MTL_DXCOMPILER_PATH=$(B)/dxc/lib/libdxcompiler.dylib $(B)/m4_atomic64
 	MTL_DEBUG_LAYER=1 $(B)/m4_waveappend
 	MTL_DEBUG_LAYER=1 $(B)/m4_wavebin
 	MTL_DEBUG_LAYER=1 $(B)/m4_recordindex
@@ -225,6 +226,8 @@ test: all
 	MTL_DEBUG_LAYER=1 D3D12MTL_VIEW_POOL=0 $(B)/m4_port_upgrades
 	MTL_DEBUG_LAYER=1 D3D12MTL_MFX_M3_BRIDGE=1 $(B)/m4_port_upgrades
 	MTL_DEBUG_LAYER=1 $(B)/m4_sr_tier
+	MTL_DEBUG_LAYER=1 $(B)/m4_rootsig_remap
+	MTL_DEBUG_LAYER=1 $(B)/m4_dmc5_opts
 	$(MAKE) -f d3d11.mk test
 	@if [ -f "$(HOME)/projects/protium-release/runtime-d3d12mtl/lib/external/libvulkan.1.dylib" ]; then $(MAKE) -f vulkan.mk test; fi
 

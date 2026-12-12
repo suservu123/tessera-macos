@@ -477,7 +477,7 @@ struct Queue {
   id<MTLFence> late_fence; // D3D12MTL_LATE_VERTEX: updated after a render pass's vertex stage
   QueueMutex lock;
   // ExecuteIndirect pre-pass: its own pipeline and argument table (index 0 = parameters).
-  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_mesh, write_immediate, resolve_queries, resolve_queries_batch;
+  id<MTLComputePipelineState> ei_prepare, ei_prepare_batch, ei_prepare_batch_flat, ei_mesh, write_immediate, resolve_queries, resolve_queries_batch;
   id<MTLComputePipelineState> eval_predication;
   id<MTLComputePipelineState> rt_write_header, rt_convert_instances; // acceleration structure helpers
   std::atomic<bool> sparse_dirty{false}; // tile mappings changed since an encoder last waited for them
@@ -768,7 +768,8 @@ void flush_batched_cbs(Queue *q);
 bool trace_sync();
 bool atomic64_emulation(); // dxil_patch.cpp: D3D12MTL_ATOMIC64_EMU=1
 bool a64_rov();            // D3D12MTL_A64_ROV (default 0, opt-in): pixel shaders use rasterizer-ordered raw buffer
-bool a64_v2();             // D3D12MTL_A64_V2 (default 0, opt-in): branch after depth max + stale-winner re-check
+bool a64_v2();             // D3D12MTL_A64_V2 (default 1): branch after depth max + stale-winner re-check
+bool a64_sw_xchg();        // D3D12MTL_A64_SW_XCHG (default 1, =0 for A64_V2): compute single-branch if (vh > oh) atomicExchange(lo, vl)
 bool a64_compact();        // D3D12MTL_A64_COMPACT (default 1 unless D3D12MTL_A64_PITCH is set): staggered compact pitch
 bool a64_hsr();            // D3D12MTL_A64_HSR (default 1, live): memoryless Depth32Float HSR for SV_Position.z PS
 bool a64_hsr_masked();     // D3D12MTL_A64_HSR_MASKED (default 1): early-Z-test + late-Z-write for masked discard PS

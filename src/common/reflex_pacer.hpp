@@ -107,22 +107,29 @@ struct ReflexPacer {
     last_present_t_us = now_us;
 
     // Immediate backoff if pre-input sleep consumed almost all Present cushion (workload grew heavier).
+    // Cap counted sleep to the planned budget (next_sleep_us) so macOS timer-coalescing oversleep
+    // (+0.5..2.0 ms) can never inflate total_slack and ratchet sleep upward into a runaway latch.
     const uint64_t margin_us = safety_margin_us();
     const uint64_t low_backoff_us = low_hold_backoff_us();
     bool backed_off = false;
+    const uint64_t counted_slept = (next_sleep_us > 0) ? std::min(slept_us, next_sleep_us) : slept_us;
+    uint64_t total_slack = std::min<uint64_t>(kMaxSleepUs + margin_us, counted_slept + held_in_present_us);
     if (slept_us > 0 && held_in_present_us < low_backoff_us) {
       const uint64_t deficit = margin_us - held_in_present_us;
-      const uint64_t trimmed = (slept_us > deficit) ? (slept_us - deficit) : 0;
+      const uint64_t cut = (held_in_present_us == 0)
+                               ? std::max<uint64_t>(deficit, counted_slept / 4ull)
+                               : deficit;
+      const uint64_t trimmed = (counted_slept > cut) ? (counted_slept - cut) : 0ull;
       next_sleep_us = std::min(next_sleep_us, trimmed);
       const uint64_t cap_slack = trimmed + margin_us;
       for (int i = 0; i < count; ++i) {
         if (slack_ring[i] > cap_slack) slack_ring[i] = cap_slack;
       }
+      total_slack = std::min(total_slack, cap_slack);
       backoffs++;
       backed_off = true;
     }
 
-    const uint64_t total_slack = std::min<uint64_t>(kMaxSleepUs + margin_us, slept_us + held_in_present_us);
     slack_ring[head] = total_slack;
     head = (head + 1) & (kWin - 1);
     if (count < kWin) count++;

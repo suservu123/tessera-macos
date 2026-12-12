@@ -13,6 +13,9 @@
 //     is drawn at the start of the draw's pass (left green, rect blue, rest red).
 //  9. The same with the cleared target bound as the second render target of a pass whose draw writes
 //     only the first: the rect clear writes attachment 1 only.
+// 10. ClearRTV + ClearDSV followed by a disjoint CopyBufferRegion before Draw (and before
+//     CopyTextureRegion with no draw): deferred clears survive the buffer copy, fold cleanly into
+//     the draw pass, and still flush properly when followed only by CopyTextureRegion.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -313,6 +316,54 @@ int main() {
     h2->Release();
     other->Release();
     mpso->Release();
+  }
+
+  // 10. Deferred RTV/DSV clears kept across a disjoint CopyBufferRegion before Draw (and flushed before CopyTextureRegion).
+  {
+    ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ);
+    ID3D12Resource *gpu_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_STATE_COPY_DEST);
+    ID3D12Resource *buf_rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 64, D3D12_RESOURCE_STATE_COPY_DEST);
+    uint32_t *um = nullptr;
+    HR(up->Map(0, nullptr, (void **)&um));
+    for (uint32_t i = 0; i < 16; i++) um[i] = 0xC0010000u + i;
+    up->Unmap(0, nullptr);
+
+    g.begin();
+    g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
+    g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
+    g.list->CopyBufferRegion(gpu_buf, 0, up, 0, 64);
+    D3D12_RESOURCE_BARRIER bb = transition(gpu_buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g.list->ResourceBarrier(1, &bb);
+    g.list->CopyBufferRegion(buf_rb, 0, gpu_buf, 0, 64);
+    draw_left(dpso, true);
+    copy_out();
+    g.submit_and_wait();
+    read(4, 8, l);
+    read(28, 8, r);
+    CHECK(l[1] == 255 && l[0] == 0 && r[0] == 255 && r[2] == 0,
+          "clear + CopyBufferRegion + draw: left %u,%u,%u right %u,%u,%u (want green, red)", l[0], l[1], l[2], r[0], r[1], r[2]);
+    uint32_t *rm = nullptr;
+    HR(buf_rb->Map(0, nullptr, (void **)&rm));
+    for (uint32_t i = 0; i < 16; i++)
+      CHECK(rm[i] == 0xC0010000u + i, "clear + CopyBufferRegion payload[%u] = 0x%x (want 0x%x)", i, rm[i], 0xC0010000u + i);
+    buf_rb->Unmap(0, nullptr);
+
+    // No-draw path: ClearRTV -> disjoint CopyBufferRegion -> CopyTextureRegion must still flush the clear.
+    g.begin();
+    g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
+    bb = transition(gpu_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    g.list->ResourceBarrier(1, &bb);
+    g.list->CopyBufferRegion(gpu_buf, 0, up, 0, 64);
+    copy_out();
+    g.submit_and_wait();
+    read(4, 8, l);
+    read(28, 8, r);
+    CHECK(l[2] == 255 && l[0] == 0 && r[2] == 255 && r[0] == 0,
+          "clear + CopyBufferRegion + CopyTextureRegion: left %u,%u,%u right %u,%u,%u (want blue, blue)", l[0], l[1], l[2], r[0], r[1], r[2]);
+
+    buf_rb->Release();
+    gpu_buf->Release();
+    up->Release();
   }
 
   readback->Release();

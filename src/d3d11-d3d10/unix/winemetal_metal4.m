@@ -20,7 +20,9 @@
 #include "tessera_post.h"
 #include "../../common/metal4_safety.h"
 
-#define D3D11_M4_BUMP_SIZE (4u << 20)
+#define D3D11_M4_BUMP_INIT (256u << 10)
+#define D3D11_M4_BUMP_MAX (4u << 20)
+#define D3D11_M4_WARM_SLOTS 8
 #define D3D11_M4_ALL_BARRIER_STAGES MTLStageAll
 #define D3D11_M4_HAZARD_CAP 4096
 #define D3D11_M4_PENDING_CAP 256
@@ -32,6 +34,8 @@ extern MTLPixelFormat to_metal_pixel_format(enum WMTPixelFormat format);
 static _Atomic uint64_t g_stat_barriers, g_stat_all_barriers, g_stat_psos;
 static _Atomic uint64_t g_stat_live_roots, g_stat_evicted_roots, g_stat_pending_evicts, g_stat_transient_sets;
 static _Atomic uint64_t g_stat_live_cbs, g_stat_live_encoders;
+static _Atomic uint64_t g_stat_cb_res_commits, g_stat_cb_res_allocs, g_stat_client_res_skips, g_stat_global_res_commits;
+static _Atomic uint64_t g_prof_cbs, g_prof_slots_new, g_prof_bump_bytes, g_prof_commit_ns;
 
 void
 d3d11_m4_get_stats(uint64_t *queue_barriers, uint64_t *stage_all_barriers, uint64_t *m4_psos_compiled) {
@@ -57,6 +61,14 @@ d3d11_m4_get_residency_stats(uint64_t *live_roots, uint64_t *evicted_roots, uint
 }
 
 void
+d3d11_m4_get_client_residency_stats(uint64_t *cb_res_commits, uint64_t *client_res_skips) {
+  if (cb_res_commits)
+    *cb_res_commits = atomic_load_explicit(&g_stat_cb_res_commits, memory_order_relaxed);
+  if (client_res_skips)
+    *client_res_skips = atomic_load_explicit(&g_stat_client_res_skips, memory_order_relaxed);
+}
+
+void
 d3d11_m4_get_live_objects(uint64_t *live_cbs, uint64_t *live_encoders) {
   if (live_cbs)
     *live_cbs = atomic_load_explicit(&g_stat_live_cbs, memory_order_acquire);
@@ -71,24 +83,57 @@ d3d11_m4_reset_stats(void) {
   g_stat_psos = 0;
   g_stat_evicted_roots = 0;
   g_stat_transient_sets = 0;
+  atomic_store_explicit(&g_stat_cb_res_commits, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_stat_cb_res_allocs, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_stat_client_res_skips, 0, memory_order_relaxed);
+  atomic_store_explicit(&g_stat_global_res_commits, 0, memory_order_relaxed);
 }
 
 /* ------------------------------------------------------------------------------------------------------------- */
 /* per device state and residency                                                                                  */
 /* ------------------------------------------------------------------------------------------------------------- */
 
+#define D3D11_M4_EVICT_MAX_QUEUES 16
+
+typedef struct {
+  id<MTLAllocation> alloc; /* +1 retained until removed from residency & committed */
+  id queues[D3D11_M4_EVICT_MAX_QUEUES]; /* unretained D3D11M4Queue *, cleared in D3D11M4Queue dealloc */
+  uint64_t values[D3D11_M4_EVICT_MAX_QUEUES];
+  unsigned nq;
+} D3D11M4PendingEvict;
+
 @interface D3D11M4State : NSObject {
 @public
   id<MTLDevice> device;
   id<MTL4Compiler> compiler;
+  id<MTLResidencySet> residency;
   os_unfair_lock lock;
   id queues[64]; /* live queues of this device (not retained) */
   unsigned nqueues;
+  BOOL residency_dirty;
+  _Atomic uint32_t res_needs_work;
+  D3D11M4PendingEvict *pending_evicts;
+  size_t pending_evicts_n, pending_evicts_cap;
+  id *deferred_releases; /* +1 retained allocations awaiting post-commit release */
+  size_t deferred_releases_n, deferred_releases_cap;
 }
 @end
 
 @implementation D3D11M4State
 - (void)dealloc {
+  if (residency) {
+    for (size_t i = 0; i < pending_evicts_n; i++)
+      [residency removeAllocation:pending_evicts[i].alloc];
+    if (pending_evicts_n > 0 || residency_dirty)
+      [residency commit];
+  }
+  for (size_t i = 0; i < pending_evicts_n; i++)
+    [pending_evicts[i].alloc release];
+  free(pending_evicts);
+  for (size_t i = 0; i < deferred_releases_n; i++)
+    [deferred_releases[i] release];
+  free(deferred_releases);
+  [residency release];
   [compiler release];
   [device release];
   [super dealloc];
@@ -106,19 +151,22 @@ typedef struct {
   NSUInteger buf_len;      /* precomputed [buf length] if is_buffer */
   uint64_t tex_res_id;     /* precomputed [tex gpuResourceID] raw bits if is_texture */
   int32_t refs;            /* exact Wine-side client retain count (+ live child count for root) */
+  uint32_t client_res_refs;/* number of queue-attached client MTLResidencySets holding this root */
   uint8_t is_buffer;
   uint8_t is_texture;
+  uint8_t in_global_res;   /* 1 = in state->residency, 2 = memoryless (no residency needed), 0 = none */
 } D3D11M4RegEntry;
 
 typedef struct {
   BOOL found;
   const void *hazard_root;
-  id<MTLAllocation> residency_root; /* +1 retained ONLY when need_res_retain is YES */
+  id<MTLAllocation> residency_root; /* +1 retained ONLY when need_res_retain is YES and !client_resident */
   MTLGPUAddress gpu_addr;
   NSUInteger buf_len;
   uint64_t tex_res_id;
   uint8_t is_buffer;
   uint8_t is_texture;
+  uint8_t client_resident;
 } D3D11M4ResMeta;
 
 static inline uint64_t
@@ -137,6 +185,8 @@ u64_to_res_id(uint64_t u) {
 
 static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;
 static void d3d11_m4_forget_in_queue(id queue, const void *key);
+static BOOL d3d11_m4_queue_active_target(id queue, uint64_t *out_target);
+static uint64_t d3d11_m4_queue_signaled(id queue);
 static NSMapTable *g_states; /* device -> D3D11M4State */
 static D3D11M4RegEntry *g_reg_tab;
 static size_t g_reg_cap, g_reg_count, g_reg_used;
@@ -230,9 +280,226 @@ reg_erase_locked(D3D11M4RegEntry *e) {
   e->buf_len = 0;
   e->tex_res_id = 0;
   e->refs = 0;
+  e->client_res_refs = 0;
   e->is_buffer = 0;
   e->is_texture = 0;
   g_reg_count--;
+}
+
+/* opaque pointer hash set for client-managed MTLResidencySet membership (never retains/messages Metal objects) */
+#define D3D11_M4_PTR_TOMB ((void *)(uintptr_t)1)
+typedef struct {
+  void **keys;
+  size_t cap, count, used;
+} D3D11M4PtrSet;
+
+static void
+ptrset_rehash(D3D11M4PtrSet *ps, size_t new_cap) {
+  void **nt = calloc(new_cap, sizeof(void *));
+  if (!nt)
+    return;
+  size_t mask = new_cap - 1;
+  size_t cnt = 0;
+  for (size_t i = 0; i < ps->cap; i++) {
+    void *k = ps->keys[i];
+    if (!k || k == D3D11_M4_PTR_TOMB)
+      continue;
+    size_t idx = reg_hash(k) & mask;
+    while (nt[idx])
+      idx = (idx + 1) & mask;
+    nt[idx] = k;
+    cnt++;
+  }
+  free(ps->keys);
+  ps->keys = nt;
+  ps->cap = new_cap;
+  ps->count = cnt;
+  ps->used = cnt;
+}
+
+static BOOL
+ptrset_insert(D3D11M4PtrSet *ps, void *key) {
+  if (!key || key == D3D11_M4_PTR_TOMB)
+    return NO;
+  if (!ps->keys)
+    ptrset_rehash(ps, 256);
+  else if (ps->used * 5 >= ps->cap * 3)
+    ptrset_rehash(ps, ps->count * 3 >= ps->cap ? ps->cap * 2 : ps->cap);
+  size_t mask = ps->cap - 1;
+  size_t idx = reg_hash(key) & mask;
+  size_t first_tomb = ~(size_t)0;
+  for (size_t n = 0; n < ps->cap; n++, idx = (idx + 1) & mask) {
+    void *k = ps->keys[idx];
+    if (k == key)
+      return NO;
+    if (k == D3D11_M4_PTR_TOMB) {
+      if (first_tomb == ~(size_t)0)
+        first_tomb = idx;
+      continue;
+    }
+    if (!k) {
+      size_t dst = first_tomb != ~(size_t)0 ? first_tomb : idx;
+      if (first_tomb == ~(size_t)0)
+        ps->used++;
+      ps->count++;
+      ps->keys[dst] = key;
+      return YES;
+    }
+  }
+  return NO;
+}
+
+static BOOL
+ptrset_remove(D3D11M4PtrSet *ps, void *key) {
+  if (!ps->keys || !ps->count || !key || key == D3D11_M4_PTR_TOMB)
+    return NO;
+  size_t mask = ps->cap - 1;
+  size_t idx = reg_hash(key) & mask;
+  for (size_t n = 0; n < ps->cap; n++, idx = (idx + 1) & mask) {
+    void *k = ps->keys[idx];
+    if (k == key) {
+      ps->keys[idx] = D3D11_M4_PTR_TOMB;
+      ps->count--;
+      return YES;
+    }
+    if (!k)
+      return NO;
+  }
+  return NO;
+}
+
+static void
+ptrset_clear(D3D11M4PtrSet *ps) {
+  if (ps->keys && ps->used)
+    memset(ps->keys, 0, ps->cap * sizeof(void *));
+  ps->count = 0;
+  ps->used = 0;
+}
+
+static void
+ptrset_free(D3D11M4PtrSet *ps) {
+  free(ps->keys);
+  ps->keys = NULL;
+  ps->cap = ps->count = ps->used = 0;
+}
+
+typedef struct D3D11M4ClientResSet {
+  void *set_key; /* unretained id<MTLResidencySet> pointer */
+  BOOL on_queue;
+  D3D11M4PtrSet staged_add;
+  D3D11M4PtrSet committed;
+  struct D3D11M4ClientResSet *next;
+} D3D11M4ClientResSet;
+
+static D3D11M4ClientResSet *g_client_res_sets;
+
+static D3D11M4ClientResSet *
+client_res_set_find_locked(id set, BOOL create) {
+  if (!set)
+    return NULL;
+  for (D3D11M4ClientResSet *cs = g_client_res_sets; cs; cs = cs->next)
+    if (cs->set_key == (void *)set)
+      return cs;
+  if (!create)
+    return NULL;
+  D3D11M4ClientResSet *cs = calloc(1, sizeof(*cs));
+  if (!cs)
+    return NULL;
+  cs->set_key = (void *)set;
+  cs->next = g_client_res_sets;
+  g_client_res_sets = cs;
+  return cs;
+}
+
+static inline void
+client_res_bump_locked(void *alloc_key, int delta) {
+  D3D11M4RegEntry *e = reg_find_locked((id)alloc_key);
+  if (!e)
+    return;
+  if (e->parent)
+    e = reg_find_locked(e->parent);
+  if (!e)
+    return;
+  if (delta > 0)
+    e->client_res_refs += (uint32_t)delta;
+  else if (e->client_res_refs > 0)
+    e->client_res_refs--;
+}
+
+static void
+client_res_clear_set_locked(D3D11M4ClientResSet *cs) {
+  if (cs->on_queue && cs->committed.count) {
+    for (size_t i = 0; i < cs->committed.cap; i++) {
+      void *k = cs->committed.keys[i];
+      if (k && k != D3D11_M4_PTR_TOMB)
+        client_res_bump_locked(k, -1);
+    }
+  }
+  ptrset_clear(&cs->staged_add);
+  ptrset_clear(&cs->committed);
+}
+
+void
+d3d11_m4_residency_set_add(id set, const id *allocs, NSUInteger count) {
+  if (!set || !allocs || !count)
+    return;
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4ClientResSet *cs = client_res_set_find_locked(set, YES);
+  if (cs) {
+    for (NSUInteger i = 0; i < count; i++)
+      if (allocs[i])
+        ptrset_insert(&cs->staged_add, (void *)allocs[i]);
+  }
+  os_unfair_lock_unlock(&g_lock);
+}
+
+void
+d3d11_m4_residency_set_remove(id set, const id *allocs, NSUInteger count) {
+  if (!set || !allocs || !count)
+    return;
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4ClientResSet *cs = client_res_set_find_locked(set, NO);
+  if (cs) {
+    for (NSUInteger i = 0; i < count; i++) {
+      void *k = (void *)allocs[i];
+      if (!k)
+        continue;
+      ptrset_remove(&cs->staged_add, k);
+      if (ptrset_remove(&cs->committed, k) && cs->on_queue)
+        client_res_bump_locked(k, -1);
+    }
+  }
+  os_unfair_lock_unlock(&g_lock);
+}
+
+void
+d3d11_m4_residency_set_remove_all(id set) {
+  if (!set)
+    return;
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4ClientResSet *cs = client_res_set_find_locked(set, NO);
+  if (cs)
+    client_res_clear_set_locked(cs);
+  os_unfair_lock_unlock(&g_lock);
+}
+
+void
+d3d11_m4_residency_set_commit(id set) {
+  if (!set)
+    return;
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4ClientResSet *cs = client_res_set_find_locked(set, NO);
+  if (cs && cs->staged_add.count) {
+    for (size_t i = 0; i < cs->staged_add.cap; i++) {
+      void *k = cs->staged_add.keys[i];
+      if (!k || k == D3D11_M4_PTR_TOMB)
+        continue;
+      if (ptrset_insert(&cs->committed, k) && cs->on_queue)
+        client_res_bump_locked(k, +1);
+    }
+    ptrset_clear(&cs->staged_add);
+  }
+  os_unfair_lock_unlock(&g_lock);
 }
 
 static const void *
@@ -273,6 +540,13 @@ d3d11_m4_state(id<MTLDevice> device) {
     NSError *err = nil;
     s->compiler = [device newCompilerWithDescriptor:cd error:&err];
     [cd release];
+    MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
+    rd.initialCapacity = 1024;
+    err = nil;
+    s->residency = [device newResidencySetWithDescriptor:rd error:&err];
+    [rd release];
+    if (s->residency)
+      [s->residency commit];
     [g_states setObject:s forKey:(id)device];
     [s release];
   }
@@ -388,6 +662,11 @@ d3d11_m4_register(id<MTLDevice> device, id allocation) {
     is_tex = 1;
     trid = res_id_to_u64([(id<MTLTexture>)allocation gpuResourceID]);
   }
+  BOOL is_memoryless = [allocation conformsToProtocol:@protocol(MTLResource)] &&
+                       [(id<MTLResource>)allocation storageMode] == MTLStorageModeMemoryless;
+  uint8_t global_res_mode = is_memoryless ? 2u
+                          : (s->residency && [allocation conformsToProtocol:@protocol(MTLAllocation)]) ? 1u
+                                                                                                       : 0u;
   os_unfair_lock_lock(&g_lock);
   D3D11M4RegEntry *existing = reg_find_locked(allocation);
   BOOL already = existing != NULL;
@@ -401,13 +680,38 @@ d3d11_m4_register(id<MTLDevice> device, id allocation) {
       e->buf_len = blen;
       e->tex_res_id = trid;
       e->refs = 1;
+      e->client_res_refs = 0;
       e->is_buffer = is_buf;
       e->is_texture = is_tex;
+      e->in_global_res = global_res_mode;
+      /* Check if a queue-attached client residency set already committed this pointer before registration */
+      for (D3D11M4ClientResSet *cs = g_client_res_sets; cs; cs = cs->next) {
+        if (!cs->on_queue || !cs->committed.count)
+          continue;
+        size_t mask = cs->committed.cap - 1;
+        size_t idx = reg_hash((const void *)allocation) & mask;
+        for (size_t n = 0; n < cs->committed.cap; n++, idx = (idx + 1) & mask) {
+          void *k = cs->committed.keys[idx];
+          if (k == (void *)allocation) {
+            e->client_res_refs++;
+            break;
+          }
+          if (!k)
+            break;
+        }
+      }
     }
   }
   os_unfair_lock_unlock(&g_lock);
   if (already)
     return;
+  if (global_res_mode == 1u) {
+    os_unfair_lock_lock(&s->lock);
+    [s->residency addAllocation:(id<MTLAllocation>)allocation];
+    s->residency_dirty = YES;
+    atomic_store_explicit(&s->res_needs_work, 1u, memory_order_release);
+    os_unfair_lock_unlock(&s->lock);
+  }
   atomic_fetch_add_explicit(&g_stat_live_roots, 1, memory_order_relaxed);
 }
 
@@ -468,26 +772,132 @@ d3d11_m4_on_retain(id obj) {
   os_unfair_lock_unlock(&g_lock);
 }
 
+static void
+state_defer_release_locked(D3D11M4State *s, id obj_retained) {
+  if (!obj_retained)
+    return;
+  if (s->deferred_releases_n == s->deferred_releases_cap) {
+    size_t ncap = s->deferred_releases_cap ? s->deferred_releases_cap * 2 : 64;
+    id *na = realloc(s->deferred_releases, ncap * sizeof(*na));
+    if (!na) {
+      [obj_retained release];
+      return;
+    }
+    s->deferred_releases = na;
+    s->deferred_releases_cap = ncap;
+  }
+  s->deferred_releases[s->deferred_releases_n++] = obj_retained;
+}
+
+static void
+state_push_pending_evict_locked(D3D11M4State *s, const D3D11M4PendingEvict *pe) {
+  if (s->pending_evicts_n == s->pending_evicts_cap) {
+    size_t ncap = s->pending_evicts_cap ? s->pending_evicts_cap * 2 : 64;
+    D3D11M4PendingEvict *na = realloc(s->pending_evicts, ncap * sizeof(*na));
+    if (!na) {
+      [s->residency removeAllocation:pe->alloc];
+      s->residency_dirty = YES;
+      state_defer_release_locked(s, pe->alloc);
+      return;
+    }
+    s->pending_evicts = na;
+    s->pending_evicts_cap = ncap;
+  }
+  s->pending_evicts[s->pending_evicts_n++] = *pe;
+  atomic_fetch_add_explicit(&g_stat_pending_evicts, 1, memory_order_relaxed);
+}
+
+static void
+d3d11_m4_commit_global_residency(D3D11M4State *s) {
+  if (!s || !s->residency)
+    return;
+  if (__builtin_expect(atomic_load_explicit(&s->res_needs_work, memory_order_acquire) == 0, 1))
+    return;
+  id *to_release = NULL;
+  size_t to_release_n = 0;
+  os_unfair_lock_lock(&s->lock);
+  size_t i = 0;
+  while (i < s->pending_evicts_n) {
+    D3D11M4PendingEvict *pe = &s->pending_evicts[i];
+    BOOL done = YES;
+    for (unsigned k = 0; k < pe->nq; k++) {
+      if (pe->queues[k] && d3d11_m4_queue_signaled(pe->queues[k]) < pe->values[k]) {
+        done = NO;
+        break;
+      }
+    }
+    if (done) {
+      [s->residency removeAllocation:pe->alloc];
+      s->residency_dirty = YES;
+      state_defer_release_locked(s, pe->alloc); /* ownership transfer (+1 retained) */
+      s->pending_evicts[i] = s->pending_evicts[--s->pending_evicts_n];
+      atomic_fetch_sub_explicit(&g_stat_pending_evicts, 1, memory_order_relaxed);
+    } else {
+      i++;
+    }
+  }
+  if (s->residency_dirty) {
+    [s->residency commit];
+    s->residency_dirty = NO;
+    atomic_fetch_add_explicit(&g_stat_global_res_commits, 1, memory_order_relaxed);
+  }
+  if (s->deferred_releases_n > 0) {
+    to_release = s->deferred_releases;
+    to_release_n = s->deferred_releases_n;
+    s->deferred_releases = NULL;
+    s->deferred_releases_n = 0;
+    s->deferred_releases_cap = 0;
+  }
+  uint32_t still_work = (s->residency_dirty || s->pending_evicts_n > 0) ? 1u : 0u;
+  atomic_store_explicit(&s->res_needs_work, still_work, memory_order_release);
+  os_unfair_lock_unlock(&s->lock);
+  for (size_t j = 0; j < to_release_n; j++)
+    [to_release[j] release];
+  free(to_release);
+}
+
 void
 d3d11_m4_before_release(id obj) {
   if (!obj)
     return;
   D3D11M4State *s = nil;
   id evict_root = nil;
+  uint8_t evict_in_global_res = 0;
   os_unfair_lock_lock(&g_lock);
+  /* If a tracked client MTLResidencySet itself is being released, drop its membership counts */
+  for (D3D11M4ClientResSet **pp = &g_client_res_sets; *pp; pp = &(*pp)->next) {
+    if ((*pp)->set_key == (void *)obj) {
+      D3D11M4ClientResSet *dead = *pp;
+      *pp = dead->next;
+      client_res_clear_set_locked(dead);
+      ptrset_free(&dead->staged_add);
+      ptrset_free(&dead->committed);
+      free(dead);
+      break;
+    }
+  }
   D3D11M4RegEntry *e = reg_find_locked(obj);
   if (e && --e->refs <= 0) {
     s = e->state;
     id parent = e->parent;
+    uint8_t self_res = e->in_global_res;
     reg_erase_locked(e);
     if (parent) {
       D3D11M4RegEntry *pe = reg_find_locked(parent);
       if (pe && --pe->refs <= 0) {
+        evict_in_global_res = pe->in_global_res;
         reg_erase_locked(pe);
         evict_root = parent;
       }
     } else {
+      evict_in_global_res = self_res;
       evict_root = obj;
+    }
+    if (evict_root) {
+      for (D3D11M4ClientResSet *cs = g_client_res_sets; cs; cs = cs->next) {
+        ptrset_remove(&cs->staged_add, (void *)evict_root);
+        ptrset_remove(&cs->committed, (void *)evict_root);
+      }
     }
   }
   os_unfair_lock_unlock(&g_lock);
@@ -495,6 +905,27 @@ d3d11_m4_before_release(id obj) {
     os_unfair_lock_lock(&s->lock);
     for (unsigned i = 0; i < s->nqueues; i++)
       d3d11_m4_forget_in_queue(s->queues[i], (const void *)evict_root);
+    if (evict_in_global_res == 1u && s->residency) {
+      D3D11M4PendingEvict pe;
+      memset(&pe, 0, sizeof(pe));
+      for (unsigned i = 0; i < s->nqueues && pe.nq < D3D11_M4_EVICT_MAX_QUEUES; i++) {
+        uint64_t target = 0;
+        if (d3d11_m4_queue_active_target(s->queues[i], &target)) {
+          pe.queues[pe.nq] = s->queues[i];
+          pe.values[pe.nq] = target;
+          pe.nq++;
+        }
+      }
+      if (pe.nq == 0) {
+        [s->residency removeAllocation:(id<MTLAllocation>)evict_root];
+        s->residency_dirty = YES;
+        state_defer_release_locked(s, [evict_root retain]);
+      } else {
+        pe.alloc = (id<MTLAllocation>)[evict_root retain];
+        state_push_pending_evict_locked(s, &pe);
+      }
+      atomic_store_explicit(&s->res_needs_work, 1u, memory_order_release);
+    }
     os_unfair_lock_unlock(&s->lock);
     atomic_fetch_sub_explicit(&g_stat_live_roots, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&g_stat_evicted_roots, 1, memory_order_relaxed);
@@ -513,7 +944,9 @@ d3d11_m4_lookup_meta(id obj, BOOL need_res_retain, D3D11M4ResMeta *out) {
     out->tex_res_id = e->tex_res_id;
     out->is_buffer = e->is_buffer;
     out->is_texture = e->is_texture;
-    if (need_res_retain) {
+    D3D11M4RegEntry *re = e->parent ? reg_find_locked(e->parent) : e;
+    out->client_resident = (re && (re->in_global_res != 0 || re->client_res_refs > 0)) ? 1 : 0;
+    if (need_res_retain && !out->client_resident) {
       id root = e->parent ? e->parent : obj;
       out->residency_root = (id<MTLAllocation>)[root retain];
     } else {
@@ -550,11 +983,16 @@ d3d11_m4_residency_root_slow(id res) {
 
 /* returns +1 retained root MTLAllocation backing `res` (heap for heap-backed, parent for views, or res itself) */
 static id<MTLAllocation>
-d3d11_m4_lookup_residency_root_retained(id res) {
+d3d11_m4_lookup_residency_root_retained(id res, BOOL *out_client_resident) {
   D3D11M4ResMeta meta;
   d3d11_m4_lookup_meta(res, YES, &meta);
-  if (meta.found)
+  if (meta.found) {
+    if (out_client_resident)
+      *out_client_resident = meta.client_resident != 0;
     return meta.residency_root;
+  }
+  if (out_client_resident)
+    *out_client_resident = NO;
   return d3d11_m4_residency_root_slow(res);
 }
 
@@ -565,9 +1003,11 @@ d3d11_m4_lookup_residency_root_retained(id res) {
 @interface D3D11M4Slot : NSObject {
 @public
   id<MTL4CommandAllocator> allocator;
+  id<MTL4CommandBuffer> cb;
   id<MTLBuffer> bump;
   uint8_t *bump_ptr;
   MTLGPUAddress bump_gpu;
+  size_t bump_cap;
   uint64_t done_value;
   double last_used_t;
   NSMutableArray *extra; /* overflow bump buffers */
@@ -589,6 +1029,7 @@ d3d11_m4_lookup_residency_root_retained(id res) {
   free(res_pending);
   free(res_seen);
   [cb_residency release];
+  [cb release];
   [allocator release];
   [bump release];
   [extra release];
@@ -659,7 +1100,7 @@ d3d11_m4_slot_release_residency(D3D11M4Slot *s) {
   for (size_t i = 0; i < s->res_pending_n; i++)
     [s->res_pending[i] release];
   s->res_pending_n = 0;
-  if (s->res_committed_any) {
+  if (s->res_committed_any && s->cb_residency) {
     [s->cb_residency removeAllAllocations];
     [s->cb_residency commit];
     s->res_committed_any = NO;
@@ -735,6 +1176,22 @@ struct d3d11_m4_track {
       state->queues[i] = state->queues[--state->nqueues];
       break;
     }
+  for (size_t i = 0; i < state->pending_evicts_n; i++) {
+    D3D11M4PendingEvict *pe = &state->pending_evicts[i];
+    for (unsigned k = 0; k < pe->nq; k++)
+      if (pe->queues[k] == self)
+        pe->queues[k] = nil;
+  }
+  if (state->residency) {
+    for (D3D11M4Slot *s in pool) {
+      if (s->bump) {
+        [state->residency removeAllocation:s->bump];
+        state->residency_dirty = YES;
+        state_defer_release_locked(state, [s->bump retain]);
+        atomic_store_explicit(&state->res_needs_work, 1u, memory_order_release);
+      }
+    }
+  }
   os_unfair_lock_unlock(&state->lock);
   [pool release];
   [recycle release];
@@ -917,20 +1374,19 @@ queue_hazard_stages(D3D11M4Queue *q, const void *key, BOOL write) {
   }
   slot = [[D3D11M4Slot alloc] init];
   slot->allocator = [device newCommandAllocator];
-  slot->bump = [device newBufferWithLength:D3D11_M4_BUMP_SIZE options:MTLResourceStorageModeShared];
-  slot->bump_ptr = [slot->bump contents];
-  slot->bump_gpu = [slot->bump gpuAddress];
+  slot->cb = [device newCommandBuffer];
+  slot->bump = nil;
+  slot->bump_ptr = NULL;
+  slot->bump_gpu = 0;
+  slot->bump_cap = 0;
   slot->extra = [[NSMutableArray alloc] init];
-  MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
-  rd.initialCapacity = 512;
-  NSError *err = nil;
-  slot->cb_residency = [device newResidencySetWithDescriptor:rd error:&err];
-  [rd release];
+  slot->cb_residency = nil;
   slot->res_seen_cap = 2048;
   slot->res_seen = calloc(slot->res_seen_cap, sizeof(id));
   slot->res_pending_cap = 512;
   slot->res_pending = malloc(slot->res_pending_cap * sizeof(id<MTLAllocation>));
   atomic_store_explicit(&slot->active_refs, 1, memory_order_relaxed);
+  atomic_fetch_add_explicit(&g_prof_slots_new, 1, memory_order_relaxed);
   return [slot autorelease];
 }
 
@@ -941,15 +1397,15 @@ queue_hazard_stages(D3D11M4Queue *q, const void *key, BOOL write) {
   NSMutableArray *evict = nil;
   os_unfair_lock_lock(&lock);
   [pool addObject:slot];
-  /* UMA-01: reclaim finished cold slots (>10 s idle, keeping >=2 warm) to return 4 MB bumps + allocators to OS. */
-  if (pool.count > 2) {
+  /* UMA-01: reclaim finished cold slots (>10 s idle, keeping >=8 warm) to return bumps + allocators to OS. */
+  if (pool.count > D3D11_M4_WARM_SLOTS) {
     uint64_t signaled = recycle.signaledValue;
     NSUInteger keep = 0;
     for (NSUInteger i = pool.count; i-- > 0;) {
       D3D11M4Slot *s = pool[i];
       if (s->done_value > signaled || atomic_load_explicit(&s->active_refs, memory_order_acquire) != 0)
         continue;
-      if (keep < 2 || (now - s->last_used_t) < 10.0) {
+      if (keep < D3D11_M4_WARM_SLOTS || (now - s->last_used_t) < 10.0) {
         keep++;
       } else {
         if (!evict)
@@ -960,6 +1416,26 @@ queue_hazard_stages(D3D11M4Queue *q, const void *key, BOOL write) {
     }
   }
   os_unfair_lock_unlock(&lock);
+  if (evict && state && state->residency) {
+    BOOL any_bump = NO;
+    for (D3D11M4Slot *s in evict)
+      if (s->bump) {
+        any_bump = YES;
+        break;
+      }
+    if (any_bump) {
+      os_unfair_lock_lock(&state->lock);
+      for (D3D11M4Slot *s in evict) {
+        if (s->bump) {
+          [state->residency removeAllocation:s->bump];
+          state->residency_dirty = YES;
+          state_defer_release_locked(state, [s->bump retain]);
+        }
+      }
+      atomic_store_explicit(&state->res_needs_work, 1u, memory_order_release);
+      os_unfair_lock_unlock(&state->lock);
+    }
+  }
   [evict release];
 }
 @end
@@ -971,6 +1447,25 @@ queue_hazard_stages(D3D11M4Queue *q, const void *key, BOOL write) {
 static void
 d3d11_m4_forget_in_queue(id queue, const void *key) {
   [(D3D11M4Queue *)queue forgetKey:key];
+}
+
+static BOOL
+d3d11_m4_queue_active_target(id queue, uint64_t *out_target) {
+  D3D11M4Queue *q = (D3D11M4Queue *)queue;
+  int inf = atomic_load_explicit(&q->inflight, memory_order_acquire);
+  int open = atomic_load_explicit(&q->open_cbs, memory_order_acquire);
+  if (inf <= 0 && open <= 0)
+    return NO;
+  uint64_t t = atomic_load_explicit(&q->next_value, memory_order_acquire) + (uint64_t)(open > 0 ? open : 0);
+  if (t == 0)
+    t = 1;
+  *out_target = t;
+  return YES;
+}
+
+static uint64_t
+d3d11_m4_queue_signaled(id queue) {
+  return ((D3D11M4Queue *)queue)->recycle.signaledValue;
 }
 
 /* the resource whose hazards an access to `res` falls under; NULL for resources synchronized with fences */
@@ -1093,10 +1588,17 @@ static inline void
 cb_use_res(D3D11M4CommandBuffer *cb, id res) {
   if (!res)
     return;
+  D3D11M4ResMeta meta;
+  d3d11_m4_lookup_meta(res, NO, &meta);
+  if (__builtin_expect(meta.found && meta.client_resident, 1)) {
+    atomic_fetch_add_explicit(&g_stat_client_res_skips, 1, memory_order_relaxed);
+    return;
+  }
   D3D11M4Slot *s = cb->slot;
   if (!slot_res_seen_insert(s, res))
     return;
-  id<MTLAllocation> root = d3d11_m4_lookup_residency_root_retained(res);
+  id<MTLAllocation> root = meta.found ? d3d11_m4_lookup_residency_root_retained(res, NULL)
+                                      : d3d11_m4_residency_root_slow(res);
   if (!root)
     return;
   if (root != res && !slot_res_seen_insert(s, root)) {
@@ -1127,17 +1629,21 @@ consume_resource_meta(D3D11M4CommandBuffer *cb, id<MTL4CommandEncoder> enc, stru
       *out_tex_id = t->seen[slot_i].is_texture ? t->seen[slot_i].tex_res_id : res_id_to_u64([(id<MTLTexture>)res gpuResourceID]);
     return;
   }
-  D3D11M4Slot *s = cb->slot;
-  BOOL need_res = slot_res_seen_insert(s, res);
   D3D11M4ResMeta meta;
-  d3d11_m4_lookup_meta(res, need_res, &meta);
-  if (need_res) {
-    id<MTLAllocation> root = meta.found ? meta.residency_root : d3d11_m4_residency_root_slow(res);
-    if (root) {
-      if (root != res && !slot_res_seen_insert(s, root))
-        [root release];
-      else
-        slot_res_pending_push(s, root);
+  d3d11_m4_lookup_meta(res, NO, &meta);
+  if (__builtin_expect(meta.found && meta.client_resident, 1)) {
+    atomic_fetch_add_explicit(&g_stat_client_res_skips, 1, memory_order_relaxed);
+  } else {
+    D3D11M4Slot *s = cb->slot;
+    if (slot_res_seen_insert(s, res)) {
+      id<MTLAllocation> root = meta.found ? d3d11_m4_lookup_residency_root_retained(res, NULL)
+                                          : d3d11_m4_residency_root_slow(res);
+      if (root) {
+        if (root != res && !slot_res_seen_insert(s, root))
+          [root release];
+        else
+          slot_res_pending_push(s, root);
+      }
     }
   }
   if (!meta.found) {
@@ -1205,7 +1711,7 @@ consume_resource_meta(D3D11M4CommandBuffer *cb, id<MTL4CommandEncoder> enc, stru
   self = [super init];
   queue = [q retain];
   slot = [[q acquireSlot] retain];
-  cb = [q->device newCommandBuffer];
+  cb = [slot->cb retain];
   waits_buf = waits_inline;
   waits_cap = D3D11_M4_INLINE_OPS;
   waits_n = 0;
@@ -1225,7 +1731,7 @@ consume_resource_meta(D3D11M4CommandBuffer *cb, id<MTL4CommandEncoder> enc, stru
 }
 
 - (void)dealloc {
-  if (open)
+  if (open && cb)
     [cb endCommandBuffer];
   if (!committed) {
     if (!slot_released) {
@@ -1257,6 +1763,11 @@ consume_resource_meta(D3D11M4CommandBuffer *cb, id<MTL4CommandEncoder> enc, stru
 }
 
 - (void)beginSegment {
+  if (had_segment) {
+    /* A split mid-CB segment cannot reuse slot->cb while the prior segment is still in flight on the GPU */
+    [cb release];
+    cb = [queue->device newCommandBuffer];
+  }
   [cb beginCommandBufferWithAllocator:slot->allocator];
   open = YES;
   segment_has_work = NO;
@@ -1264,15 +1775,41 @@ consume_resource_meta(D3D11M4CommandBuffer *cb, id<MTL4CommandEncoder> enc, stru
 
 - (MTLGPUAddress)bumpAllocate:(const void *)bytes length:(size_t)length {
   size_t aligned = (bump_offset + 15) & ~(size_t)15;
-  if (aligned + length <= D3D11_M4_BUMP_SIZE) {
-    if (bump_offset == 0)
+  if (!slot->bump) {
+    size_t init_sz = (length + 65535u) & ~(size_t)65535u;
+    if (init_sz < D3D11_M4_BUMP_INIT)
+      init_sz = D3D11_M4_BUMP_INIT;
+    if (init_sz > D3D11_M4_BUMP_MAX && length <= D3D11_M4_BUMP_MAX)
+      init_sz = D3D11_M4_BUMP_MAX;
+    slot->bump = [queue->device newBufferWithLength:init_sz options:MTLResourceStorageModeShared];
+    slot->bump_ptr = [slot->bump contents];
+    slot->bump_gpu = [slot->bump gpuAddress];
+    slot->bump_cap = init_sz;
+    atomic_fetch_add_explicit(&g_prof_bump_bytes, init_sz, memory_order_relaxed);
+    D3D11M4State *st = queue->state;
+    if (slot->bump && st && st->residency) {
+      os_unfair_lock_lock(&st->lock);
+      [st->residency addAllocation:slot->bump];
+      st->residency_dirty = YES;
+      atomic_store_explicit(&st->res_needs_work, 1u, memory_order_release);
+      os_unfair_lock_unlock(&st->lock);
+    }
+  }
+  if (aligned + length <= slot->bump_cap) {
+    if (bump_offset == 0 && (!queue->state || !queue->state->residency))
       cb_use_res(self, slot->bump);
     memcpy(slot->bump_ptr + aligned, bytes, length);
     bump_offset = aligned + length;
     return slot->bump_gpu + aligned;
   }
-  size_t size = length < D3D11_M4_BUMP_SIZE ? D3D11_M4_BUMP_SIZE : length;
+  size_t size = (length + 65535u) & ~(size_t)65535u;
+  size_t grow = slot->bump_cap ? slot->bump_cap * 2 : D3D11_M4_BUMP_INIT;
+  if (grow > D3D11_M4_BUMP_MAX)
+    grow = D3D11_M4_BUMP_MAX;
+  if (size < grow)
+    size = grow;
   id<MTLBuffer> extra = [queue->device newBufferWithLength:size options:MTLResourceStorageModeShared];
+  atomic_fetch_add_explicit(&g_prof_bump_bytes, size, memory_order_relaxed);
   memcpy([extra contents], bytes, length);
   [slot->extra addObject:extra];
   cb_use_res(self, extra);
@@ -1493,15 +2030,31 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
     }
   }
 
+  static int prof_on = -1;
+  if (__builtin_expect(prof_on < 0, 0)) {
+    const char *pv = getenv("TESSERA_D3D11_PROFILE");
+    prof_on = (pv && pv[0] == '1') ? 1 : 0;
+  }
+  const double t_commit0 = prof_on ? CACurrentMediaTime() : 0.0;
+
   if (slot->res_pending_n > 0) {
+    if (!slot->cb_residency) {
+      MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
+      rd.initialCapacity = slot->res_pending_n > 64 ? slot->res_pending_n : 64;
+      NSError *err = nil;
+      slot->cb_residency = [queue->device newResidencySetWithDescriptor:rd error:&err];
+      [rd release];
+    }
     [slot->cb_residency addAllocations:slot->res_pending count:slot->res_pending_n];
     [slot->cb_residency commit];
+    atomic_fetch_add_explicit(&g_stat_cb_res_commits, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_stat_cb_res_allocs, slot->res_pending_n, memory_order_relaxed);
     for (size_t i = 0; i < slot->res_pending_n; i++)
       [slot->res_pending[i] release];
     slot->res_pending_n = 0;
     slot->res_committed_any = YES;
   }
-  if (slot->res_committed_any)
+  if (slot->res_committed_any && slot->cb_residency)
     [cb useResidencySet:slot->cb_residency];
   [cb endCommandBuffer];
   open = NO;
@@ -1555,9 +2108,14 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
     dispatch_group_leave(grp);
     dispatch_release(grp);
   }];
+  d3d11_m4_commit_global_residency(queue->state);
   id<MTL4CommandBuffer> bufs[1] = {cb};
   [queue->queue commit:bufs count:1 options:opts];
   [opts release];
+  if (final) {
+    [cb release];
+    cb = nil;
+  }
 
   if (final) {
     for (size_t i = 0; i < presents_n; i++) {
@@ -1632,6 +2190,45 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
         [post_ops[i].entry release];
       }
     }
+
+    if (__builtin_expect(prof_on, 0)) {
+      const double now = CACurrentMediaTime();
+      atomic_fetch_add_explicit(&g_prof_cbs, 1, memory_order_relaxed);
+      atomic_fetch_add_explicit(&g_prof_commit_ns, (uint64_t)((now - t_commit0) * 1e9), memory_order_relaxed);
+      static os_unfair_lock prof_lock = OS_UNFAIR_LOCK_INIT;
+      static double prof_last = 0.0;
+      static uint64_t prev_bars = 0, prev_res_commits = 0, prev_global_commits = 0, prev_res_allocs = 0, prev_res_skips = 0;
+      if (os_unfair_lock_trylock(&prof_lock)) {
+        if (prof_last == 0.0) {
+          prof_last = now;
+        } else if (now - prof_last >= 5.0) {
+          uint64_t cbs = atomic_exchange_explicit(&g_prof_cbs, 0, memory_order_relaxed);
+          uint64_t snew = atomic_exchange_explicit(&g_prof_slots_new, 0, memory_order_relaxed);
+          uint64_t bbytes = atomic_exchange_explicit(&g_prof_bump_bytes, 0, memory_order_relaxed);
+          uint64_t cns = atomic_exchange_explicit(&g_prof_commit_ns, 0, memory_order_relaxed);
+          uint64_t bars = g_stat_barriers;
+          uint64_t rc = atomic_load_explicit(&g_stat_cb_res_commits, memory_order_relaxed);
+          uint64_t grc = atomic_load_explicit(&g_stat_global_res_commits, memory_order_relaxed);
+          uint64_t ra = atomic_load_explicit(&g_stat_cb_res_allocs, memory_order_relaxed);
+          uint64_t rs = atomic_load_explicit(&g_stat_client_res_skips, memory_order_relaxed);
+          fprintf(stderr,
+                  "d3d11-m4 profile (%.1fs): cbs=%llu slots_new=%llu bump_kb=%llu cb_res_commits=%llu "
+                  "global_res_commits=%llu cb_res_allocs=%llu client_res_skips=%llu barriers=%llu commit_us=%.1f/cb\n",
+                  now - prof_last, (unsigned long long)cbs, (unsigned long long)snew,
+                  (unsigned long long)(bbytes >> 10), (unsigned long long)(rc - prev_res_commits),
+                  (unsigned long long)(grc - prev_global_commits), (unsigned long long)(ra - prev_res_allocs),
+                  (unsigned long long)(rs - prev_res_skips), (unsigned long long)(bars - prev_bars),
+                  cbs ? (double)cns / (1000.0 * (double)cbs) : 0.0);
+          prev_bars = bars;
+          prev_res_commits = rc;
+          prev_global_commits = grc;
+          prev_res_allocs = ra;
+          prev_res_skips = rs;
+          prof_last = now;
+        }
+        os_unfair_lock_unlock(&prof_lock);
+      }
+    }
   }
 }
 @end
@@ -1659,6 +2256,8 @@ d3d11_m4_new_queue(id<MTLDevice> device) {
   q->device = [device retain];
   q->state = [state retain];
   q->queue = [device newMTL4CommandQueue];
+  if (state->residency)
+    [q->queue addResidencySet:state->residency];
   q->recycle = [device newSharedEvent];
   q->lock = OS_UNFAIR_LOCK_INIT;
   q->hazard_lock = OS_UNFAIR_LOCK_INIT;
@@ -1673,6 +2272,21 @@ d3d11_m4_new_queue(id<MTLDevice> device) {
 void
 d3d11_m4_queue_add_residency_set(id queue, id set) {
   [((D3D11M4Queue *)queue)->queue addResidencySet:(id<MTLResidencySet>)set];
+  if (!set)
+    return;
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4ClientResSet *cs = client_res_set_find_locked(set, YES);
+  if (cs && !cs->on_queue) {
+    cs->on_queue = YES;
+    if (cs->committed.count) {
+      for (size_t i = 0; i < cs->committed.cap; i++) {
+        void *k = cs->committed.keys[i];
+        if (k && k != D3D11_M4_PTR_TOMB)
+          client_res_bump_locked(k, +1);
+      }
+    }
+  }
+  os_unfair_lock_unlock(&g_lock);
 }
 
 id
@@ -1949,7 +2563,8 @@ d3d11_m4_cb_render_encoder(id obj, const struct WMTRenderPassInfo *info) {
                       info->colors[i].store_action);
   render_attachment(e, (id)info->depth.texture, nil, info->depth.load_action, info->depth.store_action);
   render_attachment(e, (id)info->stencil.texture, nil, info->stencil.load_action, info->stencil.store_action);
-  render_consume(e, (id)info->visibility_buffer, MTLStageVertex | MTLStageFragment, YES);
+  /* Apple TBDR writes visibilityResultBuffer during Fragment only, so Vertex/Tiling of the next pass can overlap */
+  render_consume(e, (id)info->visibility_buffer, MTLStageFragment, YES);
 
   D3D11M4Slot *slot = cb->slot;
   id<MTLDevice> dev = cb->queue->device;

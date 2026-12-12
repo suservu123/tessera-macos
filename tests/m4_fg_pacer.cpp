@@ -319,6 +319,31 @@ int main() {
       return 1;
     }
 
+    // 5b. Timer oversleep anti-runaway: if OS timer coalescing oversleeps by +1200 us while Present
+    // hold drops to 0 (uncapped / GPU-bound), sleep must decay cleanly to 0 (never ratchet toward 50 ms!).
+    rp.reset(false);
+    rp.set_boost(false);
+    for (int i = 0; i < 10; ++i) {
+      uint64_t s = rp.plan_pre_input_sleep_us(0);
+      rp.note_slept_before_input(s);
+      uint64_t hold = (5667ull > s) ? (5667ull - s) : 0ull;
+      t_us += 16667ull;
+      rp.on_present_complete(t_us, hold);
+    }
+    const uint64_t os_start = rp.plan_pre_input_sleep_us(0);
+    for (int i = 0; i < 30; ++i) {
+      uint64_t s = rp.plan_pre_input_sleep_us(0);
+      rp.note_slept_before_input(s > 0 ? s + 1200ull : 0ull);
+      t_us += 16667ull;
+      rp.on_present_complete(t_us, 0ull);
+    }
+    const uint64_t os_end = rp.plan_pre_input_sleep_us(0);
+    if (os_start < 4000ull || os_end != 0ull) {
+      fprintf(stderr, "FAIL [ReflexPacer Oversleep Anti-Runaway]: start=%llu us end=%llu us (expected >=4000 -> 0)\n",
+              (unsigned long long)os_start, (unsigned long long)os_end);
+      return 1;
+    }
+
     // 6. FgPacer low_latency_mode=1 (On) & 2 (Boost): 0 reorder, full base FPS, and real-frame trim at 35 fps & 45 fps!
     {
       SimResult ll1_40 = simulate(40.0, 2, 120.0, false, true, false, false, 1);

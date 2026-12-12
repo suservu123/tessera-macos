@@ -26,6 +26,7 @@ __CRT_UUID_DECL(ID3D10Blob, 0x8ba5fb08, 0x5195, 0x40e2, 0xac, 0x58, 0x0d, 0x98, 
 #include <condition_variable>
 #include <thread>
 #include <map>
+#include <memory>
 #include <unordered_map>
 
 #include "d3d12mtl_abi.h"
@@ -292,8 +293,33 @@ private:
   Placement place_;           // placed in an MTLHeap (place_.ref holds the ID3D12Heap)
   bool placed_ = false;       // it really lives in the heap (else own memory: the fallback)
   uint32_t texture_type_ = 0; // MTLTextureType
+  struct ViewKey {
+    uint32_t k[6];
+    bool operator==(const ViewKey &o) const {
+      for (int i = 0; i < 6; ++i)
+        if (k[i] != o.k[i]) return false;
+      return true;
+    }
+  };
+  struct ViewKeyHash {
+    size_t operator()(const ViewKey &v) const {
+      uint64_t h = 0x9e3779b97f4a7c15ull;
+      for (int i = 0; i < 6; i += 2) {
+        uint64_t w = (uint64_t)v.k[i] | ((uint64_t)v.k[i + 1] << 32);
+        w ^= w >> 30;
+        w *= 0xbf58476d1ce4e5b9ull;
+        w ^= w >> 27;
+        w *= 0x94d049bb133111ebull;
+        w ^= w >> 31;
+        h ^= w + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
+      }
+      return (size_t)h;
+    }
+  };
   struct View { uint32_t key[6]; d3dmtl_handle handle; uint64_t id; uint32_t elem_off = 0; bool is_object = false; };
   std::vector<View> views_;
+  std::unordered_map<ViewKey, size_t, ViewKeyHash> views_map_;
+  std::unordered_map<ViewKey, size_t, ViewKeyHash> views_obj_map_;
   std::mutex views_lock_;
 public:
   d3dmtl_handle last_view_ = 0; // the texture behind the id view_id returned last (debugging, D3D12MTL_PEEK_DIR)
@@ -498,12 +524,14 @@ private:
   // before a draw/dispatch when it changed. Graphics and compute have one each.
   struct RootState {
     class RootSignature *sig = nullptr;
+    class RootSignature *flushed_target = nullptr;
     std::vector<uint8_t> bytes;
+    std::vector<uint8_t> scratch;
     bool dirty = false;
   };
   void set_root_signature(RootState &st, ID3D12RootSignature *sig);
   void write_root(RootState &st, UINT index, const void *data, size_t bytes, size_t offset = 0);
-  void flush_root_args(RootState &st, uint16_t op);
+  void flush_root_args(RootState &st, class PipelineState *pso, uint16_t op);
 
   D3D12_COMMAND_LIST_TYPE type_;
   bool closed_ = false;
@@ -517,6 +545,11 @@ private:
   BoundTarget bound_targets_[D3DMTL_MAX_RTS + 1] = {};
   uint32_t num_bound_targets_ = 0;
   bool targets_known_ = false; // false at the start of a list: a pass of the list before may go on
+  d3dmtl_handle cleared_tex_[32] = {};
+  uint32_t num_cleared_tex_ = 0;
+  bool cleared_tex_overflow_ = false;
+  void note_cleared_tex(d3dmtl_handle h);
+  bool is_cleared_tex(d3dmtl_handle h) const;
 
   RootState gfx_, cmp_;
   uint32_t primitive_ = 3; // MTLPrimitiveTypeTriangle
@@ -534,6 +567,17 @@ private:
 
 // ---- root signatures and pipelines (pipeline.cpp) ----
 
+struct RootRemapOp {
+  uint32_t dst_off;
+  uint32_t src_off;
+  uint32_t size;       // >0: raw bytes copy (constants / root desc); 0: descriptor table VA copy
+  int64_t table_delta; // byte delta added to non-zero table VA when size == 0
+};
+struct RootRemapPlan {
+  std::vector<RootRemapOp> ops;
+  bool exact = true;
+};
+
 class RootSignature final
     : public ComObject<DeviceChildBase<Stub_ID3D12RootSignature<ID3D12RootSignature>>, ID3D12RootSignature,
                        ID3D12DeviceChild, ID3D12Object> {
@@ -543,19 +587,29 @@ public:
   HRESULT init();
 
   d3dmtl_handle handle() const { return handle_; }
+  uint64_t uid() const { return uid_; }
   uint32_t top_level_size() const { return top_level_size_; }
   // Initial top-level argument buffer contents (the static sampler table pointer, if any).
   const std::vector<uint8_t> &root_template() const { return template_; }
   uint32_t num_params() const { return (uint32_t)offsets_.size(); }
   uint32_t param_offset(UINT i) const { return offsets_[i]; }
   uint32_t param_type(UINT i) const { return types_[i]; }
+  const std::vector<d3dmtl_root_param> &params() const { return params_; }
+  const std::vector<d3dmtl_descriptor_range> &ranges() const { return ranges_; }
+  const RootRemapPlan *remap_to(const RootSignature *dst) const;
 
 private:
   std::vector<uint8_t> blob_;
+  uint64_t uid_ = 0;
   d3dmtl_handle handle_ = 0;
   uint32_t top_level_size_ = 0;
   std::vector<uint32_t> offsets_, types_;
   std::vector<uint8_t> template_;
+  std::vector<d3dmtl_root_param> params_;
+  std::vector<d3dmtl_descriptor_range> ranges_;
+  std::vector<d3dmtl_static_sampler> samplers_;
+  mutable std::mutex remap_lock_;
+  mutable std::unordered_map<uint64_t, std::unique_ptr<RootRemapPlan>> remap_cache_;
 };
 
 class PipelineState final
@@ -576,6 +630,7 @@ public:
   const char *trace_hash() const { return trace_hash_; }
   mutable int trace_count = 0;
   d3dmtl_handle handle() const { return handle_; }
+  RootSignature *root() const { return root_; }
   // The SET_PSO record for this pipeline, including encoder-side raster state.
   void fill(d3dmtl_cmd_set_pso *c) const;
 
@@ -646,6 +701,7 @@ class CommandSignature final
 public:
   CommandSignature(Device *device, const D3D12_COMMAND_SIGNATURE_DESC &desc, ID3D12RootSignature *root);
   HRESULT init();
+  RootSignature *root() const { return root_; }
   uint32_t kind = 0, stride = 0, action_offset = 0, num_patches = 0;
   d3dmtl_ei_patch patches[D3DMTL_MAX_EI_PATCHES] = {};
   uint32_t num_vb_args = 0, has_ib_arg = 0, ib_offset = 0;

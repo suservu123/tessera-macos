@@ -88,13 +88,21 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
   last_ = SIZE_MAX;
   targets_known_ = false;
   num_bound_targets_ = 0;
+  num_cleared_tex_ = 0;
+  cleared_tex_overflow_ = false;
   closed_ = false;
   gfx_.sig = nullptr;
+  gfx_.flushed_target = nullptr;
   gfx_.bytes.clear();
   gfx_.dirty = false;
   cmp_.sig = nullptr;
+  cmp_.flushed_target = nullptr;
   cmp_.bytes.clear();
   cmp_.dirty = false;
+  cur_pso_ = nullptr;
+  cur_cs_ = nullptr;
+  traced_pso_ = nullptr;
+  traced_cs_ = nullptr;
   primitive_ = 3;
   if (pInitialState) SetPipelineState(pInitialState);
   return S_OK;
@@ -204,6 +212,7 @@ void CommandList::set_root_signature(RootState &st, ID3D12RootSignature *sig) {
   auto *rs = static_cast<RootSignature *>(sig);
   if (rs == st.sig) return; // same signature: bindings stay
   st.sig = rs;
+  st.flushed_target = nullptr;
   if (rs) st.bytes = rs->root_template();
   else st.bytes.clear();
   st.dirty = true;
@@ -223,12 +232,36 @@ void CommandList::write_root(RootState &st, UINT index, const void *data, size_t
   st.dirty = true;
 }
 
-void CommandList::flush_root_args(RootState &st, uint16_t op) {
-  if (!st.dirty) return;
-  auto *c = emit<d3dmtl_cmd_set_root_args>(op, st.bytes.size());
-  c->size = (uint32_t)st.bytes.size();
-  if (c->size) memcpy(c + 1, st.bytes.data(), c->size);
+void CommandList::flush_root_args(RootState &st, PipelineState *pso, uint16_t op) {
+  RootSignature *target = (pso && pso->root()) ? pso->root() : st.sig;
+  if (!st.sig || !target) return;
+  if (!st.dirty && st.flushed_target == target) return;
+  if (target == st.sig) {
+    auto *c = emit<d3dmtl_cmd_set_root_args>(op, st.bytes.size());
+    c->size = (uint32_t)st.bytes.size();
+    if (c->size) memcpy(c + 1, st.bytes.data(), c->size);
+  } else {
+    const RootRemapPlan *plan = st.sig->remap_to(target);
+    st.scratch = target->root_template();
+    for (const auto &rop : plan->ops) {
+      if (rop.size > 0) {
+        if (rop.src_off + rop.size <= st.bytes.size() && rop.dst_off + rop.size <= st.scratch.size())
+          memcpy(st.scratch.data() + rop.dst_off, st.bytes.data() + rop.src_off, rop.size);
+      } else {
+        if (rop.src_off + 8 <= st.bytes.size() && rop.dst_off + 8 <= st.scratch.size()) {
+          uint64_t va = 0;
+          memcpy(&va, st.bytes.data() + rop.src_off, 8);
+          if (va != 0) va = (uint64_t)((int64_t)va + rop.table_delta);
+          memcpy(st.scratch.data() + rop.dst_off, &va, 8);
+        }
+      }
+    }
+    auto *c = emit<d3dmtl_cmd_set_root_args>(op, st.scratch.size());
+    c->size = (uint32_t)st.scratch.size();
+    if (c->size) memcpy(c + 1, st.scratch.data(), c->size);
+  }
   st.dirty = false;
+  st.flushed_target = target;
 }
 
 void STDMETHODCALLTYPE CommandList::SetGraphicsRootSignature(ID3D12RootSignature *s) { set_root_signature(gfx_, s); }
@@ -278,7 +311,7 @@ void STDMETHODCALLTYPE CommandList::SetDescriptorHeaps(UINT n, ID3D12DescriptorH
 }
 
 void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
-  flush_root_args(cmp_, D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS);
+  flush_root_args(cmp_, cur_cs_, D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_dispatch>(D3DMTL_CMD_DISPATCH);
   c->x = x;
   c->y = y;
@@ -291,7 +324,7 @@ void STDMETHODCALLTYPE CommandList::Dispatch(UINT x, UINT y, UINT z) {
 void STDMETHODCALLTYPE CommandList::DispatchMesh(UINT x, UINT y, UINT z) {
   if (skip_draws_) return;
   trace_uses(gfx_, "dispatch mesh", cur_pso_);
-  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
+  flush_root_args(gfx_, cur_pso_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_dispatch>(D3DMTL_CMD_DISPATCH_MESH);
   c->x = x;
   c->y = y;
@@ -505,7 +538,7 @@ void STDMETHODCALLTYPE CommandList::DrawIndexedInstanced(UINT indices, UINT inst
   if (skip_draws_) return;
   if (traced_pso_) trace_draw();
   trace_uses(gfx_, "draw", cur_pso_);
-  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
+  flush_root_args(gfx_, cur_pso_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw_indexed>(D3DMTL_CMD_DRAW_INDEXED);
   c->primitive = primitive_;
   c->index_count = indices;
@@ -539,6 +572,7 @@ void STDMETHODCALLTYPE CommandList::ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_H
   c->has_stencil = has_stencil(d->mtl_format);
   c->num_rects = nrects;
   c->pad = 0;
+  note_cleared_tex(d->texture);
 }
 
 void STDMETHODCALLTYPE CommandList::SetPredication(ID3D12Resource *pBuffer, UINT64 offset, D3D12_PREDICATION_OP op) {
@@ -818,7 +852,8 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
     return;
   }
   bool dispatch = s->kind == D3DMTL_EI_DISPATCH;
-  flush_root_args(dispatch ? cmp_ : gfx_, dispatch ? D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS : D3DMTL_CMD_SET_ROOT_ARGS);
+  PipelineState *ei_pso = dispatch ? cur_cs_ : cur_pso_;
+  flush_root_args(dispatch ? cmp_ : gfx_, ei_pso, dispatch ? D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS : D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_execute_indirect>(D3DMTL_CMD_EXECUTE_INDIRECT);
   c->kind = s->kind;
   c->primitive = primitive_;
@@ -827,6 +862,18 @@ void STDMETHODCALLTYPE CommandList::ExecuteIndirect(ID3D12CommandSignature *sig,
   c->action_offset = s->action_offset;
   c->num_patches = s->num_patches;
   memcpy(c->patches, s->patches, sizeof(c->patches));
+  if (c->num_patches > 0 && s->root() && ei_pso && ei_pso->root() && ei_pso->root() != s->root()) {
+    const RootRemapPlan *plan = s->root()->remap_to(ei_pso->root());
+    for (uint32_t k = 0; k < c->num_patches; k++) {
+      for (const auto &rop : plan->ops) {
+        if (rop.size > 0 && c->patches[k].dst_offset >= rop.src_off &&
+            c->patches[k].dst_offset + c->patches[k].size <= rop.src_off + rop.size) {
+          c->patches[k].dst_offset = rop.dst_off + (c->patches[k].dst_offset - rop.src_off);
+          break;
+        }
+      }
+    }
+  }
   c->num_vb_args = s->num_vb_args;
   c->has_ib_arg = s->has_ib_arg;
   c->ib_offset = s->ib_offset;
@@ -854,7 +901,7 @@ void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances,
   if (skip_draws_) return;
   if (traced_pso_) trace_draw();
   trace_uses(gfx_, "draw", cur_pso_);
-  flush_root_args(gfx_, D3DMTL_CMD_SET_ROOT_ARGS);
+  flush_root_args(gfx_, cur_pso_, D3DMTL_CMD_SET_ROOT_ARGS);
   auto *c = emit<d3dmtl_cmd_draw>(D3DMTL_CMD_DRAW);
   c->primitive = primitive_;
   c->vertex_count = vertices;
@@ -870,6 +917,21 @@ HRESULT STDMETHODCALLTYPE CommandList::Close() {
   return S_OK;
 }
 
+void CommandList::note_cleared_tex(d3dmtl_handle h) {
+  if (!h || cleared_tex_overflow_) return;
+  for (uint32_t i = 0; i < num_cleared_tex_; i++)
+    if (cleared_tex_[i] == h) return;
+  if (num_cleared_tex_ < 32) cleared_tex_[num_cleared_tex_++] = h;
+  else cleared_tex_overflow_ = true;
+}
+
+bool CommandList::is_cleared_tex(d3dmtl_handle h) const {
+  if (cleared_tex_overflow_ || !h) return num_cleared_tex_ > 0 || cleared_tex_overflow_;
+  for (uint32_t i = 0; i < num_cleared_tex_; i++)
+    if (cleared_tex_[i] == h) return true;
+  return false;
+}
+
 void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE rtv, const FLOAT color[4],
                                                           UINT num_rects, const D3D12_RECT *rects) {
   auto *d = reinterpret_cast<const RtvDescriptor *>(rtv.ptr);
@@ -883,6 +945,7 @@ void STDMETHODCALLTYPE CommandList::ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_H
   c->layers = std::max<uint32_t>(1, d->layers);
   memcpy(c->color, color, sizeof(c->color));
   c->num_rects = num_rects;
+  note_cleared_tex(d->texture);
 }
 
 static uint64_t mix_rt_key(d3dmtl_handle h, UINT sub, uint32_t kind) {
@@ -952,6 +1015,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
           static_cast<Resource *>(b[i].Transition.pResource)->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         flags |= D3DMTL_BARRIER_BUFFER;
       const d3dmtl_handle rh = b[i].Transition.pResource ? static_cast<Resource *>(b[i].Transition.pResource)->handle() : 0;
+      if (is_cleared_tex(rh)) flags |= D3DMTL_BARRIER_CLEARED_TEX;
       const bool out_rt = rh && sb && !(sb & ~kRtBound) && !(sa & kRtBound) && targets_known_ && is_bound;
       const bool in_rt = rh && sa && !(sa & ~kRtBound) && !(sb & kRtBound);
       if (out_rt)
@@ -978,6 +1042,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       before |= kStageAll;
       vis |= kVisibilityDevice | kVisibilityResourceAlias;
       flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS | D3DMTL_BARRIER_BUFFER;
+      if (num_cleared_tex_ || cleared_tex_overflow_) flags |= D3DMTL_BARRIER_CLEARED_TEX;
       all_end_rt = all_begin_rt = false;
       break;
     }
@@ -1065,6 +1130,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         before |= bst;
         vis |= kVisibilityDevice;
         flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_BUFFER;
+        if (num_cleared_tex_ || cleared_tex_overflow_) flags |= D3DMTL_BARRIER_CLEARED_TEX;
         if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
         break;
       }
@@ -1079,6 +1145,8 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         vis |= kVisibilityDevice;
         if ((bst & (kStageVertex | kStageObject | kStageMesh)) && b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON)
           flags |= D3DMTL_BARRIER_VS_TRANS;
+        const d3dmtl_handle rh = b.pResource ? static_cast<Resource *>(b.pResource)->handle() : 0;
+        if (is_cleared_tex(rh)) flags |= D3DMTL_BARRIER_CLEARED_TEX;
         if (discard || bound(b.pResource, b.Subresources)) flags |= D3DMTL_BARRIER_PASS;
         break;
       }
@@ -1497,15 +1565,17 @@ struct Layout {
   uint8_t channels;
   Kind kind;
   bool bgra;
+  bool alpha_only;
 };
 
 bool layout_of(DXGI_FORMAT f, Layout *l) {
-  auto set = [&](std::initializer_list<int> b, Kind k, bool bgra = false) {
+  auto set = [&](std::initializer_list<int> b, Kind k, bool bgra = false, bool alpha_only = false) {
     int i = 0;
     for (int x : b) l->bits[i++] = (uint8_t)x;
     l->channels = (uint8_t)i;
     l->kind = k;
     l->bgra = bgra;
+    l->alpha_only = alpha_only;
     return true;
   };
   switch (f) {
@@ -1550,7 +1620,8 @@ bool layout_of(DXGI_FORMAT f, Layout *l) {
   case DXGI_FORMAT_R16_SNORM: return set({16}, Kind::Snorm);
   case DXGI_FORMAT_R16_SINT: return set({16}, Kind::Sint);
   case DXGI_FORMAT_R8_TYPELESS: case DXGI_FORMAT_R8_UINT: return set({8}, Kind::Uint);
-  case DXGI_FORMAT_R8_UNORM: case DXGI_FORMAT_A8_UNORM: return set({8}, Kind::Unorm);
+  case DXGI_FORMAT_R8_UNORM: return set({8}, Kind::Unorm);
+  case DXGI_FORMAT_A8_UNORM: return set({8}, Kind::Unorm, false, true);
   case DXGI_FORMAT_R8_SNORM: return set({8}, Kind::Snorm);
   case DXGI_FORMAT_R8_SINT: return set({8}, Kind::Sint);
   default: return false;
@@ -1590,7 +1661,7 @@ uint32_t pack_clear_value(DXGI_FORMAT format, const void *values, bool is_float,
   uint64_t lo = 0, hi = 0;
   int pos = 0;
   for (int c = 0; c < l.channels; c++) {
-    int src = l.bgra && c < 3 ? 2 - c : c;
+    int src = l.alpha_only ? 3 : (l.bgra && c < 3 ? 2 - c : c);
     int bits = l.bits[c];
     uint64_t mask = bits == 64 ? ~0ull : ((1ull << bits) - 1);
     uint64_t v = 0;

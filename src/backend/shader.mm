@@ -1233,7 +1233,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     if (use_fbf) head += " fbf2";
     else if (use_rov) head += " rov";
     else {
-      if (a64_v2()) head += " v2";
+      if (!is_ps && a64_sw_xchg()) head += " swx";
+      else if (a64_v2()) head += " v2";
       if (!getenv("D3D12MTL_A64_EARLYZ") || getenv("D3D12MTL_A64_EARLYZ")[0] != '0') head += " earlyz";
     }
     if (use_hsr) head += a64_hsr_masked() ? " hsrm" : " hsr";

@@ -3993,6 +3993,36 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
   - Attaches `MTLDrawable.presentedTime` handlers on real frames (both non-FG and FG) to compute true Input-to-Scanout and Present-to-Scanout latency EMA (`ll_total_ms`, `ll_scanout_ms`) and display **`DXM-LL: On / Boost XX ms`** on the Metal Performance HUD.
 - **Verification:** `make -j4` (**0 new warnings**), `./build/m4_fg_pacer` (**13/13** pacing suites + `AppleLowLatency_DXM_LL_v2` PASS: `On 5067 µs`, `FEX 1-frame spike 5067 µs`, `Boost 5367 µs`, `FgBoost35 avg_real_step 2.75 ms` vs `On 7.75 ms`), `MTL_DEBUG_LAYER=1 ./build/m4_sr_tier` (**PASS**), and `make -f x64.mk install` + `MTL_DEBUG_LAYER=1` on `m4_nvapi.exe`, `m4_ngx.exe`, and `m1c_window.exe` (both default and `D3D12MTL_LOW_LATENCY=2` Boost + Early-Kick) **100% PASS (0 failures, 0 Metal Validation errors)**.
 
+## 2026-12-12: Expedition 33 — `O(1)` `Resource::views_` Long-Session FPS Collapse Fix, Lossless `RT_REMAP` / `OpenBatch` & Default Nanite SW Atomic64 (`D3D12MTL_A64_SW_XCHG=1`)
+
+### 1. Critical Long-Session FPS Collapse Fix (`src/frontend/frontend.hpp`, `src/frontend/objects.cpp`)
+- **Symptom (`s12_lossless_q6.log`, M1 Pro, `1728×1117`, `r.Nanite=1`, `r.Shadow.Virtual.Enable=1`, FSR4 QM=6, Low):** During a 3-minute continuous gameplay run, FPS degraded monotonically from **`29.1 fps` (`34.3 ms`, `98%` GPU busy, `0.8 ms/f` GPU idle)** down to **`11.0 fps` (`91.0 ms`, `40%` GPU busy, `53.4 ms/f` GPU idle waiting on CPU)** while backend replay remained `< 0.7 ms/f` and GPU work stayed flat at `~34–36 ms/f`.
+- **Root Cause:** UE5 allocates `~225` unique typed buffer views per frame at shifting `(FirstElement, NumElements)` offsets inside persistent ring/transient buffers (`views made` grew `137k → 663k` in 3 min, never freed until `Resource::~Resource()`). `Resource::typed_view()`, `Resource::view_id()`, and `Resource::view_handle()` searched `std::vector<View> views_` linearly (`for (auto &v : views_) if (!memcmp(...))`) under `views_lock_`. Past `~180k` views, scanning `~32 MB` per lookup × hundreds of lookups/frame grew linearly (`~0.135 ms / 1k views`) to `~80 ms/frame` of pure CPU stall.
+- **Fix:** Added splitmix64-hashed `O(1)` index maps (`views_map_` for any pooled/object/typed view, `views_obj_map_` strictly for `need_object == true` views) alongside `views_` (preserving exact release order in `~Resource()` with zero aliasing/eviction risk).
+- **Verified Before vs After (`s12_lossless_q6` → `s12_lossless_q6_v2`, `0` GPU errors, `0` stalls):**
+  - Past `658k` views (~3 min): FPS stayed **flat at `27.0 fps`** (vs `11.0 fps` before — **`2.45×` recovery**), `gpu idle` dropped **`53.4 → 0.6 ms/f` (`-98.9%`)**, keeping GPU at **`~98.4%` busy**.
+  - Native verification: `MTL_DEBUG_LAYER=1` `m3_formats`, `m4_nanite_batch`, `m4_rt_remap` **100% PASS**.
+
+### 2. Lossless Metal 4 `OpenBatch` (Nanite Unblock) & `setColorAttachmentMap:` (`D3D12MTL_RT_REMAP=1`)
+- **Implementation (`backend.hpp`, `shader.mm`, `backend.mm`, `tests/m4_nanite_batch.cpp`, `tests/m4_rt_remap.cpp`):**
+  - Unblocked `OpenBatch` & `CB_BATCH` when `nanite_mgr() != 0` by routing deferred `batched_signals` through per-queue `NaniteSignalPriv` / `emit_nanite_signals_locked()` with safe `queue_destroy()` drain (`m4_nanite_batch` T1–T4 PASS under `MTL_DEBUG_LAYER=1`).
+  - Enabled Metal 4 `MTL4LogicalToPhysicalColorAttachmentMappingStateInherited` + `pass.supportColorAttachmentMapping = YES` (`D3D12MTL_RT_REMAP=1`, default on) to merge consecutive render passes targeting subsets/permutations of the same physical attachments, plus cross-list `discarded_` & multi-list `will_be_overwritten_before_read()` TBDR `DontCare` safety fixes (`m4_rt_remap` T1–T5 PASS under `MTL_DEBUG_LAYER=1`).
+- **Live ABAB Verification (`s12_lossless_q6_v2`, `1728×1117`, `r.Nanite=1`, FSR4 QM=6, Low, `0` GPU errors):**
+  - Baseline (`OPEN_CB_MERGE=0, CB_BATCH=1, RT_REMAP=0`): **`26.50 fps`** (`base1` `25.98`, `base2` `27.03`; `CPU in submits` `7.4–9.0 ms/f`).
+  - Step 1+2 (`OPEN_CB_MERGE=1, CB_BATCH=16, RT_REMAP=1`): **`27.04 fps`** (`s12_1` `27.10`, `s12_2` `26.98`; **`+0.54 fps / +2.0%`**), `CPU in submits` **`6.7–6.8 ms/f` (`-24.5%`)**, `rt_remapped=40–114`/2 s, `gpu idle 0.6 ms/f`.
+  - `+ D3D12MTL_TBDR_DONTCARE=1`: **`26.97 fps`** (`tbdr_dc 0/0` on this scene).
+- **UE 5.4 Layer 2 Cvars Check (`l2_balanced_q6`):** On the user's current **Low** preset (`sg.*Quality=0`, `33.3%` internal res `~576×373`), all 16 binary-verified Layer 2 Lumen/VSM/VolumetricFog/WPO cvars produced **`26.67 fps`** (`CPU in submits 6.0 ms/f`, `MAE 9.29 / PSNR 23.00 dB` vs within-run foliage/cloud motion `MAE 10.30`) because Low already clamps those passes at or below balanced settings (WPO distance culling cvars + `-dxm-wpo-bias=<N>` remain wired in `tools/steam-tool/ue_config.sh` / `run` for Medium–Epic presets).
+
+### 3. Single-Branch Compute Nanite Atomic64 (`D3D12MTL_A64_SW_XCHG=1`, Default On)
+- **Lab & Implementation (`experiment/nanite_lab/nanite_sw_bench.mm`, `src/backend/backend.hpp`, `src/backend/dxil_patch.cpp`, `src/backend/shader.mm`):**
+  - Standalone M1 Pro compute benchmark (`30` interleaved runs) showed single-branch `EARLYZ` + `atomicUMax(hi)` + `if (vh > oh) atomicExchange(lo, vl)` (`sw_branch_xchg`) beat `legacy_3atomic` by **`1.14×–1.47×`** (`-1.40 ms` at 1080p 12× mixed) and beat `A64_V2` (`v2_recheck`) across all 1080p regimes (avoiding `v2`'s extra re-read and tie-break branch SIMD divergence on Apple7) with **`0.0000%` error** on 28-bit Reversed-Z depths.
+  - Enabled by default for compute shaders (`D3D12MTL_A64_SW_XCHG=1`, `=0` falls back to `A64_V2`, separate MSC + `MTL4Archive` key `" swx"`). Both `SW_XCHG=1` (default) and `SW_XCHG=0` (`A64_V2`) paths + `m4_atomic64ps` + `m4_atomic64hsr` **100% PASS** under `MTL_DEBUG_LAYER=1` (`bad_hi == 0`, `0` Metal Validation errors).
+- **Live Verification (`a64_swx_q6`, `1728×1117`, `r.Nanite=1`, FSR4 QM=6, Low, `0` GPU errors, `0` stalls):**
+  - `191` `MicropolyRasterize` compute shaders recompiled cleanly under `" swx"` (`11,335` cache hits).
+  - Steady FPS: **`27.18 fps`** (`36.78 ms`, peak `27.5 fps` / `36.3 ms`, `CPU in submits 6.50 ms/f`, `gpu idle 0.60 ms/f`, `98.4%` GPU busy; `swx_base 27.03 fps`, `[load]` tail `27.04` vs `25.85 fps` in `s12_lossless_q6_v2`), with identical visual output (`s12_2` vs `swx_s12`: `full MAE 9.83 / PSNR 22.96 dB`, lower-60% `MAE 13.18` vs within-run motion `MAE 15.51`). Modest gain at QM=6 (`~576×373` internal = `10×` fewer pixels than 1080p) scales up at higher internal resolutions.
+- **Clean-State Verification:** `Engine.ini` (`0444`), `GameUserSettings.ini`, `SharedGameUserSettings.sav`, and `CaptureDisplaysForFullscreen=y` restored byte-identical to backup after every run; `1091500.log` untouched; `0` lingering Wine/game processes.
+
+
 
 
 

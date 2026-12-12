@@ -563,8 +563,8 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
       S->pace_ema = 0.0;
       g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
     }
-    if (S->pace_ema > 0.030) g_pacing_heavy_gpu.store(true, std::memory_order_relaxed);
-    else if (S->pace_ema > 0.0 && S->pace_ema < 0.024) g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
+    if (S->pace_ema > 0.020) g_pacing_heavy_gpu.store(true, std::memory_order_relaxed);
+    else if (S->pace_ema > 0.0 && S->pace_ema < 0.017) g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
   }
   S->pace_last = now;
 
@@ -616,7 +616,7 @@ void pacing_after_present(SwapChain *S, Queue *q) {
   if (q) {
       const int ll_mode = pacing_effective_low_latency(S);
       // Respect explicit D3D12MTL_MAX_FRAME_LATENCY env/live first; otherwise Low Latency enforces 1 in-flight frame
-      // (or 2 when heavily GPU-bound <33 FPS so CPU submission overlaps with GPU execution).
+      // (or 2 when heavily GPU-bound <50 FPS so CPU submission overlaps with GPU execution).
       const int env_lim = (int)live_value("D3D12MTL_MAX_FRAME_LATENCY", -1.0);
       const int ll_lim = pacing_heavy_gpu() ? 2 : 1;
       const int lim = env_lim >= 0 ? env_lim
@@ -668,7 +668,7 @@ void pacing_after_present(SwapChain *S, Queue *q) {
           const double t0 = CACurrentMediaTime();
           mach_wait_until(mach_absolute_time() + ticks);
           slept_s = std::max(0.0, CACurrentMediaTime() - t0);
-          S->reflex_pacer.note_slept_before_input((uint64_t)(slept_s * 1e6));
+          S->reflex_pacer.note_slept_before_input(std::min<uint64_t>(sleep_us, (uint64_t)(slept_s * 1e6)));
         } else {
           S->reflex_pacer.note_slept_before_input(0);
         }

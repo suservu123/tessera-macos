@@ -659,6 +659,8 @@ struct d3dmtl_cmd_barrier {
 #define D3DMTL_BARRIER_BEGIN_RT_ONLY 8u
 /* The barrier involves a buffer, global, or aliasing synchronization (may consume resolved query buffers). */
 #define D3DMTL_BARRIER_BUFFER 16u
+/* The barrier transitions/aliases a texture that had ClearRTV/ClearDSV recorded in this command list. */
+#define D3DMTL_BARRIER_CLEARED_TEX 32u
 
 struct d3dmtl_cmd_discard {
   struct d3dmtl_cmd_header h;

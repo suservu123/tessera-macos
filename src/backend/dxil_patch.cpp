@@ -665,8 +665,9 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
 // analyze_hsr_safe() hold, also sets the DXIL EarlyDepthStencil entry-point flag (bit 0x8) so Metal
 // enables hardware TBDR HSR against a memoryless Depth32Float attachment.
 // Compute shaders (and pixel shaders with D3D12MTL_A64_ROV=0): early-z depth load + atomicUMax(hi),
-// followed by branch-after-max (D3D12MTL_A64_V2=1, default: winner atomicExchange(lo), tie atomicUMax(lo),
-// loser 0 atomics) or legacy 3 unconditional atomics (D3D12MTL_A64_V2=0).
+// followed by default compute single-branch (D3D12MTL_A64_SW_XCHG=1: winner atomicExchange(lo), loser 0;
+// =0 falls back to A64_V2), branch-after-max (D3D12MTL_A64_V2=1: winner atomicExchange(lo), tie atomicUMax(lo),
+// loser 0 atomics), or legacy 3 unconditional atomics (D3D12MTL_A64_V2=0).
 int rewrite(std::string &ir, std::string &err) {
   std::vector<std::string> L = split_lines(ir);
   static const std::regex atomic_re(
@@ -708,7 +709,8 @@ int rewrite(std::string &ir, std::string &err) {
     if (bases.count(b)) handles.insert(h);
 
   const bool use_rov = g_a64_opts.is_ps && env_flag_opt_in("D3D12MTL_A64_ROV");
-  const bool use_v2 = env_flag_on("D3D12MTL_A64_V2");
+  const bool use_sw_xchg = !g_a64_opts.is_ps && env_flag_on("D3D12MTL_A64_SW_XCHG");
+  const bool use_v2 = !use_sw_xchg && env_flag_on("D3D12MTL_A64_V2");
   const bool use_compact = !getenv("D3D12MTL_A64_PITCH") && env_flag_on("D3D12MTL_A64_COMPACT");
   const bool earlyz = env_flag_on("D3D12MTL_A64_EARLYZ");
   const int hsr_kind = (g_a64_opts.is_ps && g_a64_opts.allow_hsr && env_flag_on("D3D12MTL_A64_HSR")) ? analyze_hsr_safe(L, ir) : 0;
@@ -818,7 +820,18 @@ int rewrite(std::string &ir, std::string &err) {
         }
         out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
                       "hi, i32 undef, i32 undef, i32 " + p + "vh)");
-        if (use_v2) {
+        if (use_sw_xchg) {
+          // D3D12MTL_A64_SW_XCHG=1 (compute default; =0 for A64_V2): single branch after atomicUMax(hi);
+          // drops A64_V2's stale-winner re-read and tie-break branch for better Apple7 SIMD convergence.
+          out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
+          out.push_back("  br i1 " + p + "gt, label %" + blk + "t, label %" + blk + "z");
+          out.push_back(blk + "t:");
+          out.push_back("  " + p + "xc = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 8, i32 " + p +
+                        "lo, i32 undef, i32 undef, i32 " + p + "vl)");
+          out.push_back("  br label %" + blk + "z");
+          out.push_back(blk + "z:");
+          last_block[cur_orig] = blk + "z";
+        } else if (use_v2) {
           out.push_back("  " + p + "lt = icmp ult i32 " + p + "vh, " + p + "oh");
           out.push_back("  br i1 " + p + "lt, label %" + blk + "z, label %" + blk + "v");
           out.push_back(blk + "v:");
@@ -3569,6 +3582,10 @@ bool a64_rov() {
 }
 bool a64_v2() {
   static const bool on = env_flag_on("D3D12MTL_A64_V2");
+  return on;
+}
+bool a64_sw_xchg() {
+  static const bool on = env_flag_on("D3D12MTL_A64_SW_XCHG");
   return on;
 }
 bool a64_compact() {

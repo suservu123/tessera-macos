@@ -522,7 +522,8 @@ public:
       }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
         auto *ei = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
-        if (ei->kind == D3DMTL_EI_DISPATCH || !can_ei_direct_at(ei, cur_emulated, false, false)) {
+        if (ei->kind == D3DMTL_EI_DISPATCH ||
+            (!can_ei_direct_at(ei, cur_emulated, false, false) && !is_hoisted_ei(ei))) {
           g_render_block_op[D3DMTL_CMD_EXECUTE_INDIRECT]++;
           return false;
         }
@@ -640,8 +641,11 @@ public:
     gfx_ = {};
     cmp_ = {};
     heaps_ = {};
-    hoisted_.clear();
-    hoisted_pos_ = 0;
+    pclears_from_prev_list_ = !pclears_.empty();
+    if (!cont_render) {
+      hoisted_.clear();
+      hoisted_pos_ = 0;
+    }
     hoisted_c_.clear();
     hoisted_c_pos_ = 0;
     hoisted_copies_.clear();
@@ -679,6 +683,10 @@ public:
     }
     hoisted_copies_.clear();
     hoisted_copy_pos_ = 0;
+    if (next_stream_count_ == 0) {
+      hoisted_.clear();
+      hoisted_pos_ = 0;
+    }
     if (!rq_pending_.empty() && (!keep_compute || !list_merge())) flush_resolves();
     if (!keep_compute || !list_merge() || !cross_list_clear_) flush_clears(61);
     if (profile_on()) {
@@ -921,6 +929,10 @@ private:
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+      if (smart_clear_flush_ && !pclears_.empty() &&
+          (pclears_from_prev_list_ || (c->flags & D3DMTL_BARRIER_CLEARED_TEX))) {
+        flush_clears(D3DMTL_CMD_BARRIER);
+      }
       if (skip_leading_begin_bars_ > 0 && (c->flags & D3DMTL_BARRIER_BEGIN_RT_ONLY)) {
         skip_leading_begin_bars_--;
         break;
@@ -1732,6 +1744,7 @@ private:
       case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Sint: case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Sint:
       case MTLPixelFormatRGBA32Sint:
         return 2;
+      case MTLPixelFormatA8Unorm:
       case MTLPixelFormatR8Unorm: case MTLPixelFormatRG8Unorm: case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatBGRA8Unorm:
       case MTLPixelFormatR8Snorm: case MTLPixelFormatRG8Snorm: case MTLPixelFormatRGBA8Snorm:
       case MTLPixelFormatR16Unorm: case MTLPixelFormatRG16Unorm: case MTLPixelFormatRGBA16Unorm:
@@ -1767,6 +1780,7 @@ private:
     case MTLPixelFormatR32Sint:     uval[0] = rd_u32(0); return 2;
     case MTLPixelFormatRG32Sint:    uval[0] = rd_u32(0); uval[1] = rd_u32(1); return 2;
     case MTLPixelFormatRGBA32Sint:  for (int i = 0; i < 4; i++) uval[i] = rd_u32(i); return 2;
+    case MTLPixelFormatA8Unorm:     fval[3] = pat[0] / 255.0f; return 0;
     case MTLPixelFormatR8Unorm:     fval[0] = pat[0] / 255.0f; return 0;
     case MTLPixelFormatRG8Unorm:    fval[0] = pat[0] / 255.0f; fval[1] = pat[1] / 255.0f; return 0;
     case MTLPixelFormatRGBA8Unorm:  for (int i = 0; i < 4; i++) fval[i] = pat[i] / 255.0f; return 0;
@@ -1925,6 +1939,31 @@ private:
     return on;
   }
 
+  bool copy_buf_aliases_clear(const d3dmtl_cmd_copy_buffer *c) const {
+    id<MTLBuffer> sb = c->src ? borrow<id<MTLBuffer>>(c->src) : nil;
+    id<MTLBuffer> db = c->dst ? borrow<id<MTLBuffer>>(c->dst) : nil;
+    id<MTLHeap> sh = sb ? sb.heap : nil;
+    id<MTLHeap> dh = db ? db.heap : nil;
+    for (const auto &pc : pclears_) {
+      const d3dmtl_handle th = pc.depth ? pc.dsv.dsv.texture : pc.rtv.texture;
+      if (!th) continue;
+      id<MTLTexture> t = borrow<id<MTLTexture>>(th);
+      if (!t) continue;
+      if (t.buffer != nil && (t.buffer == sb || t.buffer == db)) return true;
+      id<MTLHeap> thp = t.heap;
+      if (thp != nil && (thp == sh || thp == dh)) return true;
+    }
+    return false;
+  }
+
+  bool pclears_has_tex(d3dmtl_handle tex) const {
+    if (!tex) return false;
+    for (const auto &pc : pclears_) {
+      if ((pc.depth ? pc.dsv.dsv.texture : pc.rtv.texture) == tex) return true;
+    }
+    return false;
+  }
+
   // Commands that cannot read or write a render target before the next pass begins.
   bool keeps_pending_clears(const d3dmtl_cmd_header *h) const {
     switch (h->op) {
@@ -1937,10 +1976,34 @@ private:
     case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION: case D3DMTL_CMD_WRITE_IMMEDIATE:
     case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH: // begin_render_pass takes or flushes them
       return true;
+    case D3DMTL_CMD_COPY_BUFFER:
+      return !copy_buf_aliases_clear(reinterpret_cast<const d3dmtl_cmd_copy_buffer *>(h));
     case D3DMTL_CMD_RESOLVE_QUERIES:
       return query_defer_;
+    case D3DMTL_CMD_DISPATCH:
+      return smart_clear_flush_ && !pclears_from_prev_list_;
     case D3DMTL_CMD_EXECUTE_INDIRECT:
+      if (smart_clear_flush_ && !pclears_from_prev_list_) return true;
       return reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind != D3DMTL_EI_DISPATCH;
+    case D3DMTL_CMD_CLEAR_UAV:
+      if (smart_clear_flush_ && !pclears_from_prev_list_) {
+        auto *cu = reinterpret_cast<const d3dmtl_cmd_clear_uav *>(h);
+        return !cu->is_texture || !pclears_has_tex(cu->dst);
+      }
+      return false;
+    case D3DMTL_CMD_COPY_TEX_TO_TEX:
+      if (smart_clear_flush_ && !pclears_from_prev_list_) {
+        auto *ct = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
+        return !pclears_has_tex(ct->src) && !pclears_has_tex(ct->dst);
+      }
+      return false;
+    case D3DMTL_CMD_COPY_TEX_TO_BUF:
+    case D3DMTL_CMD_COPY_BUF_TO_TEX:
+      if (smart_clear_flush_ && !pclears_from_prev_list_) {
+        auto *ctb = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
+        return !pclears_has_tex(ctb->texture);
+      }
+      return false;
     case D3DMTL_CMD_FILL_U64:
       return is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h));
     default:
@@ -1951,6 +2014,7 @@ private:
   void flush_clears(int why = -1) {
     std::vector<PendingClear> list;
     list.swap(pclears_);
+    pclears_from_prev_list_ = false;
     if (profile_on() && !list.empty()) g_clear_why[why >= 0 ? why : std::min<uint32_t>(cur_op_, 60)] += (uint32_t)list.size();
     // Pending colour clears are whole-view clears of distinct attachments: those of one size and sample
     // count (and distinct textures) clear together as the load actions of one pass, not a pass each.
@@ -2550,7 +2614,8 @@ private:
         (used ? taken : rest).push_back(pc);
       }
       pclears_.swap(rest);
-      flush_clears(62);
+      if (!smart_clear_flush_ || pclears_from_prev_list_) flush_clears(62);
+      else if (pclears_.empty()) pclears_from_prev_list_ = false;
       for (auto &pc : taken) {
         if (pc.depth) { ds_clear = &pc; continue; }
         if (pc.rtv.num_rects) continue; // drawn once the pass has begun
@@ -3409,6 +3474,14 @@ private:
   std::vector<const void *> hoisted_copies_;
   size_t hoisted_copy_pos_ = 0;
   const bool hoist_copy_buf_ = live_value("D3D12MTL_HOIST_COPY_BUF", 1) != 0;
+  const bool smart_clear_flush_ = live_value("D3D12MTL_SMART_CLEAR_FLUSH", 1) != 0;
+  const bool ei_hoist_xlist_ = live_value("D3D12MTL_EI_HOIST_XLIST", 1) != 0;
+  bool pclears_from_prev_list_ = false;
+  bool is_hoisted_ei(const void *cmd) const {
+    for (size_t k = hoisted_pos_; k < hoisted_.size(); k++)
+      if (hoisted_[k].cmd == cmd) return true;
+    return false;
+  }
   bool can_ei_direct_at(const d3dmtl_cmd_execute_indirect *c, bool emulated_mesh, bool pred_on, bool count_stats) const {
     if (!ei_direct_ || queue_->ei_stats) return false;
     if (pred_on) { if (count_stats && profile_on()) g_ei_rej_pred++; return false; }
@@ -3498,17 +3571,35 @@ private:
     EiParams *arr;
     uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
     uint32_t widest = 1;
+    uint64_t total_cmds = 0;
     for (size_t i = 0; i < items.size(); i++) {
       HoistedEi e{items[i].c, 0, 0};
       fill_ei_params(&arr[i], items[i].c, items[i].root, items[i].rsize, &e.act, &e.root_base);
       widest = std::max(widest, items[i].c->max_count);
+      total_cmds += items[i].c->max_count;
       hoisted_c_.push_back(e);
     }
-    [enc setComputePipelineState:queue_->ei_prepare_batch];
-    [queue_->aux_args setAddress:base atIndex:0];
-    [enc setArgumentTable:queue_->aux_args];
-    const NSUInteger tx = std::min<NSUInteger>(widest, 64);
-    [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
+    if (total_cmds > 0 && (uint64_t)widest * (uint64_t)items.size() > total_cmds * 2 && total_cmds <= (1ull << 20) &&
+        queue_->ei_prepare_batch_flat) {
+      struct FlatEi { uint32_t item, idx; };
+      FlatEi *fl = nullptr;
+      const uint64_t fl_va = up_.alloc(sizeof(FlatEi) * total_cmds, 16, (void **)&fl);
+      size_t out_k = 0;
+      for (uint32_t i = 0; i < (uint32_t)items.size(); i++)
+        for (uint32_t j = 0; j < items[i].c->max_count; j++) fl[out_k++] = {i, j};
+      [enc setComputePipelineState:queue_->ei_prepare_batch_flat];
+      [queue_->aux_args setAddress:base atIndex:0];
+      [queue_->aux_args setAddress:fl_va atIndex:1];
+      [enc setArgumentTable:queue_->aux_args];
+      [enc dispatchThreads:MTLSizeMake(total_cmds, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(total_cmds, 64), 1, 1)];
+    } else {
+      [enc setComputePipelineState:queue_->ei_prepare_batch];
+      [queue_->aux_args setAddress:base atIndex:0];
+      [enc setArgumentTable:queue_->aux_args];
+      const NSUInteger tx = std::min<NSUInteger>(widest, 64);
+      [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
+    }
     if (cmp_barrier_scope_) {
       note_cmp_stage(MTLStageDispatch);
       [enc barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
@@ -3760,11 +3851,19 @@ private:
       }
       return (ps && !ps->gs && !ps->tess) ? std::max<uint32_t>(1u, ps->gs_inst_mult) : 1u;
     };
+    auto pso_writes_uav = [](const Pipeline *ps) -> bool {
+      if (ps && ps->async) {
+        if (Pipeline *r = ps->async->ready()) ps = r;
+      }
+      return ps && ps->writes_uav;
+    };
     const Pipeline *cur_pso = gfx_.pso;
     bool cur_emulated = is_emulated_pso(cur_pso);
+    bool saw_uav_write = pso_writes_uav(cur_pso);
     struct Item { const d3dmtl_cmd_execute_indirect *c; uint64_t root; uint32_t rsize; uint32_t inst_mult; };
     std::vector<Item> items;
-    if (hoist_first_ && hoist_first_->max_count && hoist_first_->args_va && !can_ei_direct(hoist_first_, cur_emulated))
+    if (hoist_first_ && hoist_first_->max_count && hoist_first_->args_va &&
+        !can_ei_direct_at(hoist_first_, cur_emulated, pred_enabled_, false))
       items.push_back({hoist_first_, root, rsize, pso_imult(cur_pso)});
     bool stop = false;
     for (const uint8_t *p = next_; p < end_ && !stop;) {
@@ -3778,12 +3877,13 @@ private:
         auto *sp = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
         cur_pso = reinterpret_cast<const Pipeline *>((uintptr_t)sp->pso);
         cur_emulated = is_emulated_pso(cur_pso);
+        if (pso_writes_uav(cur_pso)) saw_uav_write = true;
         break;
       }
       case D3DMTL_CMD_EXECUTE_INDIRECT: {
         auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
         if (c->kind == D3DMTL_EI_DISPATCH) { stop = true; break; }
-        if (c->max_count && c->args_va && !can_ei_direct(c, cur_emulated)) {
+        if (c->max_count && c->args_va && !can_ei_direct_at(c, cur_emulated, pred_enabled_, false)) {
           if (c->num_patches) materialize_root();
           items.push_back({c, root, rsize, pso_imult(cur_pso)});
         }
@@ -3797,7 +3897,22 @@ private:
       case D3DMTL_CMD_SET_SO_TARGETS:
       case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
       case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
+      case D3DMTL_CMD_DISCARD:
         break; // do not end a render pass
+      case D3DMTL_CMD_WRITE_IMMEDIATE:
+        if (!clear_batch()) stop = true;
+        break;
+      case D3DMTL_CMD_RESOLVE_QUERIES:
+        if (!query_defer_ || ts_resolve_pending_.size() >= 512) stop = true;
+        break;
+      case D3DMTL_CMD_COPY_BUFFER: {
+        bool was_hoisted = false;
+        for (size_t k = hoisted_copy_pos_; k < hoisted_copies_.size(); k++) {
+          if (hoisted_copies_[k] == h) { was_hoisted = true; break; }
+        }
+        if (!was_hoisted) stop = true;
+        break;
+      }
       case D3DMTL_CMD_SET_SHADING_RATE: {
         if (live_value("D3D12MTL_VRS_VRR", 0) != 0) {
           auto *s = reinterpret_cast<const d3dmtl_cmd_set_shading_rate *>(h);
@@ -3818,6 +3933,97 @@ private:
         break;
       }
       p += h->size;
+    }
+    // Cross-list lookahead: if this list ends in the open render pass (without UAV writes) and
+    // subsequent lists of the same submit continue the exact same render pass (no barrier/clear),
+    // hoist their indirect draws into the same pre-pass so list_continues_pass() keeps the pass open.
+    if (ei_hoist_xlist_ && !stop && !saw_uav_write && pclears_.empty() && stream_keep_open_ &&
+        render_list_merge() && list_merge() && next_streams_ && next_stream_count_ > 0 && !tbdr_dontcare_ &&
+        (gfx_.rts.num_rts || gfx_.rts.dsv.texture)) {
+      for (uint32_t s = 0; s < next_stream_count_ && !stop && !saw_uav_write; s++) {
+        const uint8_t *sp = reinterpret_cast<const uint8_t *>((uintptr_t)next_streams_[s].data);
+        if (!sp || !next_streams_[s].size) break;
+        const uint8_t *send = sp + next_streams_[s].size;
+        cur_pso = nullptr;
+        cur_emulated = false;
+        root = 0;
+        rsize = 16;
+        pending_root = nullptr;
+        bool saw_matching_rt = false;
+        bool saw_action = false;
+        const size_t mark = items.size();
+        for (const uint8_t *p = sp; p < send && !stop;) {
+          auto *h = reinterpret_cast<const d3dmtl_cmd_header *>(p);
+          if (h->size < sizeof(*h) || p + h->size > send) { stop = true; break; }
+          switch (h->op) {
+          case D3DMTL_CMD_SET_RENDER_TARGETS: {
+            auto *rt_cmd = reinterpret_cast<const d3dmtl_cmd_set_render_targets *>(h);
+            if (!same_targets(*rt_cmd, gfx_.rts)) { stop = true; break; }
+            saw_matching_rt = true;
+            break;
+          }
+          case D3DMTL_CMD_SET_ROOT_ARGS:
+            pending_root = reinterpret_cast<const d3dmtl_cmd_set_root_args *>(h);
+            break;
+          case D3DMTL_CMD_SET_PSO: {
+            auto *sp_cmd = reinterpret_cast<const d3dmtl_cmd_set_pso *>(h);
+            cur_pso = reinterpret_cast<const Pipeline *>((uintptr_t)sp_cmd->pso);
+            cur_emulated = is_emulated_pso(cur_pso);
+            if (pso_writes_uav(cur_pso)) saw_uav_write = true;
+            break;
+          }
+          case D3DMTL_CMD_EXECUTE_INDIRECT: {
+            auto *c = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h);
+            if (c->kind == D3DMTL_EI_DISPATCH || !saw_matching_rt || saw_uav_write) { stop = true; break; }
+            saw_action = true;
+            if (c->max_count && c->args_va && !can_ei_direct_at(c, cur_emulated, false, false)) {
+              if (c->num_patches) materialize_root();
+              items.push_back({c, root, rsize, pso_imult(cur_pso)});
+            }
+            break;
+          }
+          case D3DMTL_CMD_DRAW: case D3DMTL_CMD_DRAW_INDEXED: case D3DMTL_CMD_DISPATCH_MESH:
+            if (!saw_matching_rt || saw_uav_write) { stop = true; break; }
+            saw_action = true;
+            break;
+          case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_VERTEX_BUFFERS:
+          case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_SO_TARGETS:
+          case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS:
+          case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS: case D3DMTL_CMD_QUERY:
+          case D3DMTL_CMD_DISCARD:
+            break;
+          case D3DMTL_CMD_WRITE_IMMEDIATE:
+            if (!clear_batch()) stop = true;
+            break;
+          case D3DMTL_CMD_RESOLVE_QUERIES:
+            if (!query_defer_ || ts_resolve_pending_.size() >= 512) stop = true;
+            break;
+          case D3DMTL_CMD_SET_SHADING_RATE: {
+            if (live_value("D3D12MTL_VRS_VRR", 0) != 0) {
+              auto *sr = reinterpret_cast<const d3dmtl_cmd_set_shading_rate *>(h);
+              if (std::max<uint8_t>(1, sr->rate_x) != gfx_.vrs_x || std::max<uint8_t>(1, sr->rate_y) != gfx_.vrs_y) stop = true;
+            }
+            break;
+          }
+          case D3DMTL_CMD_SET_PREDICATION: {
+            auto *pr = reinterpret_cast<const d3dmtl_cmd_set_predication *>(h);
+            if (pr->enabled != 0 && pr->va != 0) stop = true;
+            break;
+          }
+          case D3DMTL_CMD_FILL_U64:
+            if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) stop = true;
+            break;
+          default:
+            stop = true;
+            break;
+          }
+          p += h->size;
+        }
+        if (!saw_matching_rt || !saw_action) {
+          items.resize(mark);
+          break;
+        }
+      }
     }
     if (items.empty()) return;
     const bool fuse = fuse_ei_prepass_ && kind_ == Kind::Compute;
@@ -3858,17 +4064,35 @@ private:
     EiParams *arr;
     uint64_t base = up_.alloc(sizeof(EiParams) * items.size(), 16, (void **)&arr);
     uint32_t widest = 1;
+    uint64_t total_cmds = 0;
     for (size_t i = 0; i < items.size(); i++) {
       HoistedEi e{items[i].c, 0, 0};
       fill_ei_params(&arr[i], items[i].c, items[i].root, items[i].rsize, &e.act, &e.root_base, items[i].inst_mult);
       widest = std::max(widest, items[i].c->max_count);
+      total_cmds += items[i].c->max_count;
       hoisted_.push_back(e);
     }
-    [enc setComputePipelineState:queue_->ei_prepare_batch];
-    [queue_->aux_args setAddress:base atIndex:0];
-    [enc setArgumentTable:queue_->aux_args];
-    const NSUInteger tx = std::min<NSUInteger>(widest, 64);
-    [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
+    if (total_cmds > 0 && (uint64_t)widest * (uint64_t)items.size() > total_cmds * 2 && total_cmds <= (1ull << 20) &&
+        queue_->ei_prepare_batch_flat) {
+      struct FlatEi { uint32_t item, idx; };
+      FlatEi *fl = nullptr;
+      const uint64_t fl_va = up_.alloc(sizeof(FlatEi) * total_cmds, 16, (void **)&fl);
+      size_t out_k = 0;
+      for (uint32_t i = 0; i < (uint32_t)items.size(); i++)
+        for (uint32_t j = 0; j < items[i].c->max_count; j++) fl[out_k++] = {i, j};
+      [enc setComputePipelineState:queue_->ei_prepare_batch_flat];
+      [queue_->aux_args setAddress:base atIndex:0];
+      [queue_->aux_args setAddress:fl_va atIndex:1];
+      [enc setArgumentTable:queue_->aux_args];
+      [enc dispatchThreads:MTLSizeMake(total_cmds, 1, 1)
+          threadsPerThreadgroup:MTLSizeMake(std::min<NSUInteger>(total_cmds, 64), 1, 1)];
+    } else {
+      [enc setComputePipelineState:queue_->ei_prepare_batch];
+      [queue_->aux_args setAddress:base atIndex:0];
+      [enc setArgumentTable:queue_->aux_args];
+      const NSUInteger tx = std::min<NSUInteger>(widest, 64);
+      [enc dispatchThreads:MTLSizeMake(widest, items.size(), 1) threadsPerThreadgroup:MTLSizeMake(tx, std::max<NSUInteger>(1, 64 / tx), 1)];
+    }
     if (fuse) {
       [enc setArgumentTable:queue_->args];
       cmp_.pso_dirty = true;
@@ -3882,6 +4106,7 @@ private:
   // Indirect draws through emulated geometry/tessellation: a compute pass (it ends the render pass) turns each
   // packed command into its draw info and object threadgroup count, then one indirect mesh draw per command.
   void execute_indirect_mesh(const d3dmtl_cmd_execute_indirect *c, uint64_t act_base, uint64_t act_stride, uint64_t root_base) {
+    struct Inval { Replayer *r; ~Inval() { r->invalidate_args_cache(); } } inv{this};
     const bool indexed = c->kind == D3DMTL_EI_DRAW_INDEXED;
     IRDrawInfo info;
     MTLSize obj, mesh;
@@ -3919,7 +4144,6 @@ private:
   }
 
   void execute_indirect(const d3dmtl_cmd_execute_indirect *c) {
-    struct Inval { Replayer *r; ~Inval() { r->invalidate_args_cache(); } } inv{this};
     if (!c->max_count || !c->args_va) return;
     sum_->indirect++;
     sum_->ei_commands += c->max_count;
@@ -4000,6 +4224,7 @@ private:
           cmp_.pso_dirty = true;
         } else {
           g_ei_unhoisted++;
+          invalidate_args_cache();
           end_encoder();
           id<MTL4ComputeCommandEncoder> enc = [cb_ computeCommandEncoder];
           g_enc_site[7]++;
@@ -4061,6 +4286,7 @@ private:
         [render_ drawMeshThreadgroupsWithIndirectBuffer:act_base + i * act_stride threadsPerObjectThreadgroup:mesh_object_threads()
                               threadsPerMeshThreadgroup:gfx_.pso->mesh_threads];
       }
+      if (root_base) bound_root_args_ = 0;
       return;
     }
     const uint16_t default_index_mode = c->kind == D3DMTL_EI_DRAW_INDEXED ? (uint16_t)(gfx_.ib.index_type + 1) : 0;
@@ -4079,17 +4305,42 @@ private:
       BERR("ExecuteIndirect: indexed draws without an index buffer");
       return;
     }
+    const bool has_root = (root_base != 0);
+    const bool has_vb = (shared_args && c->num_vb_args > 0);
+    const bool has_ib = (shared_args && c->has_ib_arg);
+    const MTLPrimitiveType prim = (MTLPrimitiveType)c->primitive;
+    id<MTL4ArgumentTable> args_tbl = queue_->args;
+    if (!has_root && !has_vb && !has_ib) {
+      if (c->kind == D3DMTL_EI_DRAW) {
+        for (uint32_t i = 0; i < c->max_count; i++) {
+          const uint64_t act = act_base + (uint64_t)i * act_stride;
+          [args_tbl setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+          [render_ drawPrimitives:prim indirectBuffer:act];
+        }
+      } else if (gfx_.ib.va) {
+        const MTLIndexType idx_type = (MTLIndexType)gfx_.ib.index_type;
+        const uint64_t ib_va = gfx_.ib.va;
+        const uint32_t ib_size = gfx_.ib.size;
+        for (uint32_t i = 0; i < c->max_count; i++) {
+          const uint64_t act = act_base + (uint64_t)i * act_stride;
+          [args_tbl setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
+          [render_ drawIndexedPrimitives:prim indexType:idx_type
+                             indexBuffer:ib_va indexBufferLength:ib_size indirectBuffer:act];
+        }
+      }
+      return;
+    }
     for (uint32_t i = 0; i < c->max_count; i++) {
-      uint64_t act = act_base + i * act_stride;
-      if (root_base) [queue_->args setAddress:root_base + (uint64_t)i * root_size atIndex:kIRArgumentBufferBindPoint];
+      const uint64_t act = act_base + (uint64_t)i * act_stride;
+      if (has_root) [args_tbl setAddress:root_base + (uint64_t)i * root_size atIndex:kIRArgumentBufferBindPoint];
       const uint64_t cmd_off = (uint64_t)i * c->stride;
-      if (shared_args && c->num_vb_args > 0) {
+      if (has_vb) {
         for (uint32_t v = 0; v < c->num_vb_args && v < D3DMTL_MAX_EI_VBS; v++) {
           if (cmd_off + c->vb_offsets[v] + 16 <= shared_avail) {
             struct { uint64_t va; uint32_t size; uint32_t stride; } vbv;
             memcpy(&vbv, shared_args + cmd_off + c->vb_offsets[v], 16);
             if (c->vb_slots[v] < D3DMTL_MAX_VERTEX_BUFFERS && vbv.va) {
-              [queue_->args setAddress:vbv.va attributeStride:vbv.stride atIndex:kIRVertexBufferBindPoint + c->vb_slots[v]];
+              [args_tbl setAddress:vbv.va attributeStride:vbv.stride atIndex:kIRVertexBufferBindPoint + c->vb_slots[v]];
             }
           }
         }
@@ -4097,20 +4348,30 @@ private:
       uint64_t ib_va = gfx_.ib.va;
       uint32_t ib_size = gfx_.ib.size;
       uint32_t ib_type = gfx_.ib.index_type;
-      if (shared_args && c->has_ib_arg && cmd_off + c->ib_offset + 16 <= shared_avail) {
+      if (has_ib && cmd_off + c->ib_offset + 16 <= shared_avail) {
         struct { uint64_t va; uint32_t size; uint32_t fmt; } ibv;
         memcpy(&ibv, shared_args + cmd_off + c->ib_offset, 16);
         ib_va = ibv.va;
         ib_size = ibv.size;
         ib_type = (ibv.fmt == 42u) ? (uint32_t)MTLIndexTypeUInt32 : (uint32_t)MTLIndexTypeUInt16;
-        [queue_->args setAddress:draw_uniforms_va((uint16_t)(ib_type + 1)) atIndex:kIRArgumentBufferUniformsBindPoint];
+        [args_tbl setAddress:draw_uniforms_va((uint16_t)(ib_type + 1)) atIndex:kIRArgumentBufferUniformsBindPoint];
       }
-      [queue_->args setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint]; // MSC reads the same struct
+      [args_tbl setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint]; // MSC reads the same struct
       if (c->kind == D3DMTL_EI_DRAW)
-        [render_ drawPrimitives:(MTLPrimitiveType)c->primitive indirectBuffer:act];
+        [render_ drawPrimitives:prim indirectBuffer:act];
       else if (ib_va)
-        [render_ drawIndexedPrimitives:(MTLPrimitiveType)c->primitive indexType:(MTLIndexType)ib_type
+        [render_ drawIndexedPrimitives:prim indexType:(MTLIndexType)ib_type
                            indexBuffer:ib_va indexBufferLength:ib_size indirectBuffer:act];
+    }
+    if (has_root) bound_root_args_ = 0;
+    if (has_vb) {
+      for (uint32_t v = 0; v < c->num_vb_args && v < D3DMTL_MAX_EI_VBS; v++) {
+        const uint32_t slot = c->vb_slots[v];
+        if (slot < D3DMTL_MAX_VERTEX_BUFFERS) {
+          bound_vbs_[slot] = {};
+          vb_dirty_mask_ |= (1u << slot);
+        }
+      }
     }
   }
 
@@ -5491,6 +5752,8 @@ NSString *const kEiPrepareSource = @
 "kernel void ei_prepare(device const Params &p [[buffer(0)]], uint i [[thread_position_in_grid]]) { prepare(p, i); }\n"
 "// All pre-passes of a render pass in one dispatch: row y = ExecuteIndirect y, column x = its command x.\n"
 "kernel void ei_prepare_batch(device const Params *ps [[buffer(0)]], uint2 g [[thread_position_in_grid]]) { prepare(ps[g.y], g.x); }\n"
+"struct FlatEi { uint item, idx; };\n"
+"kernel void ei_prepare_batch_flat(device const Params *ps [[buffer(0)]], device const FlatEi *fl [[buffer(1)]], uint g [[thread_position_in_grid]]) { FlatEi e = fl[g]; prepare(ps[e.item], e.idx); }\n"
 "// ExecuteIndirect through emulated geometry/tessellation: per packed command, its IRRuntimeDrawInfo (keeping GS\n"
 "// [instance(N)] from reflection) and its object threadgroup count (MTLDispatchThreadgroupsIndirectArguments).\n"
 "struct MeshParams { ulong act, out; uint max, stride, overlap, gs; uint info[6]; };\n"
@@ -5740,7 +6003,7 @@ inline bool skip_self_wait_on() { return live_value("D3D12MTL_SKIP_SELF_WAIT", 1
 inline int cb_batch_limit() {
   const int v = (int)live_value("D3D12MTL_CB_BATCH", -1);
   if (v >= 0) return v;
-  // Under heavy GPU load (<33 FPS), commit immediately so GPU never sits idle behind held
+  // Under heavy GPU load (<50 FPS), commit immediately so GPU never sits idle behind held
   // OpenBatch submits/signals while RHIInterruptThread waits on fences.
   if (pacing_heavy_gpu()) return 1;
   return 16;
@@ -5748,7 +6011,7 @@ inline int cb_batch_limit() {
 inline bool open_cb_merge_on() { return live_value("D3D12MTL_OPEN_CB_MERGE", 1) != 0; }
 // Early-kick open_batch / batched_cbs under Reflex On + Boost (ll_mode >= 2): start GPU work
 // mid-frame (~1 ms / 4 submits / 20 encoders) to cut 2-4 ms latency and reduce GPU idle bubbles.
-// Disabled automatically when heavily GPU-bound (<33 FPS) unless forced via D3D12MTL_LL_EARLY_KICK=2.
+// Disabled automatically when heavily GPU-bound (<50 FPS) unless forced via D3D12MTL_LL_EARLY_KICK=2.
 inline bool ll_early_kick_on() {
   const double v = live_value("D3D12MTL_LL_EARLY_KICK", 1.0);
   if (v <= 0.0 || pacing_active_low_latency() < 2) return false;
@@ -5836,6 +6099,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!ei_lib) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare = ei_prepare_pipeline(d, ei_lib, @"ei_prepare"))) return D3DMTL_E_FAIL;
   if (!(Q->ei_prepare_batch = ei_prepare_pipeline(d, ei_lib, @"ei_prepare_batch"))) return D3DMTL_E_FAIL;
+  if (!(Q->ei_prepare_batch_flat = ei_prepare_pipeline(d, ei_lib, @"ei_prepare_batch_flat"))) return D3DMTL_E_FAIL;
   if (!(Q->ei_mesh = ei_prepare_pipeline(d, ei_lib, @"ei_mesh"))) return D3DMTL_E_FAIL;
   if (!(Q->write_immediate = ei_prepare_pipeline(d, ei_lib, @"write_immediate"))) return D3DMTL_E_FAIL;
   if (!(Q->resolve_queries = ei_prepare_pipeline(d, ei_lib, @"resolve_queries"))) return D3DMTL_E_FAIL;

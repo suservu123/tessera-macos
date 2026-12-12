@@ -1070,6 +1070,135 @@ test_post_present(void) {
   }
 }
 
+/* Global device MTLResidencySet skips per-CB cb_residency commits, and lazy bump handles small + >256 KB overflow */
+static void
+test_client_residency_and_lazy_bump(void) {
+  int m3 = getenv("TESSERA_D3D11_METAL4") && getenv("TESSERA_D3D11_METAL4")[0] == '0';
+  @autoreleasepool {
+    obj_handle_t lib = library_from(kChainSrc);
+    obj_handle_t inc = compute_pso(lib, "inc");
+    obj_handle_t clib = library_from(kComputeSrc);
+    obj_handle_t k0 = compute_pso(clib, "k0");
+    void *pa = NULL, *pb = NULL;
+    obj_handle_t ba = new_buffer(256, &pa);
+    obj_handle_t bb = new_buffer(256, &pb);
+    ((uint32_t *)pa)[0] = 41;
+    ((uint32_t *)pb)[0] = 0;
+
+    obj_handle_t err = 0;
+    obj_handle_t rset = MTLDevice_newResidencySet(dev, 8, &err);
+    CHECK(rset != 0 && err == 0, "client MTLResidencySet created");
+    obj_handle_t allocs[2] = {ba, bb};
+    MTLResidencySet_addAllocations(rset, allocs, 2);
+    MTLResidencySet_commit(rset);
+    MTLCommandQueue_addResidencySet(queue, rset);
+
+    uint64_t c0 = 0, s0 = 0, c1 = 0, s1 = 0, c2 = 0, s2 = 0, c3 = 0, s3 = 0, c4 = 0, s4 = 0;
+    d3d11_m4_get_client_residency_stats(&c0, &s0);
+
+    obj_handle_t cb = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb);
+    obj_handle_t ce = MTLCommandBuffer_computeCommandEncoder(cb, false);
+    struct wmtcmd_compute_setpso sp = {.type = WMTComputeCommandSetPSO, .pso = inc, .threadgroup_size = {64, 1, 1}};
+    struct wmtcmd_compute_setbuffer sb0 = {.type = WMTComputeCommandSetBuffer, .buffer = ba, .index = 0};
+    struct wmtcmd_compute_setbuffer sb1 = {.type = WMTComputeCommandSetBuffer, .buffer = bb, .index = 1};
+    struct wmtcmd_compute_dispatch d = {.type = WMTComputeCommandDispatch, .size = {1, 1, 1}};
+    LINK(sp, sb0);
+    LINK(sb0, sb1);
+    LINK(sb1, d);
+    MTLComputeCommandEncoder_encodeCommands(ce, (struct wmtcmd_base *)&sp);
+    MTLCommandEncoder_endEncoding(ce);
+    finish(cb);
+    NSObject_release(cb);
+
+    d3d11_m4_get_client_residency_stats(&c1, &s1);
+    CHECK(((uint32_t *)pb)[0] == 42, "globally resident compute inc: got %u (want 42)", ((uint32_t *)pb)[0]);
+    if (!m3)
+      CHECK(c1 == c0 && s1 >= s0 + 2,
+            "global residency skipped per-CB residency commit (commits=+%llu skips=+%llu)",
+            c1 - c0, s1 - s0);
+
+    /* Even after removing from client residency set, device global residency keeps registered buffers resident */
+    MTLResidencySet_removeAllocations(rset, allocs, 2);
+    MTLResidencySet_commit(rset);
+    ((uint32_t *)pa)[0] = 99;
+    obj_handle_t cb2 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb2);
+    obj_handle_t ce2 = MTLCommandBuffer_computeCommandEncoder(cb2, false);
+    MTLComputeCommandEncoder_encodeCommands(ce2, (struct wmtcmd_base *)&sp);
+    MTLCommandEncoder_endEncoding(ce2);
+    finish(cb2);
+    NSObject_release(cb2);
+
+    d3d11_m4_get_client_residency_stats(&c2, &s2);
+    CHECK(((uint32_t *)pb)[0] == 100, "post-client-remove compute inc: got %u (want 100)", ((uint32_t *)pb)[0]);
+    if (!m3)
+      CHECK(c2 == c1 && s2 >= s1 + 2,
+            "global residency remained active after client set remove (commits=+%llu skips=+%llu)",
+            c2 - c1, s2 - s1);
+
+    /* Lazy bump small allocation (16B) uses globally resident slot->bump with zero per-CB residency commits */
+    ((uint32_t *)pa)[0] = 10;
+    ((uint32_t *)pb)[0] = 0;
+    uint32_t params_small[4] = {3, 7, 0, 0};
+    obj_handle_t cb3 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb3);
+    obj_handle_t ce3 = MTLCommandBuffer_computeCommandEncoder(cb3, false);
+    struct wmtcmd_compute_setpso spk = {.type = WMTComputeCommandSetPSO, .pso = k0, .threadgroup_size = {64, 1, 1}};
+    struct wmtcmd_compute_setbytes bys = {.type = WMTComputeCommandSetBytes, .length = sizeof(params_small), .index = 2};
+    bys.bytes.ptr = params_small;
+    LINK(spk, sb0);
+    LINK(sb0, sb1);
+    LINK(sb1, bys);
+    LINK(bys, d);
+    MTLComputeCommandEncoder_encodeCommands(ce3, (struct wmtcmd_base *)&spk);
+    MTLCommandEncoder_endEncoding(ce3);
+    finish(cb3);
+    NSObject_release(cb3);
+
+    d3d11_m4_get_client_residency_stats(&c3, &s3);
+    CHECK(((uint32_t *)pb)[0] == 37, "lazy bump small SetBytes: got %u (want 37)", ((uint32_t *)pb)[0]);
+    if (!m3)
+      CHECK(c3 == c2, "lazy slot->bump skipped per-CB residency commit (commits=+%llu)", c3 - c2);
+
+    /* Lazy bump >256 KB overflow (70 x 4096B = 280 KB) allocates transient extra buffer cleanly */
+    enum { NOVER = 70 };
+    uint32_t big_block[1024];
+    memset(big_block, 0, sizeof(big_block));
+    big_block[0] = 5;
+    big_block[1] = 11;
+    struct wmtcmd_compute_setbytes over_cmds[NOVER];
+    ((uint32_t *)pa)[0] = 12;
+    ((uint32_t *)pb)[0] = 0;
+    obj_handle_t cb4 = MTLCommandQueue_commandBuffer(queue);
+    NSObject_retain(cb4);
+    obj_handle_t ce4 = MTLCommandBuffer_computeCommandEncoder(cb4, false);
+    LINK(spk, sb0);
+    LINK(sb0, sb1);
+    struct wmtcmd_base *tail = (struct wmtcmd_base *)&sb1;
+    for (int i = 0; i < NOVER; i++) {
+      over_cmds[i] = (struct wmtcmd_compute_setbytes){.type = WMTComputeCommandSetBytes, .length = sizeof(big_block), .index = 2};
+      over_cmds[i].bytes.ptr = big_block;
+      tail->next.ptr = &over_cmds[i];
+      tail = (struct wmtcmd_base *)&over_cmds[i];
+    }
+    tail->next.ptr = &d;
+    MTLComputeCommandEncoder_encodeCommands(ce4, (struct wmtcmd_base *)&spk);
+    MTLCommandEncoder_endEncoding(ce4);
+    finish(cb4);
+    NSObject_release(cb4);
+
+    d3d11_m4_get_client_residency_stats(&c4, &s4);
+    CHECK(((uint32_t *)pb)[0] == 71, "lazy bump >256KB overflow SetBytes: got %u (want 71)", ((uint32_t *)pb)[0]);
+    if (!m3)
+      CHECK(c4 == c3 + 1, "bump overflow transient extra committed via cb_residency (commits=+%llu)", c4 - c3);
+
+    NSObject_release(rset);
+    NSObject_release(ba);
+    NSObject_release(bb);
+  }
+}
+
 int
 main(void) {
   @autoreleasepool {
@@ -1090,6 +1219,7 @@ main(void) {
     test_residency_eviction();
     test_hazard_large_working_set();
     test_encoder_and_cb_lifetime();
+    test_client_residency_and_lazy_bump();
     if (!(mode && mode[0] == '0') && getenv("TESSERA_D3D11_POST") && atoi(getenv("TESSERA_D3D11_POST")) != 0)
       test_post_present();
     test_benchmark();

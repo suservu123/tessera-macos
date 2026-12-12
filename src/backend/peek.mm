@@ -62,7 +62,7 @@ int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
   case MTLPixelFormatR16Float: o[0] = h2f(*(const uint16_t *)p); return 1;
   case MTLPixelFormatRGBA32Float: memcpy(o, p, 16); return 4;
   case MTLPixelFormatRG32Float: memcpy(o, p, 8); return 2;
-  case MTLPixelFormatR32Float: memcpy(o, p, 4); return 1;
+  case MTLPixelFormatR32Float: case MTLPixelFormatDepth32Float: memcpy(o, p, 4); return 1;
   case MTLPixelFormatRG11B10Float: {
     uint32_t v; memcpy(&v, p, 4);
     o[0] = f11(v & 0x7ff, 6); o[1] = f11((v >> 11) & 0x7ff, 6); o[2] = f11(v >> 22, 5); return 3;
@@ -75,7 +75,7 @@ int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
     uint32_t v; memcpy(&v, p, 4);
     o[0] = (v & 1023) / 1023.0f; o[1] = ((v >> 10) & 1023) / 1023.0f; o[2] = ((v >> 20) & 1023) / 1023.0f; return 3;
   }
-  case MTLPixelFormatR8Unorm: o[0] = p[0] / 255.0f; return 1;
+  case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: o[0] = p[0] / 255.0f; return 1;
   case MTLPixelFormatR16Unorm: case MTLPixelFormatDepth16Unorm: o[0] = *(const uint16_t *)p / 65535.0f; return 1;
   case MTLPixelFormatR8Uint: o[0] = (float)p[0]; return 1;
   case MTLPixelFormatRG8Unorm: o[0] = p[0] / 255.0f; o[1] = p[1] / 255.0f; return 2;
@@ -110,9 +110,9 @@ uint32_t peek_bpp(MTLPixelFormat f) {
   switch (f) {
   case MTLPixelFormatRGBA32Float: return 16;
   case MTLPixelFormatRGBA16Float: case MTLPixelFormatRG32Float: return 8;
-  case MTLPixelFormatR8Unorm: case MTLPixelFormatR8Uint: return 1;
+  case MTLPixelFormatR8Unorm: case MTLPixelFormatA8Unorm: case MTLPixelFormatR8Uint: return 1;
   case MTLPixelFormatRG8Unorm: case MTLPixelFormatR16Float: case MTLPixelFormatR16Unorm: case MTLPixelFormatDepth16Unorm: return 2;
-  case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatRG11B10Float:
+  case MTLPixelFormatRG16Float: case MTLPixelFormatR32Float: case MTLPixelFormatDepth32Float: case MTLPixelFormatRG11B10Float:
   case MTLPixelFormatRGBA8Unorm: case MTLPixelFormatRGBA8Unorm_sRGB: case MTLPixelFormatBGRA8Unorm:
   case MTLPixelFormatBGRA8Unorm_sRGB: case MTLPixelFormatRGB10A2Unorm: case MTLPixelFormatR32Uint: return 4;
   default: return 0;

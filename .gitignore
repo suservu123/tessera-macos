@@ -8,6 +8,7 @@
 /third_party/mtld3d/
 # local R&D sandbox (kept locally, not pushed)
 /experiment/
+/.codegraph/
 **/__pycache__/
 *.pyc
 .DS_Store

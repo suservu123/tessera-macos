@@ -50,6 +50,10 @@ void d3d11_m4_on_retain(id obj);
 /* call before releasing a handle: when the last client ref (+ child views) dies, evicts safely from residency */
 void d3d11_m4_before_release(id obj);
 void d3d11_m4_queue_add_residency_set(id queue, id set);
+void d3d11_m4_residency_set_add(id set, const id *allocs, NSUInteger count);
+void d3d11_m4_residency_set_remove(id set, const id *allocs, NSUInteger count);
+void d3d11_m4_residency_set_remove_all(id set);
+void d3d11_m4_residency_set_commit(id set);
 
 /* queue + command buffer */
 id d3d11_m4_new_queue(id<MTLDevice> device);
@@ -96,6 +100,7 @@ id d3d11_m4_new_tile_pso(id<MTLDevice> device, const struct WMTTileRenderPipelin
 void d3d11_m4_get_stats(uint64_t *queue_barriers, uint64_t *stage_all_barriers, uint64_t *m4_psos_compiled);
 void d3d11_m4_get_residency_stats(uint64_t *live_roots, uint64_t *evicted_roots, uint64_t *pending_evicts,
                                   uint64_t *transient_sets);
+void d3d11_m4_get_client_residency_stats(uint64_t *cb_res_commits, uint64_t *client_res_skips);
 void d3d11_m4_get_live_objects(uint64_t *live_cbs, uint64_t *live_encoders);
 void d3d11_m4_reset_stats(void);
 

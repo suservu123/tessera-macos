@@ -119,7 +119,10 @@ HRESULT make_blobs(const std::vector<uint8_t> &data, ID3DBlob **ppBlob, ID3DBlob
 // ---- RootSignature ----
 
 RootSignature::RootSignature(Device *device, const void *blob, size_t size)
-    : ComObject(device), blob_((const uint8_t *)blob, (const uint8_t *)blob + size) {}
+    : ComObject(device), blob_((const uint8_t *)blob, (const uint8_t *)blob + size) {
+  static std::atomic<uint64_t> next_uid{1};
+  uid_ = next_uid.fetch_add(1, std::memory_order_relaxed);
+}
 
 namespace {
 
@@ -246,6 +249,9 @@ HRESULT RootSignature::init() {
     return E_INVALIDARG;
   }
   if (rs.params.size() > D3DMTL_MAX_ROOT_PARAMS) return E_INVALIDARG;
+  params_ = rs.params;
+  ranges_ = rs.ranges;
+  samplers_ = rs.samplers;
   for (auto &p : rs.params) {
     if (p.type != D3DMTL_ROOT_PARAM_TABLE) continue;
     if (p.ranges + p.num_ranges > rs.ranges.size()) return E_INVALIDARG;
@@ -271,6 +277,148 @@ HRESULT RootSignature::init() {
   offsets_.assign(a.param_offset, a.param_offset + rs.params.size());
   for (auto &p : rs.params) types_.push_back(p.type);
   return S_OK;
+}
+
+const RootRemapPlan *RootSignature::remap_to(const RootSignature *dst) const {
+  std::lock_guard<std::mutex> g(remap_lock_);
+  if (auto it = remap_cache_.find(dst->uid()); it != remap_cache_.end()) return it->second.get();
+
+  struct ExpRange {
+    uint32_t param_idx;
+    uint32_t type;
+    uint32_t base_reg;
+    uint32_t num_descs;
+    uint32_t space;
+    uint32_t table_off;
+    uint32_t vis;
+  };
+  auto expand = [](const RootSignature *rs) {
+    std::vector<ExpRange> out;
+    for (uint32_t i = 0; i < rs->params_.size(); i++) {
+      const auto &p = rs->params_[i];
+      if (p.type != D3DMTL_ROOT_PARAM_TABLE) continue;
+      uint32_t next_off = 0;
+      for (uint32_t k = 0; k < p.num_ranges && p.ranges + k < rs->ranges_.size(); k++) {
+        const auto &r = rs->ranges_[p.ranges + k];
+        const uint32_t off = (r.offset_from_table_start == 0xffffffffu) ? next_off : r.offset_from_table_start;
+        out.push_back({i, r.type, r.base_register, r.num_descriptors, r.register_space, off, p.visibility});
+        next_off = (r.num_descriptors == 0xffffffffu) ? off : off + r.num_descriptors;
+      }
+    }
+    return out;
+  };
+  auto vis_score = [](uint32_t sv, uint32_t dv) -> int {
+    if (sv == dv) return 2;
+    if (sv == D3D12_SHADER_VISIBILITY_ALL || dv == D3D12_SHADER_VISIBILITY_ALL) return 1;
+    return 0;
+  };
+  auto reg_end = [](uint32_t base, uint32_t num) -> uint64_t {
+    return num == 0xffffffffu ? UINT64_MAX : (uint64_t)base + num;
+  };
+
+  const std::vector<ExpRange> src_ranges = expand(this);
+  const std::vector<ExpRange> dst_ranges = expand(dst);
+  auto plan = std::make_unique<RootRemapPlan>();
+  std::vector<bool> src_used(params_.size(), false);
+
+  for (uint32_t j = 0; j < dst->params_.size(); j++) {
+    const auto &dp = dst->params_[j];
+    if (dp.type == D3DMTL_ROOT_PARAM_TABLE) {
+      bool any_match = false;
+      bool conflict = false;
+      uint32_t chosen_src = 0;
+      int64_t chosen_delta = 0;
+      for (const auto &dr : dst_ranges) {
+        if (dr.param_idx != j) continue;
+        const uint64_t d_lo = dr.base_reg, d_hi = reg_end(dr.base_reg, dr.num_descs);
+        int best_vs = 0;
+        bool best_exact_base = false;
+        uint64_t best_overlap = 0;
+        uint32_t best_src = 0;
+        int64_t best_delta = 0;
+        bool found = false;
+        for (const auto &sr : src_ranges) {
+          if (sr.type != dr.type || sr.space != dr.space) continue;
+          const int vs = vis_score(sr.vis, dr.vis);
+          if (!vs) continue;
+          const uint64_t s_lo = sr.base_reg, s_hi = reg_end(sr.base_reg, sr.num_descs);
+          if (s_lo >= d_hi || d_lo >= s_hi) continue;
+          const uint64_t ov = std::min(s_hi, d_hi) - std::max(s_lo, d_lo);
+          const bool exact_base = sr.base_reg == dr.base_reg;
+          const int64_t delta_descs = ((int64_t)sr.table_off - (int64_t)dr.table_off) - ((int64_t)sr.base_reg - (int64_t)dr.base_reg);
+          const int64_t byte_delta = delta_descs * (int64_t)D3DMTL_DESCRIPTOR_SIZE;
+          if (found && (sr.param_idx != best_src || byte_delta != best_delta) && vs == best_vs) conflict = true;
+          if (!found || vs > best_vs || (vs == best_vs && exact_base && !best_exact_base) ||
+              (vs == best_vs && exact_base == best_exact_base && ov > best_overlap)) {
+            found = true;
+            best_vs = vs;
+            best_exact_base = exact_base;
+            best_overlap = ov;
+            best_src = sr.param_idx;
+            best_delta = byte_delta;
+          }
+        }
+        if (found) {
+          if (!any_match) {
+            any_match = true;
+            chosen_src = best_src;
+            chosen_delta = best_delta;
+          } else if (chosen_src != best_src || chosen_delta != best_delta) {
+            conflict = true;
+          }
+        }
+      }
+      if (any_match) {
+        if (conflict) plan->exact = false;
+        plan->ops.push_back({dst->param_offset(j), param_offset(chosen_src), 0u, chosen_delta});
+        src_used[chosen_src] = true;
+      }
+    } else if (dp.type == D3DMTL_ROOT_PARAM_CBV || dp.type == D3DMTL_ROOT_PARAM_SRV || dp.type == D3DMTL_ROOT_PARAM_UAV) {
+      int best_vs = 0;
+      uint32_t best_src = 0;
+      for (uint32_t i = 0; i < params_.size(); i++) {
+        const auto &sp = params_[i];
+        if (sp.type != dp.type || sp.shader_register != dp.shader_register || sp.register_space != dp.register_space) continue;
+        const int vs = vis_score(sp.visibility, dp.visibility);
+        if (vs > best_vs) { best_vs = vs; best_src = i; }
+      }
+      if (best_vs) {
+        plan->ops.push_back({dst->param_offset(j), param_offset(best_src), 8u, 0});
+        src_used[best_src] = true;
+      }
+    } else if (dp.type == D3DMTL_ROOT_PARAM_CONSTANTS) {
+      int best_vs = 0;
+      uint32_t best_src = 0;
+      for (uint32_t i = 0; i < params_.size(); i++) {
+        const auto &sp = params_[i];
+        if (sp.type != dp.type || sp.shader_register != dp.shader_register || sp.register_space != dp.register_space) continue;
+        const int vs = vis_score(sp.visibility, dp.visibility);
+        if (vs > best_vs) { best_vs = vs; best_src = i; }
+      }
+      if (best_vs) {
+        const uint32_t bytes = std::min(params_[best_src].num_32bit_values, dp.num_32bit_values) * 4u;
+        plan->ops.push_back({dst->param_offset(j), param_offset(best_src), bytes, 0});
+        src_used[best_src] = true;
+      }
+    }
+  }
+
+  if (!samplers_.empty() &&
+      (samplers_.size() != dst->samplers_.size() ||
+       memcmp(samplers_.data(), dst->samplers_.data(), samplers_.size() * sizeof(d3dmtl_static_sampler)) != 0))
+    plan->exact = false;
+
+  uint32_t unmapped_src = 0;
+  for (bool u : src_used) if (!u) unmapped_src++;
+  if (!plan->exact || unmapped_src > 0) {
+    static std::atomic<int> n_warn{0};
+    if (n_warn.fetch_add(1, std::memory_order_relaxed) < 16)
+      D3D12MTL_ERR("root signature remap: src(%zu params) -> dst(%zu params) incomplete (exact=%d, unmapped_src=%u)",
+                   params_.size(), dst->params_.size(), (int)plan->exact, unmapped_src);
+  }
+  const RootRemapPlan *ret = plan.get();
+  remap_cache_.emplace(dst->uid(), std::move(plan));
+  return ret;
 }
 
 RootSignature::~RootSignature() {

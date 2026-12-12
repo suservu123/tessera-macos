@@ -3150,7 +3150,9 @@ static NTSTATUS
 _MTLResidencySet_addAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set addAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  const id *allocs = (const id *)params->allocations.ptr;
+  [set addAllocations:(id<MTLAllocation> const *)allocs count:params->count];
+  d3d11_m4_residency_set_add(set, allocs, params->count);
   return STATUS_SUCCESS;
 }
 
@@ -3158,7 +3160,9 @@ static NTSTATUS
 _MTLResidencySet_removeAllocations(void *obj) {
   struct unixcall_mtlresidencyset_addallocations *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->set;
-  [set removeAllocations:(id<MTLAllocation> const *)params->allocations.ptr count:params->count];
+  const id *allocs = (const id *)params->allocations.ptr;
+  d3d11_m4_residency_set_remove(set, allocs, params->count);
+  [set removeAllocations:(id<MTLAllocation> const *)allocs count:params->count];
   return STATUS_SUCCESS;
 }
 
@@ -3166,6 +3170,7 @@ static NTSTATUS
 _MTLResidencySet_removeAllAllocations(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
+  d3d11_m4_residency_set_remove_all(set);
   [set removeAllAllocations];
   return STATUS_SUCCESS;
 }
@@ -3175,6 +3180,7 @@ _MTLResidencySet_commit(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
   id<MTLResidencySet> set = (id<MTLResidencySet>)params->handle;
   [set commit];
+  d3d11_m4_residency_set_commit(set);
   return STATUS_SUCCESS;
 }
 

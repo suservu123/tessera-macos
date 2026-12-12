@@ -80,6 +80,7 @@ verb=${1:-}; shift || true
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite on (default; 64-bit atomics emulated on M1/M2) / off
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
+#   -dxm-wpo-bias=<N>                    UE5 VSM clipmap WPO disable distance LOD bias (default 1; 3 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps / virtual shadow maps (default)
 #   -dxm-cvar:NAME=value                 an Unreal console variable for Engine.ini (rewritten every launch)
 #   -dxm-gi=game                         UE5: GI and reflections as the game sets them (its own Lumen; default)
@@ -116,6 +117,7 @@ verb=${1:-}; shift || true
 #   -dxm-dll=<name>=n,b                  add a Wine DLL override (repeatable; e.g. -dxm-dll=dwmapi=n,b)
 #   -dxm-no-mods                         disable automatic proxy-DLL mod/Vietnamese-patch loader
 #   -dxm-redlauncher                     keep CDPR REDlauncher (by default REDprelauncher.exe gets --launcher-skip in D3D12 mode)
+#   -dxm-control-launcher                keep Control's .NET WinForms DX11/DX12 launcher (by default Control.exe bypasses straight to Control_DX12.exe / Control_DX11.exe)
 #   -dxm-gpu-name=<name>                 custom GPU display name (keeps VendorId for DLSS/FSR hooks)
 #   -dxm-device-id=<hex>                 optional GPU PCI DeviceId (default 0; keeps DLSS/NVAPI IDs)
 #   -dxm-cpu-name=<name>                 custom CPU name in Wine Registry/WMI (default: auto M-chip)
@@ -156,6 +158,7 @@ for a in "$@"; do
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-nanite-edge=*) D3D12METAL_NANITE_EDGE=${a#-dxm-nanite-edge=} ;;
+        -dxm-wpo-bias=*) D3D12METAL_WPO_LOD_BIAS=${a#-dxm-wpo-bias=} ;;
         -dxm-fast-shadows) D3D12METAL_FAST_SHADOWS=1 ;;
         -dxm-no-fast-shadows) D3D12METAL_FAST_SHADOWS=0 ;;
         -dxm-skincache) D3D12METAL_SKINCACHE=1 ;;
@@ -266,6 +269,7 @@ for a in "$@"; do
         -dxm-no-rt) export D3D12MTL_RAYTRACING=0 ;;
         -dxm-no-mods) D3D12METAL_AUTO_MODS=0 ;;
         -dxm-redlauncher) D3D12METAL_SKIP_REDLAUNCHER=0 ;;
+        -dxm-control-launcher) D3D12METAL_CONTROL_LAUNCHER=1 ;;
         -dxm-no-x64) D3D12METAL_GRIM_X64=0 ;;
         -dxm-dll=*) DXM_EXTRA_DLLS="${DXM_EXTRA_DLLS:+${DXM_EXTRA_DLLS};}${a#-dxm-dll=}" ;;
         -dxm-gpu-name=*) export D3D12MTL_GPU_NAME=${a#-dxm-gpu-name=} ;;
@@ -384,10 +388,10 @@ case $verb in
                 else
                     api=$("$PY" -I "$(dirname "$0")/detect_api.py" ${cands[@]+"${cands[@]}"} 2>/dev/null || echo unknown)
                 fi
-                # Games like Grim Dawn isolate D3D imports inside wrapper DLLs (Direct3D11.dll / Direct3D.dll)
+                # Games like Grim Dawn / Control isolate D3D imports inside wrapper DLLs (Direct3D11.dll / d3d_rmdwin10_f.dll)
                 if [ -z "$api" ] || [ "$api" = unknown ]; then
                     dll_cands=()
-                    while IFS= read -r f; do dll_cands+=("$f"); done < <(find "$gdir" -maxdepth 2 \( -iname "direct3d*.dll" -o -iname "*d3d12*.dll" -o -iname "*d3d11*.dll" -o -iname "*d3d9*.dll" \) 2>/dev/null | head -8)
+                    while IFS= read -r f; do dll_cands+=("$f"); done < <(find "$gdir" -maxdepth 2 \( -iname "direct3d*.dll" -o -iname "d3d_*.dll" -o -iname "*d3d12*.dll" -o -iname "*d3d11*.dll" -o -iname "*d3d9*.dll" \) 2>/dev/null | head -8)
                     if [ "${#dll_cands[@]}" -gt 0 ]; then
                         if [ -x "$TESSERA_TOOLS" ]; then
                             api=$("$TESSERA_TOOLS" detect-api "${dll_cands[@]}" 2>/dev/null || echo unknown)
@@ -401,8 +405,8 @@ case $verb in
                 fi
             fi
             gdir=${gdir:-$(dirname "${1:-.}")}
-            # Devil May Cry 5 (RE Engine DX12 renders dark gray on Wine/vkd3d/dx12-metal; DX11 Metal 4
-            # renders cleanly with ~450 MB less VRAM, ~680 MB less RAM, and ~15% faster GPU frames).
+            # Devil May Cry 5: DX12 (d3d12mtl) now renders cleanly with -dxm-api=dx12 (~56-61 fps on M1 Pro),
+            # while DX11 Metal 4 remains the default auto-route for ~1.6x higher FPS (88.8-103.1 fps) and ~2 GB less RAM.
             if [ "${D3D12METAL_API:-}" != dx12 ] && { [ "$appid" = 601150 ] || [ -f "$gdir/dmc5config.ini" ]; }; then
                 api=dx11
                 dmc5_auto_dx11=1
@@ -415,6 +419,24 @@ case $verb in
                 *) mode=dx11 ;;
             esac
             detected_api=$api
+        fi
+        gdir=${gdir:-$(dirname "${1:-.}")}
+        # Control (AppID 870780): Steam starts Control.exe (a .NET WinForms DX11/DX12 chooser).
+        # Bypass it straight to Control_DX12.exe (or Control_DX11.exe when -dxm-api=dx11) unless
+        # the user opts in via -dxm-control-launcher.
+        if [ "${D3D12METAL_CONTROL_LAUNCHER:-0}" != 1 ] && \
+           [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "control.exe" ]; then
+            ctrl_target=""
+            if [ "$mode" = dx12 ] && [ -f "$gdir/Control_DX12.exe" ]; then
+                ctrl_target="$gdir/Control_DX12.exe"
+            elif [ "$mode" = dx11 ] && [ -f "$gdir/Control_DX11.exe" ]; then
+                ctrl_target="$gdir/Control_DX11.exe"
+            fi
+            if [ -n "$ctrl_target" ]; then
+                shift
+                set -- "$ctrl_target" "$@"
+                control_bypassed=$(basename "$ctrl_target")
+            fi
         fi
         vk_layer_mode=0
         use_mtld3d=0
@@ -541,11 +563,28 @@ if new != txt:
                     redlauncher_skipped=1
                 fi
             fi
+            # Devil May Cry 5 (-dxm-api=dx12): auto-sync Capability/TargetPlatform=DirectX12 without altering quality presets.
+            dx12_gdir=$(dirname "${1:-.}")
+            if { [ "$appid" = 601150 ] || [ -f "$dx12_gdir/dmc5config.ini" ]; } && [ -w "$dx12_gdir/dmc5config.ini" ]; then
+                "$PY" -I -c '
+import re, sys
+p = sys.argv[1]
+raw = open(p, "rb").read()
+nl = "\r\n" if b"\r\n" in raw else "\n"
+txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+new = re.sub(r"(?m)^Capability=.*$", "Capability=DirectX12", txt)
+new = re.sub(r"(?m)^TargetPlatform=.*$", "TargetPlatform=DirectX12", new)
+new = re.sub(r"(?m)^UseOptimizeShader=.*$", "UseOptimizeShader=Enable", new)
+if new != txt:
+    open(p, "wb").write(new.replace("\n", nl).encode("utf-8"))
+' "$dx12_gdir/dmc5config.ini" 2>/dev/null || true
+            fi
         fi
         # The game's own executable when Steam starts something else and it is not Unreal: a launcher in
         # the install folder (Cyberpunk 2077: REDprelauncher.exe starts bin/x64/Cyberpunk2077.exe). Find
         # the binary folder via its upscaler DLLs (read-only lookup); its largest .exe is the game.
         game_exe=${ue_exe:-}
+        [ -n "${control_bypassed:-}" ] && game_exe=${1:-}
         if [ -z "$game_exe" ] && [ "$mode" = dx12 ]; then
             bin_dll=$(find "$exe_dir" -maxdepth 3 \( -iname 'nvngx_dlss.dll' -o -name 'amd_fidelityfx_*_dx12.dll*' \) 2>/dev/null | head -1)
             if [ -n "$bin_dll" ]; then
@@ -799,6 +838,16 @@ with open(sys.argv[1], "rb") as f:
                 export FEX_X87REDUCEDPRECISION=1
             fi
         fi
+        # Control (AppID 870780) & games shipping CoherentGTJS.dll (Chromium/V8 JS JIT) allocate/unmap
+        # anonymous executable pages that trigger an OOB read crash (0xc0000005) inside
+        # FEXCore::DiskCache::DiskCache::Store(). Disabling anonymous disk caching avoids the crash cleanly.
+        if [ -z "${FEX_DISKCACHEANONCACHING+x}" ]; then
+            if [ "$appid" = 870780 ] || \
+               [ -n "$(find "${gdir:-$(dirname "${1:-.}")}" -maxdepth 2 -iname 'coherentgtjs.dll' 2>/dev/null | head -1)" ]; then
+                export FEX_DISKCACHEANONCACHING=0
+                fex_no_anon_cache=1
+            fi
+        fi
         configure_auto_mods "${1:-}"
         configure_apple_hw_env
         if [ "${vk_layer_mode:-0}" = 1 ] && [ -n "${D3D12MTL_GPU_NAME:-}" ]; then
@@ -807,7 +856,9 @@ with open(sys.argv[1], "rb") as f:
         { echo "=== $(date '+%F %T') d3d12-metal ($mode${use_mtld3d:+, mtld3d=$use_mtld3d}) $verb: $*";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
           [ "${FEX_X87REDUCEDPRECISION:-0}" = 1 ] && echo "fex: FEX_X87REDUCEDPRECISION=1";
+          [ "${fex_no_anon_cache:-0}" = 1 ] && echo "fex: FEX_DISKCACHEANONCACHING=0 (Control/CoherentGTJS DiskCache::Store crash fix)";
           [ -n "${redlauncher_skipped:-}" ] && echo "launcher: auto --launcher-skip for REDprelauncher.exe (pass -dxm-redlauncher to keep REDlauncher)";
+          [ -n "${control_bypassed:-}" ] && echo "control: auto-bypass Control.exe -> $control_bypassed (pass -dxm-control-launcher to keep launcher)";
           [ -n "${dmc5_auto_dx11:-}" ] && echo "dmc5: auto DX11 Metal 4 (pass -dxm-api=dx12 to override)";
           [ -n "${grim_auto_x64:-}" ] && echo "grimdawn: auto /x64 (pass -dxm-no-x64 to stay 32-bit)${grim_opt_tuned:+, options.txt tuned (maxResourceThreads/tripleBuffer)}";
           [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (PE imports mscoree.dll: $mscoree_hit)";
@@ -816,7 +867,7 @@ with open(sys.argv[1], "rb") as f:
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
