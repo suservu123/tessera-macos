@@ -4079,7 +4079,10 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
 
 
 
-## 2026-12-14: DXM-FSR prototype, an own FP16 temporal upscaler (`tools/dxmfsr/`)
-- Why: MetalFX's temporal scaler is a closed box (ghosting, the 64x64 tile tearing that needed an outside fix) and the CNN is trained on top of its output. Goal: a scaler of our own with the same inputs.
-- Design: narrow Lanczos-2 reconstruction of the jittered samples + small wide prior, closest-depth motion, depth disocclusion, 5-tap Catmull-Rom history, variance clip, blend by accumulated kernel weight (not 1/n per frame: +4 dB).
-- Offline A/B on an E33 frame (synthetic jittered/panning sequence, `dxmfsr_eval`): after 16 frames 36.7 dB vs MetalFX 34.4 (static), 35.7 vs 32.7 with a moving foreground patch (edge band 33.4 vs 28.0); 1.93 ms vs MetalFX 2.4 ms. Static flicker a little above MetalFX (0.10 vs 0.07). Synthetic only: no game test, not integrated.
+## 2026-12-14: DXM-FSR, an own FP16 temporal upscaler (`-dxm-fsr`)
+- What: FSR 2 / TAAU-family scaler replacing `MTL4FXTemporalScaler`, then `DXM-SR` as before. Code: `src/backend/dxmfsr.mm`, `dxmfsr_shader.inc`; prototype and offline harness in `tools/dxmfsr/`. Launch option `-dxm-fsr` (`D3D12MTL_DXMFSR=1`, live); MetalFX stays the fallback (DXM-SR off, native DLAA, M3 bridge).
+- Design: narrow Lanczos-2 reconstruction of the jittered samples (`KS` 4) plus a tiny wide prior (`EPS` 0.01), closest-depth motion, depth disocclusion, 5-tap Catmull-Rom history, variance clip, blend by accumulated kernel weight (not 1/n per frame: +4 dB). The 16x16 tile of colour sits in threadgroup memory (4.7 -> 1.9 ms).
+- Offline (E33 frame, synthetic jittered pan 2 px/frame, 864x559 -> 1728x1117, `dxmfsr_eval`): 41.3 dB at frame 60 and still 41.3 at 180, MetalFX 38.5; GPU 1.93 ms vs MetalFX 2.4 ms (back-to-back bench). The first defaults (wide prior 0.07) plateaued at 36.5 dB and lost to MetalFX after ~40 frames; the variance clip and the history cap did not matter.
+- Not done: reactive mask, pre-exposure (fixed 1), game test. Synthetic scene only.
+- Pass 2 of DXM-SR V4 was checked for speed-ups (FP32 vs FP16, literal weights, MLP cost): no gain on M1, left as is.
+
