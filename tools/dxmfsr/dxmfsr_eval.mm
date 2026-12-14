@@ -40,9 +40,12 @@ int main(int argc, char **argv) { @autoreleasepool {
   const int FW = 520, FH = 340;
   auto fg_rect = [&](int k, int &x0, int &y0) { x0 = 300 + k * fgx; y0 = 200 + k * fgy; };
   auto in_fg = [&](int x, int y, int k) { if (!use_fg) return false; int x0, y0; fg_rect(k, x0, y0); return x >= x0 && x < x0 + FW && y >= y0 && y < y0 + FH; };
+  // FADE=k: from frame k on the whole scene is 40 % darker (a lighting change with unchanged motion): tests ghosting / recovery of the history
+  const int fade_k = getenv("FADE") ? atoi(getenv("FADE")) : -1;
   auto scene = [&](int x, int y, int k, int c) {
-    if (in_fg(x, y, k)) { int x0, y0; fg_rect(k, x0, y0); return native(x - x0 + 900, y - y0 + 500, c); }
-    return native(x + k * panx, y + k * pany, c); };
+    const float lf = (fade_k >= 0 && k >= fade_k) ? 0.6f : 1.f;
+    if (in_fg(x, y, k)) { int x0, y0; fg_rect(k, x0, y0); return lf * native(x - x0 + 900, y - y0 + 500, c); }
+    return lf * native(x + k * panx, y + k * pany, c); };
 
   id<MTLDevice> dev = MTLCreateSystemDefaultDevice(); id<MTLCommandQueue> q = [dev newCommandQueue];
   NSString *srcPath = [NSString stringWithFormat:@"%s/dxmfsr.metal", [[[NSString stringWithUTF8String:__FILE__] stringByDeletingLastPathComponent] UTF8String]];
@@ -115,10 +118,14 @@ int main(int argc, char **argv) { @autoreleasepool {
   const float noise = getenv("NOISE") ? atof(getenv("NOISE")) : 0.f; uint32_t seed = 1234567u;
   const float max_n = getenv("MAXN") ? atof(getenv("MAXN")) : 16.f, gamma = getenv("GAMMA") ? atof(getenv("GAMMA")) : 2.5f;
   const float dthr = getenv("DTHR") ? atof(getenv("DTHR")) : 0.1f;
-  const float eps = getenv("EPS") ? atof(getenv("EPS")) : 0.07f;
-  const float ks = getenv("KS") ? atof(getenv("KS")) : 3.f;
+  const float eps = getenv("EPS") ? atof(getenv("EPS")) : 0.01f;
+  const float ks = getenv("KS") ? atof(getenv("KS")) : 4.f;
   printf("%dx%d -> %dx%d, %d frames, pan (%d,%d) px/frame, noise %.2f, max_n %.0f gamma %.2f\n", w, h, W, H, frames, panx, pany, noise, max_n, gamma);
   printf("frame | Lanczos 1-frame | MetalFX | DXM-FSR | edge band MFX / DXM | flicker MFX / DXM\n");
+  const float expand = getenv("EXPAND") ? atof(getenv("EXPAND")) : 0.5f;
+  const char *vd = getenv("VIDEO"); const int vx = getenv("VX") ? atoi(getenv("VX")) : 400, vy = getenv("VY") ? atoi(getenv("VY")) : 30,
+      vw = getenv("VW") ? atoi(getenv("VW")) : 640, vh = getenv("VH") ? atoi(getenv("VH")) : 1000;
+  FILE *vstats = vd ? fopen((std::string(vd) + "/stats.txt").c_str(), "w") : nullptr;
   std::vector<__fp16> lo((size_t)w * h * 4);
   int cur = 0; std::vector<double> gd, gm;
   for (int k = 0; k < frames; k++) {
@@ -136,7 +143,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     [color replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:lo.data() bytesPerRow:w * 8];
     [mfx_color replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:lo.data() bytesPerRow:w * 8];
 
-    Params p = {(uint32_t)w, (uint32_t)h, (uint32_t)W, (uint32_t)H, jx, jy, 1.f, 1.f, 1.f, (uint32_t)(k == 0 ? 1 : 0), max_n, gamma, dthr, ks, eps, 0};
+    Params p = {(uint32_t)w, (uint32_t)h, (uint32_t)W, (uint32_t)H, jx, jy, 1.f, 1.f, 1.f, (uint32_t)(k == 0 ? 1 : 0), max_n, gamma, dthr, ks, eps, expand};
     double last_gpu = 0;
     auto run = [&](id<MTLTexture> o, id<MTLTexture> hin, id<MTLTexture> hout, Params pp) {
       id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -158,12 +165,22 @@ int main(int argc, char **argv) { @autoreleasepool {
     sc.jitterOffsetX = -jx; sc.jitterOffsetY = -jy; sc.motionVectorScaleX = 1; sc.motionVectorScaleY = 1;
     sc.inputContentWidth = w; sc.inputContentHeight = h; sc.reset = k == 0; sc.preExposure = 1;
     { id<MTLCommandBuffer> cb = [q commandBuffer]; [sc encodeToCommandBuffer:cb]; [cb commit]; [cb waitUntilCompleted]; if (k > 3) gm.push_back((cb.GPUEndTime - cb.GPUStartTime) * 1000); }
-    printf("%5d | %15.2f | %7.2f | %7.2f | %6.2f / %6.2f | %5.2f / %5.2f\n", k, psnr(out1, k), psnr(mfx_out, k), psnr(out, k),
+    const double ps_l = psnr(out1, k), ps_m = psnr(mfx_out, k), ps_d = psnr(out, k);
+    printf("%5d | %15.2f | %7.2f | %7.2f | %6.2f / %6.2f | %5.2f / %5.2f\n", k, ps_l, ps_m, ps_d,
            psnr(mfx_out, k, true), psnr(out, k, true), flicker(mfx_out, prev_a), flicker(out, prev_b));
+    if (vd) {   // VIDEO=<dir> VX=<crop x> VY=<crop y> VW VH: per-frame crops of the three results + the raw low-res frame
+      auto crop = [&](id<MTLTexture> t, const char *name) {
+        std::vector<__fp16> o((size_t)W * H * 4); [t getBytes:o.data() bytesPerRow:W * 8 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+        char fn[512]; snprintf(fn, sizeof fn, "%s/%s_%04d.ppm", vd, name, k); FILE *f = fopen(fn, "wb"); fprintf(f, "P6\n%d %d\n255\n", vw, vh);
+        for (int y = vy; y < vy + vh; y++) for (int x = vx; x < vx + vw; x++) for (int c = 0; c < 3; c++) fputc((int)lroundf(enc(o[((size_t)y * W + x) * 4 + c]) * 255), f); fclose(f); };
+      crop(mfx_out, "mfx"); crop(out, "dxm");
+      char fn[512]; snprintf(fn, sizeof fn, "%s/low_%04d.ppm", vd, k); FILE *f = fopen(fn, "wb"); fprintf(f, "P6\n%d %d\n255\n", w, h);
+      for (size_t i = 0; i < (size_t)w * h; i++) for (int c = 0; c < 3; c++) fputc((int)lroundf(enc(lo[i * 4 + c]) * 255), f); fclose(f);
+      fprintf(vstats, "%d %.2f %.2f %.2f %.4f %.4f\n", k, ps_l, ps_m, ps_d, jx, jy); fflush(vstats); }
     if (k == frames - 1) { std::sort(gd.begin(), gd.end()); std::sort(gm.begin(), gm.end()); printf("GPU ms/frame median (prep + accumulate): DXM-FSR %.3f   MetalFX %.3f\n", gd.empty() ? 0 : gd[gd.size() / 2], gm.empty() ? 0 : gm[gm.size() / 2]); dump(out1, "lanczos1"); dump(mfx_out, "metalfx"); dump(out, "dxmfsr"); }
   }
   if (getenv("BENCH")) {   // back-to-back GPU timing on the last frame's inputs, one command buffer each (warm clocks)
-    const int N = atoi(getenv("BENCH")); Params pp = {(uint32_t)w, (uint32_t)h, (uint32_t)W, (uint32_t)H, 0.1f, -0.2f, 1.f, 1.f, 1.f, 0u, max_n, gamma, dthr, ks, eps, 0};
+    const int N = atoi(getenv("BENCH")); Params pp = {(uint32_t)w, (uint32_t)h, (uint32_t)W, (uint32_t)H, 0.1f, -0.2f, 1.f, 1.f, 1.f, 0u, max_n, gamma, dthr, ks, eps, expand};
     for (int rep = 0; rep < 3; rep++) {
       id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
       for (int i = 0; i < N; i++) {

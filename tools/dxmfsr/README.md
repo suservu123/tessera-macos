@@ -19,6 +19,8 @@ nearer foreground patch moving the other way (`FG=vx,vy`, tests disocclusion). I
     clang++ -std=c++17 -O2 -fobjc-arc -framework Metal -framework MetalFX -framework Foundation $PWD/tools/dxmfsr/dxmfsr_eval.mm -o /tmp/dxmfsr_eval
     /tmp/dxmfsr_eval native.ppm [scale=0.5] [frames=16] [panx] [pany]      # env: FG, NOISE, KS, EPS, GAMMA, MAXN, OUT=<dir>, BENCH=<n>
 
+**Update 2026-12-14 (long runs):** with the first defaults (`pad0` 3, wide prior 0.07) DXM-FSR plateaued at 36.5 dB and MetalFX overtook it after ~40 frames (38.6 at frame 120). The wide prior blurred every frame; with `KS=4`, `EPS=0.01` (now the defaults) it reaches 41.3 dB by frame 60 and stays at 41.3 over 180 frames (pan 2 px/frame), MetalFX 38.5. Variance-clip `GAMMA` and `MAXN` change nothing. The table below is from the old defaults (16 frames) and is out of date.
+
 Results (Expedition 33 frame, 1728x1117, M1 Pro, 2026-12-14; PSNR in 8-bit sRGB against the exact ground truth):
 
 | case (scale 0.5, frame 15) | Lanczos 1 frame | MetalFX | DXM-FSR |

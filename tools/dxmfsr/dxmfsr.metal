@@ -170,7 +170,12 @@ kernel void dxmfsr_accum(texture2d<half, access::read>   color     [[texture(0)]
     half n_prev = hs.a;
     half3 hy = to_ycocg(hrgb);
     half g = half(P.gamma);
-    half3 lo = max(ymn, m1 - g * sigma), hi = min(ymx, m1 + g * sigma);
+#ifdef EXP_NOMINMAX
+    half3 lo = m1 - g * sigma, hi = m1 + g * sigma;
+#else
+    const half3 ex = half(P.pad2) * (ymx - ymn);           // the min/max box of a sparse jittered 3x3 is too tight for sharp detail
+    half3 lo = max(ymn - ex, m1 - g * sigma), hi = min(ymx + ex, m1 + g * sigma);
+#endif
     half3 hc = clamp(hy, lo, hi);
     half dist = abs(hy.x - hc.x) / (hi.x - lo.x + 0.03h);
     half2 chroma_d = abs(hy.yz - hc.yz) / (hi.yz - lo.yz + 0.03h);
