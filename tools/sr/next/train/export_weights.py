@@ -1,0 +1,324 @@
+# SPDX-License-Identifier: LGPL-2.1-or-later
+"""Export MLX DxmSrS2DNet weights to packed fp16 .bin / .inc and verify GPU-vs-MLX parity.
+
+Usage:
+  python export_weights.py --init-identity build/init_s2d.bin
+  python export_weights.py --npz build/s2d.npz --out-bin build/s2d.bin [--out-inc build/s2d.inc]
+  python export_weights.py --verify-parity --bench build/sr_bench [--width 129 --height 97]
+"""
+
+import argparse
+import os
+import struct
+import subprocess
+import tempfile
+
+import numpy as np
+
+MAGIC = 0x534D5844  # "DXMS"
+VERSION = 1
+ARCH_S2D_FASTER8 = 1
+ARCH_MS2L_C8 = 4
+ARCH_MS2L_C12 = 5
+EXPECTED_HALVES = 264  # 66 half4 = 528 bytes (S2D)
+
+
+def pack_ms2l_dict(z: dict, c_hi: int) -> np.ndarray:
+    """Pack DxmSrMS2LNet (c_lo=4, c_hi=4 or 8) into column-major fp16 layout."""
+    groups = 2 if c_hi == 4 else 3
+    C = 4 * groups
+    out = []
+
+    # 1) c1: (C, 3, 3, 1) -> [9][groups] half4 + c1b[groups] half4
+    w = z["c1_weight"]
+    assert w.shape == (C, 3, 3, 1), w.shape
+    for ky in range(3):
+        for kx in range(3):
+            v = w[:, ky, kx, 0]
+            for g in range(groups):
+                out.extend(v[g * 4 : (g + 1) * 4])
+    b = z["c1_bias"]
+    for g in range(groups):
+        out.extend(b[g * 4 : (g + 1) * 4])
+
+    # 2) d2: d_lo (4,3,3,1) + d_hi (c_hi,3,3,1) -> [9][groups] half4 + d2b[groups] half4
+    dw = np.concatenate([z["d_lo_weight"], z["d_hi_weight"]], axis=0)
+    db = np.concatenate([z["d_lo_bias"], z["d_hi_bias"]], axis=0)
+    assert dw.shape == (C, 3, 3, 1), dw.shape
+    for ky in range(3):
+        for kx in range(3):
+            v = dw[:, ky, kx, 0]
+            for g in range(groups):
+                out.extend(v[g * 4 : (g + 1) * 4])
+    for g in range(groups):
+        out.extend(db[g * 4 : (g + 1) * 4])
+
+    # 3) p2_col: MLX weight is (out=C, 1, 1, in=C) -> column-major [in][out_group] half4!
+    pw = z["p2_weight"]
+    assert pw.shape == (C, 1, 1, C), pw.shape
+    for i in range(C):
+        col = pw[:, 0, 0, i]  # all C outputs for input channel i
+        for g in range(groups):
+            out.extend(col[g * 4 : (g + 1) * 4])
+    pb = z["p2_bias"]
+    for g in range(groups):
+        out.extend(pb[g * 4 : (g + 1) * 4])
+
+    # 4) head: (1, 1, 1, C) -> hw[groups] half4 + hb half4 + pad half4
+    hw = z["head_weight"][0, 0, 0, :]
+    for g in range(groups):
+        out.extend(hw[g * 4 : (g + 1) * 4])
+    out.extend([z["head_bias"][0], 0.0, 0.0, 0.0])  # hb
+    out.extend([0.0, 0.0, 0.0, 0.0])                # pad (16-byte struct alignment)
+
+    arr = np.array(out, dtype=np.float16)
+    expected = 248 if groups == 2 else 416
+    assert arr.size == expected, f"Expected {expected} halves, got {arr.size}"
+    return arr
+
+
+def pack_s2d_dict(z: dict) -> np.ndarray:
+    """Pack DxmSrS2DNet weights into exact DxmSrS2DWeights fp16 layout (264 halves)."""
+    out = []
+
+    # 1) d1: (4, 3, 3, 1) -> [9] half4
+    w = z["d1_weight"]
+    assert w.shape == (4, 3, 3, 1), w.shape
+    for ky in range(3):
+        for kx in range(3):
+            out.extend(w[:, ky, kx, 0])
+    out.extend(z["d1_bias"])  # [1] half4
+
+    # 2) p1: (8, 1, 1, 4) -> [8] half4 + p1b[2] half4
+    w = z["p1_weight"]
+    assert w.shape == (8, 1, 1, 4), w.shape
+    for o in range(8):
+        out.extend(w[o, 0, 0, :])
+    b = z["p1_bias"]
+    out.extend(b[:4])
+    out.extend(b[4:])
+
+    # 3) d2_part: (4, 3, 3, 1) -> [9] half4 + d2b half4
+    w = z["d2_part_weight"]
+    assert w.shape == (4, 3, 3, 1), w.shape
+    for ky in range(3):
+        for kx in range(3):
+            out.extend(w[:, ky, kx, 0])
+    out.extend(z["d2_part_bias"])
+
+    # 4) p2: (8, 1, 1, 8) -> [8][2] half4 + p2b[2] half4
+    w = z["p2_weight"]
+    assert w.shape == (8, 1, 1, 8), w.shape
+    for o in range(8):
+        out.extend(w[o, 0, 0, :4])
+        out.extend(w[o, 0, 0, 4:])
+    b = z["p2_bias"]
+    out.extend(b[:4])
+    out.extend(b[4:])
+
+    # 5) head: (8, 1, 1, 8) -> [8][2] half4 + hb[2] half4
+    w = z["head_weight"]
+    assert w.shape == (8, 1, 1, 8), w.shape
+    for o in range(8):
+        out.extend(w[o, 0, 0, :4])
+        out.extend(w[o, 0, 0, 4:])
+    b = z["head_bias"]
+    out.extend(b[:4])
+    out.extend(b[4:])
+
+    arr = np.array(out, dtype=np.float16)
+    assert arr.size == EXPECTED_HALVES, f"Expected {EXPECTED_HALVES} halves, got {arr.size}"
+    return arr
+
+
+def write_bin(path: str, halves: np.ndarray, arch_id: int = ARCH_S2D_FASTER8):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    payload = halves.tobytes()
+    hdr = struct.pack("<IIII", MAGIC, VERSION, arch_id, len(payload))
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.write(payload)
+    print(f"Wrote {path}: arch={arch_id}, {halves.size} halves ({len(payload)} bytes payload + 16 bytes header)")
+
+
+def write_inc(path: str, halves: np.ndarray):
+    os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    bits = struct.unpack(f"<{halves.size}H", halves.tobytes())
+    lines = [
+        "// Generated by experiment/train/export_weights.py (DXM-SR Next S2D Faster8). Do not edit.",
+        f"alignas(16) static const uint16_t kDxmSrS2DWeightsBits[{halves.size}] = {{",
+    ]
+    for i in range(0, len(bits), 12):
+        lines.append("  " + ", ".join(f"0x{x:04x}" for x in bits[i : i + 12]) + ",")
+    lines.append("};")
+    with open(path, "w") as f:
+        f.write("\n".join(lines) + "\n")
+    print(f"Wrote C header {path}")
+
+
+def make_identity_halves() -> np.ndarray:
+    arr = np.zeros(EXPECTED_HALVES, dtype=np.float16)
+    # Last 4 halves are hb[1] (alpha_denoise bias) -> set -8.0 so sigmoid(-8) ~= 0.000335
+    arr[-4:] = np.float16(-8.0)
+    return arr
+
+
+def verify_parity(bench_exe: str, width: int, height: int):
+    """Run random non-trivial weights through both MLX DxmSrS2DNet and Metal dxm_sr_next_s2d."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from model import DxmSrS2DNet
+
+    mx.random.seed(123)
+    net = DxmSrS2DNet()
+    # Give non-trivial random weights to exercise every layer, partial mixing, residual, and dual head.
+    flat_params = []
+    rng = np.random.default_rng(7)
+    for k, v in nn.utils.tree_flatten(net.parameters()):
+        scale = 0.25 if "head" not in k else 0.15
+        vals = rng.normal(0.0, scale, size=v.shape).astype(np.float16).astype(np.float32)
+        flat_params.append((k, mx.array(vals)))
+    net.update(nn.utils.tree_unflatten(flat_params))
+    mx.eval(net.parameters())
+
+    z = {k.replace(".", "_"): np.array(v) for k, v in nn.utils.tree_flatten(net.parameters())}
+    halves = pack_s2d_dict(z)
+
+    # Create random linear HDR input (including odd width/height + dark/bright regions)
+    rgb_f16 = (rng.uniform(0.0, 1.5, size=(height, width, 3)) ** 2).astype(np.float16)
+    rgba_f16 = np.concatenate([rgb_f16, np.ones((height, width, 1), dtype=np.float16)], axis=-1)
+
+    # Run MLX reference (using fp16-quantized input + weights just like GPU)
+    out_mlx = np.array(
+        net(mx.array(rgb_f16.astype(np.float32)[None]), strength=1.0, denoise_strength=1.0, crisp=0.35)
+    )[0]
+
+    with tempfile.TemporaryDirectory() as td:
+        w_path = os.path.join(td, "w.bin")
+        in_path = os.path.join(td, "in.f16")
+        out_path = os.path.join(td, "out.f16")
+        write_bin(w_path, halves)
+        rgba_f16.tofile(in_path)
+
+        cmd = [
+            bench_exe,
+            "--weights", w_path,
+            "--s2d-crisp", "0.35",
+            "--strength", "1.0",
+            "--denoise", "1.0",
+            "--input-f16", in_path, str(width), str(height),
+            "--dump-f16", out_path,
+        ]
+        subprocess.run(cmd, check=True)
+        out_gpu = np.fromfile(out_path, dtype=np.float16).reshape(height, width, 4)[..., :3].astype(np.float32)
+
+    diff = np.abs(out_gpu - out_mlx)
+    max_err = float(diff.max())
+    mean_err = float(diff.mean())
+    p99_err = float(np.percentile(diff, 99.0))
+    print(f"Parity ({width}x{height}, odd-edge tested): mean_err={mean_err:.6f}, p99_err={p99_err:.6f}, max_err={max_err:.6f}")
+    # fp16 relative error on HDR values up to 2.25 is ~2e-3; assert tight agreement.
+    if mean_err > 2e-3 or p99_err > 1.5e-2:
+        raise SystemExit(f"PARITY FAILED! mean_err={mean_err}, p99_err={p99_err}, max_err={max_err}")
+    print("PARITY PASSED: MLX DxmSrS2DNet matches Metal dxm_sr_next_s2d!")
+
+
+def verify_ms2l_parity(bench_exe: str, arch: str, width: int, height: int):
+    """Verify 1-to-1 numerical parity between MLX DxmSrMS2LNet and Metal dxm_sr_next_ms2l_c8/c12."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    from model import DxmSrMS2LNet
+
+    c_hi = 4 if arch == "ms2l_c8" else 8
+    arch_id = ARCH_MS2L_C8 if arch == "ms2l_c8" else ARCH_MS2L_C12
+    flag = "--ms2l-c8-weights" if arch == "ms2l_c8" else "--ms2l-c12-weights"
+
+    mx.random.seed(123)
+    net = DxmSrMS2LNet(c_lo=4, c_hi=c_hi)
+    rng = np.random.default_rng(11)
+    flat_params = []
+    for k, v in nn.utils.tree_flatten(net.parameters()):
+        scale = 0.15
+        vals = rng.normal(0.0, scale, size=v.shape).astype(np.float16).astype(np.float32)
+        flat_params.append((k, mx.array(vals)))
+    net.update(nn.utils.tree_unflatten(flat_params))
+    mx.eval(net.parameters())
+
+    z = {k.replace(".", "_"): np.array(v) for k, v in nn.utils.tree_flatten(net.parameters())}
+    halves = pack_ms2l_dict(z, c_hi=c_hi)
+
+    rgb_f16 = rng.uniform(0.05, 0.95, size=(height, width, 3)).astype(np.float16)
+    rgba_f16 = np.concatenate([rgb_f16, np.ones((height, width, 1), dtype=np.float16)], axis=-1)
+    out_mlx = np.array(net(mx.array(rgb_f16.astype(np.float32)[None]), strength=1.0, crisp=0.0, use_clamp=True))[0]
+
+    with tempfile.TemporaryDirectory() as td:
+        w_path = os.path.join(td, "w.bin")
+        in_path = os.path.join(td, "in.f16")
+        out_path = os.path.join(td, "out.f16")
+        write_bin(w_path, halves, arch_id=arch_id)
+        rgba_f16.tofile(in_path)
+
+        cmd = [
+            bench_exe,
+            "--parity-kernel", arch,
+            flag, w_path,
+            "--fr8-crisp", "0.0",
+            "--strength", "1.0",
+            "--input-f16", in_path, str(width), str(height),
+            "--dump-f16", out_path,
+        ]
+        subprocess.run(cmd, check=True)
+        out_gpu = np.fromfile(out_path, dtype=np.float16).reshape(height, width, 4)[..., :3].astype(np.float32)
+
+    diff = np.abs(out_gpu - out_mlx)
+    max_err = float(diff.max())
+    mean_err = float(diff.mean())
+    p99_err = float(np.percentile(diff, 99.0))
+    print(f"Parity {arch} ({width}x{height}): mean_err={mean_err:.6f}, p99_err={p99_err:.6f}, max_err={max_err:.6f}")
+    if mean_err > 2e-3 or p99_err > 1.5e-2:
+        raise SystemExit(f"PARITY FAILED for {arch}! mean_err={mean_err}, p99_err={p99_err}, max_err={max_err}")
+    print(f"PARITY PASSED: MLX DxmSrMS2LNet matches Metal dxm_sr_next_{arch}!")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--arch", choices=["s2d", "ms2l_c8", "ms2l_c12"], default="s2d")
+    ap.add_argument("--init-identity", help="Write identity-initialized .bin weights")
+    ap.add_argument("--npz", help="Input MLX .npz checkpoint")
+    ap.add_argument("--out-bin", help="Output packed fp16 .bin weights")
+    ap.add_argument("--out-inc", help="Optional output C uint16_t array .inc")
+    ap.add_argument("--verify-parity", action="store_true", help="Run MLX vs Metal GPU numerical parity test")
+    ap.add_argument("--bench", default="build/sr_bench", help="Path to sr_bench executable")
+    ap.add_argument("--width", type=int, default=129)
+    ap.add_argument("--height", type=int, default=97)
+    args = ap.parse_args()
+
+    if args.init_identity:
+        write_bin(args.init_identity, make_identity_halves(), arch_id=ARCH_S2D_FASTER8)
+        return
+    if args.verify_parity:
+        if args.arch == "s2d":
+            verify_parity(args.bench, args.width, args.height)
+        else:
+            verify_ms2l_parity(args.bench, args.arch, args.width, args.height)
+        return
+    if args.npz and args.out_bin:
+        z = dict(np.load(args.npz))
+        if args.arch == "s2d":
+            halves = pack_s2d_dict(z)
+            arch_id = ARCH_S2D_FASTER8
+        elif args.arch == "ms2l_c8":
+            halves = pack_ms2l_dict(z, c_hi=4)
+            arch_id = ARCH_MS2L_C8
+        else:
+            halves = pack_ms2l_dict(z, c_hi=8)
+            arch_id = ARCH_MS2L_C12
+        write_bin(args.out_bin, halves, arch_id=arch_id)
+        if args.out_inc:
+            write_inc(args.out_inc, halves)
+        return
+    ap.print_help()
+
+
+if __name__ == "__main__":
+    main()

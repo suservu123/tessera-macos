@@ -10,3 +10,6 @@ The shipped net is `dxm_clean_sr_v5` in `src/backend/metalfx_cnn.inc`, with weig
    dumps the v4 base images the CNN is trained on top of.
 4. `train5.py STEPS out.npz` (MLX; `TRAIN="pairs:v4dumps,..." VAL="a:b;c:d"`).
 5. `export5.py w.npz w.bin`, then `gen_v5_weights.py w.bin > src/backend/metalfx_v5_weights.inc`.
+
+The default net since 2026-12-07 is DXM-SR Next V4 (`D3D12MTL_MFX_NEXT=3`), not v5 (`MFX_NEXT=0`): its trainer, bench and
+parity check are in `next/` (see `next/README.md`). `parity_v5.py` checks the legacy v5 kernel against numpy.
