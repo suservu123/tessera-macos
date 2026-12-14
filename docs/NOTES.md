@@ -4078,3 +4078,8 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
 - **Regression Verification:** `m1a_clear_readback`, `m1_triangle`, `m2_compute`, `m2_mesh`, `m3_compat`, `m3_indirect`, `m4_meshshader`, `m4_nvapi`, `m1c_window` (300 frames + FG + HDR10/scRGB + ResizeBuffers), `m4_ngx` (DLSS 4 + FSR 4.1.2 + Ray Reconstruction + DLSS-G 3x), `m4_raytracing` under **both** `CrossArchitecture` and `FEX` with `MTL_DEBUG_LAYER=1`, plus pure-ARM64 `wine.mk`: **`0 failures`**, `0` Metal Validation errors.
 
 
+
+## 2026-12-14: DXM-FSR prototype, an own FP16 temporal upscaler (`tools/dxmfsr/`)
+- Why: MetalFX's temporal scaler is a closed box (ghosting, the 64x64 tile tearing that needed an outside fix) and the CNN is trained on top of its output. Goal: a scaler of our own with the same inputs.
+- Design: narrow Lanczos-2 reconstruction of the jittered samples + small wide prior, closest-depth motion, depth disocclusion, 5-tap Catmull-Rom history, variance clip, blend by accumulated kernel weight (not 1/n per frame: +4 dB).
+- Offline A/B on an E33 frame (synthetic jittered/panning sequence, `dxmfsr_eval`): after 16 frames 36.7 dB vs MetalFX 34.4 (static), 35.7 vs 32.7 with a moving foreground patch (edge band 33.4 vs 28.0); 1.93 ms vs MetalFX 2.4 ms. Static flicker a little above MetalFX (0.10 vs 0.07). Synthetic only: no game test, not integrated.
