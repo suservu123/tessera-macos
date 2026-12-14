@@ -116,7 +116,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     double s = 0; if (!prev.empty()) for (size_t i = 0; i < cur.size(); i++) s += abs((int)cur[i] - (int)prev[i]); prev = cur; return prev.empty() ? 0.0 : s / cur.size(); };
 
   const float noise = getenv("NOISE") ? atof(getenv("NOISE")) : 0.f; uint32_t seed = 1234567u;
-  const float max_n = getenv("MAXN") ? atof(getenv("MAXN")) : 16.f, gamma = getenv("GAMMA") ? atof(getenv("GAMMA")) : 2.5f;
+  const float max_n = getenv("MAXN") ? atof(getenv("MAXN")) : 16.f, gamma = getenv("GAMMA") ? atof(getenv("GAMMA")) : 3.f;
   const float dthr = getenv("DTHR") ? atof(getenv("DTHR")) : 0.1f;
   const float eps = getenv("EPS") ? atof(getenv("EPS")) : 0.01f;
   const float ks = getenv("KS") ? atof(getenv("KS")) : 4.f;

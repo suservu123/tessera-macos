@@ -154,6 +154,7 @@ for a in "$@"; do
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
         -dxm-no-sr) export D3D12MTL_MFX_SR=0 ;;
+        -dxm-fsr) export D3D12MTL_DXMFSR=1 ;;
         -dxm-sr-crisp=*) export D3D12MTL_MFX_CRISP=${a#-dxm-sr-crisp=} ;;
         -dxm-no-nn) export D3D12MTL_MFX_NN=0 ;;
         -dxm-nn=*) export D3D12MTL_MFX_NN=${a#-dxm-nn=} ;;

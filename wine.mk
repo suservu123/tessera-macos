@@ -32,7 +32,7 @@ FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cm
                 src/frontend/swapchain.cpp src/frontend/dxbc_validate.cpp src/frontend/pipeline_library.cpp \
                 src/frontend/fence.cpp src/frontend/tiled.cpp src/frontend/render_pass.cpp \
                 src/frontend/format_caps.cpp src/frontend/view_validate.cpp src/wine/pe_main.cpp
-BACKEND_SRC := src/backend/backend.mm src/backend/metalfx.mm src/backend/raytracing.mm src/backend/resources.mm src/backend/shader.mm src/backend/present.mm src/backend/framegen.mm src/backend/anr_runtime.mm src/backend/dxm_fg_next.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/pacing.mm src/backend/dxil_patch.cpp src/backend/dxil_lower_msc.cpp src/backend/compiler_guard.cpp src/wine/unixlib.cpp
+BACKEND_SRC := src/backend/backend.mm src/backend/metalfx.mm src/backend/dxmfsr.mm src/backend/raytracing.mm src/backend/resources.mm src/backend/shader.mm src/backend/present.mm src/backend/framegen.mm src/backend/anr_runtime.mm src/backend/dxm_fg_next.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/pacing.mm src/backend/dxil_patch.cpp src/backend/dxil_lower_msc.cpp src/backend/compiler_guard.cpp src/wine/unixlib.cpp
 DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
 DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc src/dxgi/*.hpp)

@@ -1,6 +1,7 @@
 // d3d12mtl Metal 4 backend — MetalFX upscaling, DXM-SR CNN/Next, temporal denoiser, and FXAA.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 #include "backend.hpp"
+#include "dxmfsr.hpp"
 #import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 
@@ -334,6 +335,36 @@ MetalfxReplayResult metalfx_encode_upscale(
   const NSUInteger mfx_dst_ox = cur_mfx ? 0 : out_off_x;
   const NSUInteger mfx_dst_oy = cur_mfx ? 0 : out_off_y;
 
+  bool used_dxmfsr = false;
+  if (cur_mfx && !want_m3_bridge && live_value("D3D12MTL_DXMFSR", 0.0) > 0.0) {
+    DxmFsrFrame ff;
+    ff.color = mfx_color;
+    ff.depth = depth;
+    ff.motion = motion;
+    ff.dst = mfx_dst;
+    ff.in_w = in_w;
+    ff.in_h = in_h;
+    ff.out_w = out_w;
+    ff.out_h = out_h;
+    ff.col_ox = mfx_color_ox;
+    ff.col_oy = mfx_color_oy;
+    ff.dep_ox = depth_off_x;
+    ff.dep_oy = depth_off_y;
+    ff.mv_ox = mv_off_x;
+    ff.mv_oy = mv_off_y;
+    ff.mv_w = disp_mv ? out_w : in_w;
+    ff.mv_h = disp_mv ? out_h : in_h;
+    ff.jitter_x = c->jitter_x;
+    ff.jitter_y = c->jitter_y;
+    ff.mv_scale_x = c->mv_scale_x;
+    ff.mv_scale_y = c->mv_scale_y;
+    ff.pre_exposure = c->pre_exposure;
+    ff.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
+    ff.depth_reversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    used_dxmfsr = dxmfsr_encode(d, cb, cnn_args, alloc_upload, ff);
+    if (used_dxmfsr) res.extra_encoders++;
+  }
+
   if (want_m3_bridge) {
     id<MTLFXTemporalScaler> m3_sc = nil;
     {
@@ -369,7 +400,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     }
   }
 
-  if (!used_m3_bridge) {
+  if (!used_m3_bridge && !used_dxmfsr) {
     id<MTL4FXTemporalScaler> sc = nil;
     {
       std::lock_guard<std::mutex> g(lock);
@@ -415,9 +446,9 @@ MetalfxReplayResult metalfx_encode_upscale(
   }
   if (fg_capture_enabled())
     fg_capture_record_upscale(d, q, cb, c, depth, motion, in_w, in_h, out_w, out_h);
-  if (mark_ts) mark_ts(used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale");
+  if (mark_ts) mark_ts(used_dxmfsr ? "DXM-FSR upscale" : (used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale"));
   res.encoded = true;
-  res.extra_encoders += 1;
+  if (!used_dxmfsr) res.extra_encoders += 1;
   if (cnn && cnn_sc && cur_mfx) {
     const bool use_v2 = sr_nn > 0.0f && sr_next >= 2 && cnn->pso_v2_ctx && cnn->pso_v2_tnr &&
                         cnn->weights_v2_ctx && cnn->weights_v2_tnr && cnn_sc->v2_ctx &&
