@@ -7,6 +7,8 @@
 // fail pipeline creation with a clear message rather than the whole DLL load.
 // Path: $D3D12MTL_MSC_PATH, else /usr/local/lib/libmetalirconverter.dylib.
 #include "backend.hpp"
+#include "compiler_guard.hpp"
+#include "dxil_lower_msc.hpp"
 #include "../common/stages.hpp"
 
 #include <metal_irconverter/metal_irconverter.h>
@@ -1030,7 +1032,8 @@ static bool no_sample_nan0_on() {
   return on;
 }
 
-CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, uint8_t int_rt_mask = 0) {
+CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, uint8_t int_rt_mask = 0,
+                         IRShaderStage want = IRShaderStageInvalid) {
   Msc &m = msc();
   static const bool tg_coherency = getenv("D3D12MTL_TG_COHERENCY") != nullptr;
   static const bool disable_nan_inf = getenv("D3D12MTL_DISABLE_NAN_INF_OPT") && getenv("D3D12MTL_DISABLE_NAN_INF_OPT")[0] == '1';
@@ -1070,7 +1073,12 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, u
         IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagTextureMinLODClamp | IRCompatibilityFlagSamplerLODBias |
         IRCompatibilityFlagPositionInvariance | (no_sample_nan0 ? 0u : (uint32_t)IRCompatibilityFlagSampleNanToZero) |
         (disable_nan_inf ? (uint32_t)IRCompatibilityFlagDisableNanInfOptimization : 0u);
-  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)((no_bounds ? compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck : compat) |
+  const bool non_geom_stage = (want == IRShaderStageFragment || want == IRShaderStageCompute);
+  uint32_t stage_compat = (no_bounds ? compat & ~(uint32_t)IRCompatibilityFlagBoundsCheck : compat);
+  if (non_geom_stage) {
+    stage_compat &= ~(uint32_t)(IRCompatibilityFlagVertexPositionInfToNan | IRCompatibilityFlagPositionInvariance);
+  }
+  m.IRCompilerSetCompatibilityFlags(c.get(), (IRCompatibilityFlags)(stage_compat |
                                                                     IRCompatibilityFlagForceTextureArray |
                                                                     (tg_coherency ? IRCompatibilityFlagEnsureTGMemoryCoherency : 0)));
 
@@ -1191,6 +1199,46 @@ bool find_fbf_uav_bind(const RootSignature *rs, uint32_t space, uint32_t reg, ui
   return false;
 }
 
+static id<MTLLibrary> get_null_ps_library(Device *d) {
+  static std::mutex lock;
+  static std::unordered_map<void *, id<MTLLibrary>> cache;
+  std::lock_guard<std::mutex> g(lock);
+  void *k = (__bridge void *)d->mtl;
+  if (auto it = cache.find(k); it != cache.end()) return it->second;
+  NSError *err = nil;
+  id<MTLLibrary> lib = [d->mtl newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nfragment void d3d12mtl_null_ps() {}\n"
+                                            options:nil
+                                              error:&err];
+  if (lib) cache[k] = lib;
+  return lib;
+}
+
+static bool dxil_ps_writes_coverage(const void *ptr, uint64_t size) {
+  const auto *p = static_cast<const uint8_t *>(ptr);
+  if (!p || size < 32 || memcmp(p, "DXBC", 4) != 0) return false;
+  static const char kCov[] = "SV_Coverage";
+  for (size_t i = 0; i + sizeof(kCov) - 1 <= size; i++) {
+    if (strncasecmp(reinterpret_cast<const char *>(p + i), kCov, sizeof(kCov) - 1) == 0) return true;
+  }
+  return false;
+}
+
+static bool can_enable_alpha_to_coverage(const d3dmtl_graphics_pso_create *a) {
+  if (!a->alpha_to_coverage || !a->ps || !a->ps_size) return false;
+  if (a->num_rts > 0 && (a->rt_format[0] == 0 || !is_blendable_mtl_format(a->rt_format[0]))) return false;
+  if (dxil_ps_writes_coverage(reinterpret_cast<const void *>((uintptr_t)a->ps), a->ps_size)) return false;
+  return true;
+}
+
+bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
+                   NSString **fn, std::string &error, uint32_t *threads = nullptr,
+                   std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
+                   const uint32_t *logic_ops = nullptr, bool writes_no_attachment = false,
+                   bool dual_source = false, bool *out_a64_hsr = nullptr,
+                   bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
+                   uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr,
+                   uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr);
+
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
@@ -1199,6 +1247,21 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
              bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
              uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr,
              uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr) {
+  return run_compiler_guarded([&]() {
+    return convert_inner(d, rs, dxil, size, want, lib, fn, error, threads, vertex_inputs, logic_ops,
+                         writes_no_attachment, dual_source, out_a64_hsr, allow_a64_fbf, out_a64_fbf,
+                         out_a64_fbf_space, out_a64_fbf_reg, int_rt_mask, out_cache_key);
+  }, error, "MSC shader convert");
+}
+
+bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
+                   NSString **fn, std::string &error, uint32_t *threads,
+                   std::vector<std::pair<std::string, uint32_t>> *vertex_inputs,
+                   const uint32_t *logic_ops, bool writes_no_attachment,
+                   bool dual_source, bool *out_a64_hsr,
+                   bool allow_a64_fbf, bool *out_a64_fbf,
+                   uint32_t *out_a64_fbf_space, uint32_t *out_a64_fbf_reg,
+                   uint8_t int_rt_mask, std::string *out_cache_key) {
   if (out_a64_hsr) *out_a64_hsr = false;
   if (out_a64_fbf) *out_a64_fbf = false;
   if (out_a64_fbf_space) *out_a64_fbf_space = 0;
@@ -1220,6 +1283,8 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
                      (fp64_emu ? "|fp64" : "") +
                      (int_rt_mask ? "|intrt " + std::to_string(int_rt_mask) : "") +
                      (const_div_fix() ? "|cdiv1" : "") +
+                     (dxil_opt_enabled() ? "|dopt1" : "") +
+                     "|msclow1" +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
   // SM 5.x: what dxilconv makes of it (GAP-D-07: include D3D12MTL_DXBC_MINPREC in cache key).
@@ -1311,7 +1376,7 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
     }
   }
   struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? int_rt_mask : 0);
+  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? int_rt_mask : 0, want);
 
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
@@ -1435,20 +1500,28 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
       if (m.IRCompilerSetFramebufferFetchResourceSpace) m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
     }
   }
-  // MUL-03: wrap non-zero 32-bit constant dividends of udiv/urem/sdiv/srem via Bfrev x2
-  // to avoid macOS 27.3 Metal compiler miscompilation (0xfffffffe / 3 -> 0x55555555).
+  // Single-pass DXIL IR optimization (D3D12MTL_DXIL_OPT=1) + MUL-03 constant dividend guard.
   std::vector<uint8_t> cdiv;
-  if (const_div_fix()) {
-    int replaced = 0;
+  if (dxil_opt_enabled() || const_div_fix()) {
+    int opt_n = 0, cdiv_n = 0;
     std::string why;
-    if (!dxil_fix_const_div(dxil, size, &cdiv, &replaced, why)) {
+    if (!dxil_optimize_and_fix_const_div(dxil, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why)) {
       static std::atomic<int> logged{0};
-      if (logged++ < 20) BERR("const dividend fix: %s", why.c_str());
-    } else if (replaced) {
+      if (logged++ < 20) BERR("dxil opt/const-div pass: %s", why.c_str());
+    } else if (opt_n || cdiv_n) {
       static std::atomic<int> logged{0};
-      if (logged++ < 20) BLOG("const dividend fix: %d 32-bit div/rem guarded in a %zu-byte shader", replaced, size);
+      if (logged++ < 20) BLOG("dxil pass: %d opt + %d const-div rewrites in a %zu-byte shader", opt_n, cdiv_n, size);
       dxil = cdiv.data();
       size = cdiv.size();
+    }
+  }
+  std::vector<uint8_t> msc_low;
+  if (dxil_needs_msc_lowering(dxil, size)) {
+    int low_n = 0;
+    std::string why;
+    if (dxil_lower_for_msc(dxil, size, &msc_low, &low_n, why) && low_n > 0) {
+      dxil = msc_low.data();
+      size = msc_low.size();
     }
   }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
@@ -1906,8 +1979,18 @@ struct GsCompiled {
   float max_factor = 64;
 };
 
+bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
+                      const void *override_gs = nullptr, size_t override_gs_size = 0);
+
 bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
                 const void *override_gs = nullptr, size_t override_gs_size = 0) {
+  return run_compiler_guarded([&]() {
+    return compile_gs_inner(d, rs, a, out, error, override_gs, override_gs_size);
+  }, error, "MSC GS/Tess compile");
+}
+
+bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
+                      const void *override_gs, size_t override_gs_size) {
   Msc &m = msc();
   CompilerPtr c = new_compiler(d, rs);
   m.IRCompilerEnableGeometryAndTessellationEmulation(c.get(), true);
@@ -1938,11 +2021,21 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
       else if (replaced) { code = c2c.data(); size = c2c.size(); }
     }
     std::vector<uint8_t> cdiv;
-    if (const_div_fix()) {
-      replaced = 0;
+    if (dxil_opt_enabled() || const_div_fix()) {
+      int opt_n = 0, cdiv_n = 0;
       why.clear();
-      if (!dxil_fix_const_div(code, size, &cdiv, &replaced, why)) BERR("const dividend fix: %s", why.c_str());
-      else if (replaced) { code = cdiv.data(); size = cdiv.size(); }
+      if (!dxil_optimize_and_fix_const_div(code, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why))
+        BERR("dxil opt/const-div pass: %s", why.c_str());
+      else if (opt_n || cdiv_n) { code = cdiv.data(); size = cdiv.size(); }
+    }
+    std::vector<uint8_t> msc_low;
+    if (dxil_needs_msc_lowering(code, size)) {
+      int low_n = 0;
+      why.clear();
+      if (dxil_lower_for_msc(code, size, &msc_low, &low_n, why) && low_n > 0) {
+        code = msc_low.data();
+        size = msc_low.size();
+      }
     }
     IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)code, size, IRBytecodeOwnershipNone);
     if (!in) { error = std::string(what) + ": not a DXIL container"; return nullptr; }
@@ -2237,13 +2330,20 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   mpd.requiredThreadsPerMeshThreadgroup = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
   const uint64_t ms_n = (uint64_t)ms_threads[0] * ms_threads[1] * ms_threads[2];
   if (ms_n > 0 && (ms_n % 32) == 0) mpd.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
-  if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
+  const bool mesh_null_ps = !psLib;
+  bool mesh_any_rt = false;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) mesh_any_rt |= (a->rt_format[i] != 0);
+  if (mesh_null_ps && mesh_any_rt) {
+    psLib = get_null_ps_library(d);
+    psName = @"d3d12mtl_null_ps";
+  }
+  if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, msName && mesh_null_ps ? @"d3d12mtl_null_ps" : psName);
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
     auto *ca = mpd.colorAttachments[i];
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
-    ca.writeMask = write_mask(a->rt_write_mask[i]);
+    ca.writeMask = mesh_null_ps ? MTLColorWriteMaskNone : write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+    if (!mesh_null_ps && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2258,7 +2358,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
     mpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
   }
-  if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+  if (can_enable_alpha_to_coverage(a)) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
   mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
   const bool remap_inh = rt_remap_pso_on();
   if (remap_inh) mpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
@@ -2656,13 +2756,20 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       olink.functionDescriptors = @[ fn(gsc.stage_in, gsc.stage_in_fn) ];
     }
     mpd.objectStaticLinkingDescriptor = olink;
-    if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
+    const bool gs_null_ps = !psLib;
+    bool gs_any_rt = false;
+    for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) gs_any_rt |= (a->rt_format[i] != 0);
+    if (gs_null_ps && gs_any_rt) {
+      psLib = get_null_ps_library(d);
+      psName = @"d3d12mtl_null_ps";
+    }
+    if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, gs_null_ps ? @"d3d12mtl_null_ps" : psName);
     for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
       auto *ca = mpd.colorAttachments[i];
       ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
-      ca.writeMask = write_mask(a->rt_write_mask[i]);
+      ca.writeMask = gs_null_ps ? MTLColorWriteMaskNone : write_mask(a->rt_write_mask[i]);
       const d3dmtl_blend_rt &b = a->blend[i];
-      if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+      if (!gs_null_ps && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
         ca.blendingState = MTL4BlendStateEnabled;
         ca.sourceRGBBlendFactor = blend_factor(b.src);
         ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2677,7 +2784,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       mpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
       mpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
     }
-    if (a->alpha_to_coverage) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+    if (can_enable_alpha_to_coverage(a)) mpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
     mpd.rasterSampleCount = metal_sample_count(d->mtl, a->sample_count);
     const bool remap_inh = rt_remap_pso_on();
     if (remap_inh) mpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
@@ -2757,18 +2864,25 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   vf.library = vsLib;
   vf.name = vsName;
   rpd.vertexFunctionDescriptor = vf;
+  const bool gfx_null_ps = !psLib;
+  bool gfx_any_rt = false;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) gfx_any_rt |= (a->rt_format[i] != 0);
+  if (gfx_null_ps && gfx_any_rt) {
+    psLib = get_null_ps_library(d);
+    psName = @"d3d12mtl_null_ps";
+  }
   if (psLib) {
     MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
     ff.library = psLib;
-    ff.name = psName;
+    ff.name = gfx_null_ps ? @"d3d12mtl_null_ps" : psName;
     rpd.fragmentFunctionDescriptor = ff;
   }
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
     auto *ca = rpd.colorAttachments[i];
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
-    ca.writeMask = write_mask(a->rt_write_mask[i]);
+    ca.writeMask = gfx_null_ps ? MTLColorWriteMaskNone : write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+    if (!gfx_null_ps && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
       ca.blendingState = MTL4BlendStateEnabled;
       ca.sourceRGBBlendFactor = blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
@@ -2783,23 +2897,50 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     rpd.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
     rpd.colorAttachments[0].blendingState = MTL4BlendStateDisabled;
   }
-  if (a->alpha_to_coverage) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
+  const bool gfx_a2c = can_enable_alpha_to_coverage(a);
+  if (gfx_a2c) rpd.alphaToCoverageState = MTL4AlphaToCoverageStateEnabled;
 
   std::vector<ManifestVAttr> manifest_attrs;
+  bool has_high_vb = false;
+  uint8_t phys_to_d3d[kMetalVertexBufferSlots];
+  for (uint32_t m = 0; m < kMetalVertexBufferSlots; m++) phys_to_d3d[m] = (uint8_t)m;
   // Vertex input: MSC's "Metal vertex fetch". Shader input i (reflection) is Metal attribute
-  // 11 + i (kIRStageInAttributeStartIndex); D3D12 input slot s is buffer 6 + s
-  // (kIRVertexBufferBindPoint), with dynamic strides set per draw from IASetVertexBuffers.
+  // 11 + i (kIRStageInAttributeStartIndex); D3D12 input slot s (0..23) is buffer 6 + s
+  // (kIRVertexBufferBindPoint), while high D3D12 slots (24..31) remap onto unused physical slots < 24.
   if (a->num_elements) {
     auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
+    bool used_phys[kMetalVertexBufferSlots] = {};
+    int8_t d3d_to_phys[D3DMTL_MAX_VERTEX_BUFFERS];
+    memset(d3d_to_phys, -1, sizeof(d3d_to_phys));
+    for (uint32_t k = 0; k < a->num_elements; k++) {
+      if (els[k].slot < kMetalVertexBufferSlots) {
+        used_phys[els[k].slot] = true;
+        d3d_to_phys[els[k].slot] = (int8_t)els[k].slot;
+      }
+    }
+    for (uint32_t k = 0; k < a->num_elements; k++) {
+      const uint32_t s = els[k].slot;
+      if (s >= kMetalVertexBufferSlots && s < D3DMTL_MAX_VERTEX_BUFFERS && d3d_to_phys[s] < 0) {
+        for (uint32_t m = 0; m < kMetalVertexBufferSlots; m++) {
+          if (!used_phys[m]) {
+            used_phys[m] = true;
+            phys_to_d3d[m] = (uint8_t)s;
+            d3d_to_phys[s] = (int8_t)m;
+            has_high_vb = true;
+            break;
+          }
+        }
+      }
+    }
     MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
     for (auto &in : inputs) {
       const d3dmtl_input_element *e = nullptr;
       for (uint32_t k = 0; k < a->num_elements && !e; k++)
         if (in.first == std::string(els[k].semantic) + std::to_string(els[k].semantic_index)) e = &els[k];
-      if (!e) {
+      if (!e || e->slot >= D3DMTL_MAX_VERTEX_BUFFERS || d3d_to_phys[e->slot] < 0) {
         // D3D12 reads 0 for an input the layout lacks (Cyberpunk's vehicle shaders rely on it):
         // the attribute reads one constant element of a zero buffer bound after the vertex buffers.
-        NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS;
+        NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + kMetalVertexBufferSlots;
         int ct = input_component_type(use_vs, use_vs_size, in.first);
         vd.attributes[attr].format = ct == 1 ? MTLVertexFormatUInt4 : ct == 2 ? MTLVertexFormatInt4 : MTLVertexFormatFloat4;
         vd.attributes[attr].offset = 0;
@@ -2813,7 +2954,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         if (logged++ < 20) BLOG("vertex shader input %s is not in the input layout: reads 0 (type %d)", in.first.c_str(), ct);
         continue;
       }
-      NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + e->slot;
+      NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + (NSUInteger)d3d_to_phys[e->slot];
       vd.attributes[attr].format = (MTLVertexFormat)e->vertex_format;
       vd.attributes[attr].offset = e->offset;
       vd.attributes[attr].bufferIndex = buf;
@@ -2837,6 +2978,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   dual_source_single_target(rpd);
   rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
   if (use_stream_out && so_no_raster) rpd.rasterizationEnabled = NO;
+  if (gfx_null_ps && !gfx_any_rt && !ds.depth_enable && !ds.stencil_enable) rpd.rasterizationEnabled = NO;
 
   bool used_dsb_fallback = false;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
@@ -2870,10 +3012,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     set_error(a->error, sizeof(a->error), std::string("render pipeline: ") + nserr.localizedDescription.UTF8String);
     return D3DMTL_E_INVALIDARG;
   }
-  if (!vs_cache_key.empty() && (!a->ps || !ps_cache_key.empty())) {
+  if (!vs_cache_key.empty() && !gfx_null_ps && (!a->ps || !ps_cache_key.empty())) {
     ManifestGfxDesc md = {};
     md.num_rts = (uint8_t)std::min<uint32_t>(a->num_rts, D3DMTL_MAX_RTS);
-    md.alpha_to_coverage = a->alpha_to_coverage ? 1u : 0u;
+    md.alpha_to_coverage = gfx_a2c ? 1u : 0u;
     md.sample_count = (uint8_t)std::min<NSUInteger>(rpd.rasterSampleCount, 255);
     md.topology_class = (uint8_t)a->topology_class;
     md.rasterization_enabled = rpd.rasterizationEnabled ? 1u : 0u;
@@ -2898,6 +3040,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->vs_reads = dxil_declares_resource(use_vs, use_vs_size);
   P->samples = rpd.rasterSampleCount;
+  P->has_high_vb = has_high_vb;
+  memcpy(P->vb_phys_to_d3d, phys_to_d3d, sizeof(phys_to_d3d));
   P->rt_remap_inherited = remap_inh;
   P->gs_inst_mult = collapsed_inst_mult;
   if (use_stream_out && so_rs_info) {
@@ -3474,6 +3618,31 @@ public:
       jobs_.swap(empty);
     }
   }
+  void drain_device(uint64_t dev_h) {
+    std::vector<std::shared_ptr<AsyncPso>> cancelled;
+    {
+      std::unique_lock<std::mutex> l(m_);
+      for (auto it = jobs_.begin(); it != jobs_.end(); ) {
+        if ((*it)->dev_handle == dev_h) {
+          cancelled.push_back(std::move(*it));
+          it = jobs_.erase(it);
+        } else {
+          ++it;
+        }
+      }
+    }
+    for (auto &st : cancelled) {
+      std::lock_guard<std::mutex> lg(st->m);
+      if (st->state == AsyncPso::Queued) {
+        st->create = nullptr;
+        st->state = AsyncPso::Done;
+        st->cv.notify_all();
+        g_pso_in_flight.fetch_sub(1, std::memory_order_relaxed);
+      }
+    }
+    std::unique_lock<std::mutex> l(m_);
+    idle_cv_.wait(l, [&] { return running_ == 0; });
+  }
   unsigned worker_count() const { return num_workers_; }
 private:
   static void *worker_entry(void *arg) {
@@ -3493,24 +3662,32 @@ private:
         if (stopping_.load(std::memory_order_relaxed)) break;
         job = std::move(jobs_.front());
         jobs_.pop_front();
+        running_++;
       }
       run_async_job(job);
+      {
+        std::lock_guard<std::mutex> l(m_);
+        if (--running_ == 0) idle_cv_.notify_all();
+      }
     }
   }
   std::mutex m_;
   std::condition_variable cv_;
+  std::condition_variable idle_cv_;
   std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> jobs_;
   std::vector<pthread_t> threads_;
   std::atomic<bool> stopping_{false};
   unsigned num_workers_ = 0;
+  uint32_t running_ = 0;
 };
 PsoPool &pso_pool() { static PsoPool &p = *new PsoPool; return p; }
 
 // Runs `create` (which makes the real pipeline from copied inputs) in the pool. Returns the real
 // pipeline when it is ready within the grace period, else a proxy.
-Pipeline *start_async(std::function<Pipeline *()> create, bool writes_uav) {
+Pipeline *start_async(uint64_t dev_handle, std::function<Pipeline *()> create, bool writes_uav) {
   if (pso_pool().is_stopping()) return create();
   auto st = std::make_shared<AsyncPso>();
+  st->dev_handle = dev_handle;
   st->create = std::move(create);
   g_async_psos++;
   uint32_t in_flight = pso_pool().enqueue(st);
@@ -3532,6 +3709,10 @@ Pipeline *start_async(std::function<Pipeline *()> create, bool writes_uav) {
   return P;
 }
 } // namespace
+
+void pso_pool_drain_device(Device *d) {
+  if (d) pso_pool().drain_device((uint64_t)(uintptr_t)d);
+}
 
 void reclaim_pso_memory(bool drained) {
   if (pso_pool().is_stopping()) return;
@@ -3610,14 +3791,25 @@ Pipeline *AsyncPso::wait() {
 
 void AsyncPso::destroy_async() {
   Pipeline *r = nullptr;
+  bool cancelled_queued = false;
   {
-    std::lock_guard<std::mutex> g(m);
-    if (state == Done) {
+    std::unique_lock<std::mutex> l(m);
+    if (state == Queued) {
+      create = nullptr;
+      state = Done;
+      cancelled_queued = true;
+      cv.notify_all();
+    } else if (state == Running) {
+      destroy_on_done = true;
+      cv.wait(l, [&] { return state == Done; });
       r = real.exchange(nullptr, std::memory_order_acq_rel);
     } else {
-      destroy_on_done = true;
-      return;
+      r = real.exchange(nullptr, std::memory_order_acq_rel);
     }
+  }
+  if (cancelled_queued) {
+    const uint32_t prev_in_flight = g_pso_in_flight.fetch_sub(1, std::memory_order_acq_rel);
+    on_pso_job_finished(prev_in_flight == 1);
   }
   delete r;
 }
@@ -3633,7 +3825,7 @@ Pipeline *resolve_pso(Pipeline *p, bool can_skip) {
   Pipeline *r = p->async->wait();
   g_async_waits++;
   g_async_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
-  return r;
+  return r ? r : p;
 }
 
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
@@ -3678,12 +3870,14 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
                    (a->ds && dxil_declares_uav((const void *)(uintptr_t)a->ds, a->ds_size)) ||
                    (a->as && dxil_declares_uav((const void *)(uintptr_t)a->as, a->as_size)) ||
                    (a->ms && dxil_declares_uav((const void *)(uintptr_t)a->ms, a->ms_size));
-  Pipeline *P = start_async([job]() -> Pipeline * {
+  Pipeline *P = start_async(a->device, [job]() -> Pipeline * {
     if (pso_create_graphics_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
-    d3dmtl_handle h = 0;
-    placeholder_pso(&h, job->args.error, "graphics (compiled in the background)");
-    return reinterpret_cast<Pipeline *>((uintptr_t)h);
+    return nullptr;
   }, uav);
+  if (!P) {
+    memcpy(a->error, job->args.error, sizeof(a->error));
+    return D3DMTL_E_INVALIDARG;
+  }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   if (!P->async) memcpy(a->error, job->args.error, sizeof(a->error)); // names, as the synchronous path gives
   return D3DMTL_OK;
@@ -3701,12 +3895,14 @@ uint32_t pso_create_compute(d3dmtl_compute_pso_create *a) {
     job->cs = intern_shader_blob((const void *)(uintptr_t)a->cs, (size_t)a->cs_size);
     job->args.cs = job->cs ? (uint64_t)(uintptr_t)job->cs->data : 0;
   }
-  Pipeline *P = start_async([job]() -> Pipeline * {
+  Pipeline *P = start_async(a->device, [job]() -> Pipeline * {
     if (pso_create_compute_now(&job->args) == D3DMTL_OK) return reinterpret_cast<Pipeline *>((uintptr_t)job->args.pso);
-    d3dmtl_handle h = 0;
-    placeholder_pso(&h, job->args.error, "compute (compiled in the background)");
-    return reinterpret_cast<Pipeline *>((uintptr_t)h);
+    return nullptr;
   }, true);
+  if (!P) {
+    memcpy(a->error, job->args.error, sizeof(a->error));
+    return D3DMTL_E_INVALIDARG;
+  }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
   if (!P->async) {
     memcpy(a->error, job->args.error, sizeof(a->error));

@@ -15,18 +15,41 @@ CommandSignature::CommandSignature(Device *device, const D3D12_COMMAND_SIGNATURE
 HRESULT CommandSignature::init() {
   uint32_t offset = 0;
   bool have_action = false;
+  bool has_vb = false, has_ib = false;
+  uint32_t vb_mask = 0;
+  int64_t last_root_param = -1;
+  uint64_t last_const_end = 0;
+  bool last_was_view = false;
   for (const auto &a : args_) {
     if (have_action) {
       D3D12MTL_ERR("CreateCommandSignature: arguments after the draw/dispatch");
       return E_INVALIDARG;
     }
-    auto patch = [&](UINT index, uint32_t dst_extra, uint32_t size) {
-      if (!root_ || index >= root_->num_params() || num_patches >= D3DMTL_MAX_EI_PATCHES) return false;
-      patches[num_patches++] = {offset, root_->param_offset(index) + dst_extra, size, 0};
+    auto check_root = [&](UINT index, uint32_t expected_type, uint32_t dst_words, uint32_t count_words, bool is_const) {
+      if (!root_ || index >= root_->num_params() || root_->param_type(index) != expected_type) return false;
+      if ((int64_t)index < last_root_param) return false;
+      if ((int64_t)index == last_root_param) {
+        if (!is_const || last_was_view) return false; // duplicate root view or mixed
+        if (dst_words < last_const_end) return false; // overlapping or descending constants
+      }
+      if (is_const) {
+        if (count_words == 0) return false;
+        const uint32_t limit = root_->params()[index].num_32bit_values;
+        if ((uint64_t)dst_words + count_words > limit) return false;
+        last_const_end = (uint64_t)dst_words + count_words;
+        last_was_view = false;
+      } else {
+        last_const_end = 0;
+        last_was_view = true;
+      }
+      last_root_param = (int64_t)index;
+      if (num_patches >= D3DMTL_MAX_EI_PATCHES) return false;
+      patches[num_patches++] = {offset, root_->param_offset(index) + dst_words * 4u, count_words * 4u, 0};
       return true;
     };
     switch (a.Type) {
-    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW: kind = D3DMTL_EI_DRAW; action_offset = offset; offset += 16; have_action = true; break;
+    case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW:
+      kind = D3DMTL_EI_DRAW; action_offset = offset; offset += 16; have_action = true; break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED:
       kind = D3DMTL_EI_DRAW_INDEXED; action_offset = offset; offset += 20; have_action = true; break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH:
@@ -36,23 +59,31 @@ HRESULT CommandSignature::init() {
     case D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH_RAYS:
       kind = D3DMTL_EI_DISPATCH_RAYS; action_offset = offset; offset += sizeof(D3D12_DISPATCH_RAYS_DESC); have_action = true; break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT:
-      if (!patch(a.Constant.RootParameterIndex, a.Constant.DestOffsetIn32BitValues * 4, a.Constant.Num32BitValuesToSet * 4))
+      if (!check_root(a.Constant.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
+                      a.Constant.DestOffsetIn32BitValues, a.Constant.Num32BitValuesToSet, true))
         return E_INVALIDARG;
       offset += a.Constant.Num32BitValuesToSet * 4;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW:
-      if (!patch(a.ConstantBufferView.RootParameterIndex, 0, 8)) return E_INVALIDARG;
+      if (!check_root(a.ConstantBufferView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_CBV, 0, 2, false))
+        return E_INVALIDARG;
       offset += 8;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_SHADER_RESOURCE_VIEW:
-      if (!patch(a.ShaderResourceView.RootParameterIndex, 0, 8)) return E_INVALIDARG;
+      if (!check_root(a.ShaderResourceView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_SRV, 0, 2, false))
+        return E_INVALIDARG;
       offset += 8;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_UNORDERED_ACCESS_VIEW:
-      if (!patch(a.UnorderedAccessView.RootParameterIndex, 0, 8)) return E_INVALIDARG;
+      if (!check_root(a.UnorderedAccessView.RootParameterIndex, D3D12_ROOT_PARAMETER_TYPE_UAV, 0, 2, false))
+        return E_INVALIDARG;
       offset += 8;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW:
+      if (a.VertexBuffer.Slot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return E_INVALIDARG;
+      if (vb_mask & (1u << a.VertexBuffer.Slot)) return E_INVALIDARG;
+      vb_mask |= (1u << a.VertexBuffer.Slot);
+      has_vb = true;
       if (num_vb_args < D3DMTL_MAX_EI_VBS) {
         vb_slots[num_vb_args] = a.VertexBuffer.Slot;
         vb_offsets[num_vb_args] = offset;
@@ -61,23 +92,29 @@ HRESULT CommandSignature::init() {
       offset += 16;
       break;
     case D3D12_INDIRECT_ARGUMENT_TYPE_INDEX_BUFFER_VIEW:
+      if (has_ib) return E_INVALIDARG;
+      has_ib = true;
       has_ib_arg = 1;
       ib_offset = offset;
       offset += 16;
       break;
     default:
       D3D12MTL_ERR("CreateCommandSignature: argument type %u not supported", a.Type);
-      return E_NOTIMPL;
+      return E_INVALIDARG;
     }
   }
   if (!have_action) return E_INVALIDARG;
-  if (!stride) stride = offset;
+  if (has_ib && kind != D3DMTL_EI_DRAW_INDEXED) return E_INVALIDARG;
+  if (has_vb && kind != D3DMTL_EI_DRAW && kind != D3DMTL_EI_DRAW_INDEXED) return E_INVALIDARG;
+  if (stride < offset) return E_INVALIDARG;
   return S_OK;
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIGNATURE_DESC *desc, ID3D12RootSignature *root,
                                                          REFIID riid, void **ppv) {
-  if (!desc) return E_INVALIDARG;
+  if (ppv) *ppv = nullptr;
+  if (!desc || (desc->NumArgumentDescs && !desc->pArgumentDescs)) return E_INVALIDARG;
+  if (!ppv) return S_FALSE;
   return create_object<CommandSignature>(riid, ppv, this, *desc, root);
 }
 
@@ -125,52 +162,6 @@ QueryHeap::~QueryHeap() {
 HRESULT STDMETHODCALLTYPE Device::CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *desc, REFIID riid, void **ppv) {
   if (!desc) return E_INVALIDARG;
   return create_object<QueryHeap>(riid, ppv, this, *desc);
-}
-
-HRESULT STDMETHODCALLTYPE Device::CreatePipelineLibrary(const void *blob, SIZE_T size, REFIID riid, void **ppv) {
-  if (size && !blob) return E_INVALIDARG;
-  if (size) {
-    uint64_t magic = 0;
-    if (size < sizeof(magic)) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
-    memcpy(&magic, blob, sizeof(magic));
-    if (magic != PipelineLibrary::kMagic) return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
-  }
-  if (!ppv) return S_FALSE;
-  return create_object<PipelineLibrary>(riid, ppv, this);
-}
-
-PipelineLibrary::~PipelineLibrary() {
-  for (auto &e : pipelines_) e.second->Release();
-}
-
-HRESULT STDMETHODCALLTYPE PipelineLibrary::StorePipeline(LPCWSTR name, ID3D12PipelineState *pso) {
-  if (!pso) return E_INVALIDARG;
-  std::lock_guard<std::mutex> g(lock_);
-  std::wstring key = name ? name : L"";
-  if (pipelines_.count(key)) return E_INVALIDARG; // D3D12: the name is already in use
-  pso->AddRef();
-  pipelines_[key] = pso;
-  return S_OK;
-}
-
-HRESULT PipelineLibrary::load(LPCWSTR name, REFIID riid, void **ppv) {
-  std::lock_guard<std::mutex> g(lock_);
-  auto it = pipelines_.find(name ? name : L"");
-  if (it == pipelines_.end()) return E_INVALIDARG;
-  return it->second->QueryInterface(riid, ppv);
-}
-
-HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadGraphicsPipeline(LPCWSTR name, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *,
-                                                                REFIID riid, void **ppv) { return load(name, riid, ppv); }
-HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadComputePipeline(LPCWSTR name, const D3D12_COMPUTE_PIPELINE_STATE_DESC *,
-                                                               REFIID riid, void **ppv) { return load(name, riid, ppv); }
-HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadPipeline(LPCWSTR name, const D3D12_PIPELINE_STATE_STREAM_DESC *, REFIID riid,
-                                                        void **ppv) { return load(name, riid, ppv); }
-
-HRESULT STDMETHODCALLTYPE PipelineLibrary::Serialize(void *data, SIZE_T size) {
-  if (!data || size < sizeof(kMagic)) return E_INVALIDARG;
-  memcpy(data, &kMagic, sizeof(kMagic));
-  return S_OK;
 }
 
 } // namespace d3d12mtl

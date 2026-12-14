@@ -7,13 +7,17 @@
 // Not yet: outputs (IDXGIOutput: monitors and display modes), D3D10/11 devices (this dxgi
 // replaces Wine's, so Wine's d3d11 does not work in a Wine install that has it).
 #include "dxgi_common.hpp"
+#include "dxgi_dxmt_bridge.hpp"
 #include "ngx_trust.hpp"
 #include "crash_info.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <condition_variable>
 #include <cwchar>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace d3d12mtl {
@@ -28,218 +32,24 @@ void log_line(const char *text) {
 
 namespace {
 
-HMODULE d3d12_module() {
-  static HMODULE m = LoadLibraryW(L"d3d12.dll");
-  return m;
-}
-
-template <class F> F d3d12_proc(const char *name) {
-  HMODULE m = d3d12_module();
-  return m ? reinterpret_cast<F>(reinterpret_cast<void *>(GetProcAddress(m, name))) : nullptr;
-}
-
-constexpr LUID kAdapterLuid = {0x4d544c34, 0}; // "MTL4", the same LUID d3d12.dll's device reports
-
-// One monitor, as Wine's user32 sees the Mac's displays.
-// The main screen's EDR headroom x 100 from the back end (100 = SDR); 100 with D3D12MTL_HDR=0.
-uint32_t edr_headroom_x100() {
-  static const uint32_t v = [] {
-    char e[8];
-    DWORD n = GetEnvironmentVariableA("D3D12MTL_HDR", e, sizeof(e));
-    if (n && n < sizeof(e) && e[0] == '0') return 100u;
-    auto info = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
-    d3dmtl_device_create a = {};
-    return info && SUCCEEDED(info(&a)) ? a.edr_headroom_x100 : 100u;
-  }();
-  return v;
-}
-
-class Output final
-    : public ComObject<DxgiObjectBase<Stub_IDXGIOutput6<IDXGIOutput6>>, IDXGIOutput6, IDXGIOutput5, IDXGIOutput4,
-                       IDXGIOutput3, IDXGIOutput2, IDXGIOutput1, IDXGIOutput, IDXGIObject> {
-public:
-  Output(HMONITOR monitor) : monitor_(monitor) {
-    info_.cbSize = sizeof(info_);
-    GetMonitorInfoW(monitor, &info_);
-  }
-
-  HRESULT STDMETHODCALLTYPE GetDesc(DXGI_OUTPUT_DESC *d) override {
-    if (!d) return E_INVALIDARG;
-    memset(d, 0, sizeof(*d));
-    memcpy(d->DeviceName, info_.szDevice, sizeof(d->DeviceName));
-    d->DesktopCoordinates = info_.rcMonitor;
-    d->AttachedToDesktop = TRUE;
-    d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
-    d->Monitor = monitor_;
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE GetDesc1(DXGI_OUTPUT_DESC1 *d) override {
-    if (!d) return E_INVALIDARG;
-    memset(d, 0, sizeof(*d));
-    DXGI_OUTPUT_DESC d0;
-    GetDesc(&d0);
-    memcpy(d->DeviceName, d0.DeviceName, sizeof(d->DeviceName));
-    d->DesktopCoordinates = d0.DesktopCoordinates;
-    d->AttachedToDesktop = TRUE;
-    d->Rotation = DXGI_MODE_ROTATION_IDENTITY;
-    d->Monitor = monitor_;
-    // HDR-capable screens (EDR headroom, e.g. the MacBook Pro XDR display: Display P3, 1000 nits
-    // full screen, 1600 peak) report HDR10 as Windows does with HDR on, so games offer HDR.
-    // D3D12MTL_HDR=0: SDR (sRGB, 500 nits).
-    bool hdr = edr_headroom_x100() > 100;
-    d->BitsPerColor = hdr ? 10 : 8;
-    d->ColorSpace = hdr ? DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 : DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-    if (hdr) { // ITU-R BT.2020 primaries, D65 (matches G2084_NONE_P2020 so UE4/UE5 HDRGetMetaData selects Rec2020_D65)
-      d->RedPrimary[0] = 0.708f; d->RedPrimary[1] = 0.292f;
-      d->GreenPrimary[0] = 0.170f; d->GreenPrimary[1] = 0.797f;
-      d->BluePrimary[0] = 0.131f; d->BluePrimary[1] = 0.046f;
-    } else { // sRGB primaries, D65
-      d->RedPrimary[0] = 0.64f; d->RedPrimary[1] = 0.33f;
-      d->GreenPrimary[0] = 0.30f; d->GreenPrimary[1] = 0.60f;
-      d->BluePrimary[0] = 0.15f; d->BluePrimary[1] = 0.06f;
-    }
-    d->WhitePoint[0] = 0.3127f; d->WhitePoint[1] = 0.3290f;
-    d->MinLuminance = hdr ? 0.0005f : 0.5f;
-    d->MaxLuminance = hdr ? 1600.0f : 500.0f;
-    d->MaxFullFrameLuminance = hdr ? 1000.0f : 500.0f;
-    D3D12MTL_LOG("IDXGIOutput6::GetDesc1: colour space %u (EDR headroom x100 %u)", (unsigned)d->ColorSpace, edr_headroom_x100());
-    return S_OK;
-  }
-
-  // The display modes Wine reports for this monitor, for the formats a swap chain can use.
-  HRESULT STDMETHODCALLTYPE GetDisplayModeList1(DXGI_FORMAT format, UINT flags, UINT *count, DXGI_MODE_DESC1 *modes) override {
-    if (!count) return DXGI_ERROR_INVALID_CALL;
-    if (format != DXGI_FORMAT_R8G8B8A8_UNORM && format != DXGI_FORMAT_R8G8B8A8_UNORM_SRGB &&
-        format != DXGI_FORMAT_B8G8R8A8_UNORM && format != DXGI_FORMAT_B8G8R8A8_UNORM_SRGB &&
-        format != DXGI_FORMAT_R10G10B10A2_UNORM && format != DXGI_FORMAT_R16G16B16A16_FLOAT) {
-      *count = 0;
-      return S_OK;
-    }
-    std::vector<DXGI_MODE_DESC1> list;
-    const LONG desk_w = info_.rcMonitor.right - info_.rcMonitor.left;
-    const LONG desk_h = info_.rcMonitor.bottom - info_.rcMonitor.top;
-    DEVMODEW dm = {};
-    dm.dmSize = sizeof(dm);
-    for (DWORD i = 0; EnumDisplaySettingsExW(info_.szDevice, i, &dm, 0); i++) {
-      if (dm.dmBitsPerPel && dm.dmBitsPerPel < 24) continue;
-      // Hide Retina/oversize modes above the current desktop (e.g. 3456x2234 when WINE_MAC_RETINA=0
-      // exposes a 1728x1117 desktop): Wine refuses to switch to them, yet games still resize backbuffers to 2x.
-      if (desk_w > 0 && desk_h > 0 && ((LONG)dm.dmPelsWidth > desk_w || (LONG)dm.dmPelsHeight > desk_h)) continue;
-      DXGI_MODE_DESC1 m = {};
-      m.Width = dm.dmPelsWidth;
-      m.Height = dm.dmPelsHeight;
-      m.RefreshRate = {dm.dmDisplayFrequency ? dm.dmDisplayFrequency : 60, 1};
-      m.Format = format;
-      m.ScanlineOrdering = DXGI_MODE_SCANLINE_ORDER_PROGRESSIVE;
-      m.Scaling = DXGI_MODE_SCALING_UNSPECIFIED;
-      bool dup = false;
-      for (auto &e : list)
-        if (e.Width == m.Width && e.Height == m.Height && e.RefreshRate.Numerator == m.RefreshRate.Numerator) dup = true;
-      if (!dup) list.push_back(m);
-    }
-    if (list.empty()) { // Wine without modes: the desktop size
-      DXGI_MODE_DESC1 m = {};
-      m.Width = info_.rcMonitor.right - info_.rcMonitor.left;
-      m.Height = info_.rcMonitor.bottom - info_.rcMonitor.top;
-      m.RefreshRate = {60, 1};
-      m.Format = format;
-      list.push_back(m);
-    }
-    std::sort(list.begin(), list.end(), [](const DXGI_MODE_DESC1 &a, const DXGI_MODE_DESC1 &b) {
-      return a.Width != b.Width ? a.Width < b.Width : a.Height != b.Height ? a.Height < b.Height
-                                                                           : a.RefreshRate.Numerator < b.RefreshRate.Numerator;
-    });
-    static bool logged = false;
-    if (!logged) {
-      logged = true;
-      std::string all;
-      for (auto &m : list) all += " " + std::to_string(m.Width) + "x" + std::to_string(m.Height) + "@" + std::to_string(m.RefreshRate.Numerator);
-      D3D12MTL_LOG("DXGI display modes (desktop %ldx%ld):%s", info_.rcMonitor.right - info_.rcMonitor.left,
-                   info_.rcMonitor.bottom - info_.rcMonitor.top, all.c_str());
-    }
-    if (!modes) {
-      *count = (UINT)list.size();
-      return S_OK;
-    }
-    UINT n = std::min<UINT>(*count, (UINT)list.size());
-    for (UINT i = 0; i < n; i++) modes[i] = list[i];
-    HRESULT hr = n < list.size() ? DXGI_ERROR_MORE_DATA : S_OK;
-    *count = n;
-    return hr;
-  }
-  HRESULT STDMETHODCALLTYPE GetDisplayModeList(DXGI_FORMAT format, UINT flags, UINT *count, DXGI_MODE_DESC *modes) override {
-    if (!count) return DXGI_ERROR_INVALID_CALL;
-    if (!modes) return GetDisplayModeList1(format, flags, count, nullptr);
-    std::vector<DXGI_MODE_DESC1> tmp(*count);
-    HRESULT hr = GetDisplayModeList1(format, flags, count, tmp.data());
-    for (UINT i = 0; i < *count; i++) memcpy(&modes[i], &tmp[i], sizeof(DXGI_MODE_DESC)); // DESC is DESC1's prefix
-    return hr;
-  }
-  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode1(const DXGI_MODE_DESC1 *want, DXGI_MODE_DESC1 *closest, IUnknown *) override {
-    if (!want || !closest) return DXGI_ERROR_INVALID_CALL;
-    DXGI_FORMAT f = want->Format == DXGI_FORMAT_UNKNOWN ? DXGI_FORMAT_R8G8B8A8_UNORM : want->Format;
-    UINT n = 0;
-    GetDisplayModeList1(f, 0, &n, nullptr);
-    if (!n) return DXGI_ERROR_NOT_FOUND;
-    std::vector<DXGI_MODE_DESC1> list(n);
-    GetDisplayModeList1(f, 0, &n, list.data());
-    auto score = [&](const DXGI_MODE_DESC1 &m) {
-      double s = 0;
-      if (want->Width) s += std::abs((double)m.Width - want->Width) + std::abs((double)m.Height - want->Height);
-      if (want->RefreshRate.Numerator && want->RefreshRate.Denominator)
-        s += std::abs((double)m.RefreshRate.Numerator - (double)want->RefreshRate.Numerator / want->RefreshRate.Denominator) * 0.01;
-      return s;
-    };
-    *closest = *std::min_element(list.begin(), list.end(), [&](auto &a, auto &b) { return score(a) < score(b); });
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE FindClosestMatchingMode(const DXGI_MODE_DESC *want, DXGI_MODE_DESC *closest, IUnknown *device) override {
-    if (!want || !closest) return DXGI_ERROR_INVALID_CALL;
-    DXGI_MODE_DESC1 w = {}, c = {};
-    memcpy(&w, want, sizeof(*want));
-    HRESULT hr = FindClosestMatchingMode1(&w, &c, device);
-    if (SUCCEEDED(hr)) memcpy(closest, &c, sizeof(*closest));
-    return hr;
-  }
-  HRESULT STDMETHODCALLTYPE WaitForVBlank() override {
-    Sleep(1000 / 120); // no vblank interrupt is exposed; presents pace themselves with vsync
-    return S_OK;
-  }
-  HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *, WINBOOL) override { return S_OK; }
-  void STDMETHODCALLTYPE ReleaseOwnership() override {}
-  HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *caps) override {
-    if (!caps) return E_INVALIDARG;
-    memset(caps, 0, sizeof(*caps));
-    return S_OK;
-  }
-  WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { return FALSE; }
-  HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override {
-    if (!flags) return E_INVALIDARG;
-    *flags = DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_FULLSCREEN |
-             DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_WINDOWED |
-             DXGI_HARDWARE_COMPOSITION_SUPPORT_FLAG_CURSOR_STRETCHED;
-    return S_OK;
-  }
-
-private:
-  HMONITOR monitor_;
-  MONITORINFOEXW info_ = {};
-};
-
-BOOL CALLBACK collect_monitor(HMONITOR m, HDC, LPRECT, LPARAM out) {
-  auto *list = reinterpret_cast<std::vector<HMONITOR> *>(out);
-  MONITORINFO mi = {sizeof(mi)};
-  GetMonitorInfoW(m, &mi);
-  // Primary monitor first, as Windows orders outputs
-  if (mi.dwFlags & MONITORINFOF_PRIMARY) list->insert(list->begin(), m);
-  else list->push_back(m);
-  return TRUE;
-}
+constexpr LUID kAdapterLuid = {0x4d544c34, 0};
 
 class Adapter final
     : public ComObject<DxgiObjectBase<Stub_IDXGIAdapter4<IDXGIAdapter4>>, IDXGIAdapter4, IDXGIAdapter3, IDXGIAdapter2,
                        IDXGIAdapter1, IDXGIAdapter, IDXGIObject> {
 public:
+  ~Adapter() override {
+    if (dxmt_adapter_) dxmt_adapter_->Release();
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    HRESULT hr = ComObject::QueryInterface(riid, ppv);
+    if (hr == E_NOINTERFACE && ppv) {
+      if (auto *da = ensure_dxmt_adapter()) return da->QueryInterface(riid, ppv);
+    }
+    return hr;
+  }
+
   HRESULT init() {
     auto info = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
     if (!info || FAILED(info(&info_))) {
@@ -279,7 +89,7 @@ public:
     // Unified memory: report the GPU working set as dedicated memory (games size budgets by it).
     d->DedicatedVideoMemory = budget();
     d->SharedSystemMemory = info_.recommended_working_set - budget();
-    d->AdapterLuid = kAdapterLuid;
+    d->AdapterLuid = primary_adapter_luid();
     d->Flags = DXGI_ADAPTER_FLAG3_NONE;
     d->GraphicsPreemptionGranularity = DXGI_GRAPHICS_PREEMPTION_DMA_BUFFER_BOUNDARY;
     d->ComputePreemptionGranularity = DXGI_COMPUTE_PREEMPTION_DMA_BUFFER_BOUNDARY;
@@ -320,13 +130,12 @@ public:
     std::vector<HMONITOR> monitors;
     EnumDisplayMonitors(nullptr, nullptr, collect_monitor, (LPARAM)&monitors);
     if (idx >= monitors.size()) return DXGI_ERROR_NOT_FOUND;
-    auto *o = new Output(monitors[idx]);
-    o->set_parent(static_cast<IDXGIAdapter *>(this));
-    *output = o;
+    *output = create_dxgi_output(monitors[idx], static_cast<IDXGIAdapter *>(this));
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE CheckInterfaceSupport(REFGUID guid, LARGE_INTEGER *umd_version) override {
-    return DXGI_ERROR_UNSUPPORTED; // D3D10/11 devices are not offered by this dxgi
+    if (auto *da = ensure_dxmt_adapter()) return da->CheckInterfaceSupport(guid, umd_version);
+    return DXGI_ERROR_UNSUPPORTED;
   }
   HRESULT STDMETHODCALLTYPE QueryVideoMemoryInfo(UINT node, DXGI_MEMORY_SEGMENT_GROUP group,
                                                  DXGI_QUERY_VIDEO_MEMORY_INFO *info) override {
@@ -377,6 +186,18 @@ private:
     }
     return std::max<uint64_t>(info_.recommended_working_set / 3, 2ull << 30);
   }
+  IDXGIAdapter1 *ensure_dxmt_adapter() const {
+    std::call_once(dxmt_once_, [this] {
+      IDXGIFactory1 *f = nullptr;
+      if (SUCCEEDED(dxmt_create_factory(0, __uuidof(IDXGIFactory1), (void **)&f)) && f) {
+        f->EnumAdapters1(0, &dxmt_adapter_);
+        f->Release();
+      }
+    });
+    return dxmt_adapter_;
+  }
+  mutable std::once_flag dxmt_once_;
+  mutable IDXGIAdapter1 *dxmt_adapter_ = nullptr;
   DWORD cookies_ = 0;
 };
 
@@ -389,8 +210,30 @@ class Factory final
                        IDXGIFactory3, IDXGIFactory2, IDXGIFactory1, IDXGIFactory, IDXGIObject> {
 #endif
 public:
-  explicit Factory(UINT flags) : flags_(flags) {}
+  explicit Factory(UINT flags, bool legacy_1_0 = false) : flags_(flags), legacy_1_0_(legacy_1_0) {}
+  ~Factory() override {
+    {
+      std::lock_guard<std::mutex> g(dxmt_lock_);
+      occ_stop_ = true;
+    }
+    occ_cv_.notify_all();
+    if (occ_thread_.joinable()) occ_thread_.join();
+    if (dxmt_factory_) dxmt_factory_->Release();
+  }
   HRESULT init() { return S_OK; }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
+    if (!ppv) return E_POINTER;
+    if (legacy_1_0_ && riid == __uuidof(IDXGIFactory1)) {
+      *ppv = nullptr;
+      return E_NOINTERFACE;
+    }
+    HRESULT hr = ComObject::QueryInterface(riid, ppv);
+    if (hr == E_NOINTERFACE && ppv) {
+      if (auto *df = ensure_dxmt_factory()) return df->QueryInterface(riid, ppv);
+    }
+    return hr;
+  }
 
   HRESULT STDMETHODCALLTYPE EnumAdapterByGpuPreference(UINT idx, DXGI_GPU_PREFERENCE, REFIID iid, void **out) override {
     if (!out) return E_INVALIDARG;
@@ -412,11 +255,20 @@ public:
     return EnumAdapterByGpuPreference(idx, DXGI_GPU_PREFERENCE_UNSPECIFIED, __uuidof(IDXGIAdapter), (void **)out);
   }
   HRESULT STDMETHODCALLTYPE EnumAdapterByLuid(LUID luid, REFIID iid, void **out) override {
-    if (luid.LowPart != kAdapterLuid.LowPart || luid.HighPart != kAdapterLuid.HighPart) {
-      if (out) *out = nullptr;
-      return DXGI_ERROR_NOT_FOUND;
+    const LUID cur = primary_adapter_luid();
+    if ((luid.LowPart == cur.LowPart && luid.HighPart == cur.HighPart) ||
+        (luid.LowPart == kAdapterLuid.LowPart && luid.HighPart == kAdapterLuid.HighPart))
+      return EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_UNSPECIFIED, iid, out);
+    if (auto *df = ensure_dxmt_factory()) {
+      IDXGIFactory4 *f4 = nullptr;
+      if (SUCCEEDED(df->QueryInterface(__uuidof(IDXGIFactory4), (void **)&f4)) && f4) {
+        HRESULT hr = f4->EnumAdapterByLuid(luid, iid, out);
+        f4->Release();
+        return hr;
+      }
     }
-    return EnumAdapterByGpuPreference(0, DXGI_GPU_PREFERENCE_UNSPECIFIED, iid, out);
+    if (out) *out = nullptr;
+    return DXGI_ERROR_NOT_FOUND;
   }
   HRESULT STDMETHODCALLTYPE EnumWarpAdapter(REFIID, void **out) override {
     if (out) *out = nullptr;
@@ -424,50 +276,128 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE CreateSwapChainForHwnd(IUnknown *device, HWND hwnd, const DXGI_SWAP_CHAIN_DESC1 *desc,
-                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGIOutput *,
+                                                   const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc, IDXGIOutput *,
                                                    IDXGISwapChain1 **out) override {
     if (!out) return DXGI_ERROR_INVALID_CALL;
     *out = nullptr;
     if (!device || !hwnd || !desc) return DXGI_ERROR_INVALID_CALL;
-    auto create = d3d12_proc<PFN_d3d12mtl_create_swapchain>("d3d12mtl_create_swapchain");
-    if (!create) return DXGI_ERROR_UNSUPPORTED;
-    return create(device, static_cast<IDXGIFactory *>(this), hwnd, desc, out);
+    ID3D12CommandQueue *q = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12CommandQueue), (void **)&q)) && q) {
+      q->Release();
+      auto create = d3d12_proc<PFN_d3d12mtl_create_swapchain>("d3d12mtl_create_swapchain");
+      if (!create) return DXGI_ERROR_UNSUPPORTED;
+      return create(device, static_cast<IDXGIFactory *>(this), hwnd, desc, out);
+    }
+    if (auto *df = ensure_dxmt_factory()) {
+      return df->CreateSwapChainForHwnd(device, hwnd, desc, fs_desc, nullptr, out);
+    }
+    return DXGI_ERROR_UNSUPPORTED;
   }
   HRESULT STDMETHODCALLTYPE CreateSwapChain(IUnknown *device, DXGI_SWAP_CHAIN_DESC *desc, IDXGISwapChain **out) override {
     if (!out) return DXGI_ERROR_INVALID_CALL;
     *out = nullptr;
-    if (!desc) return DXGI_ERROR_INVALID_CALL;
-    DXGI_SWAP_CHAIN_DESC1 d1 = {};
-    d1.Width = desc->BufferDesc.Width;
-    d1.Height = desc->BufferDesc.Height;
-    d1.Format = desc->BufferDesc.Format;
-    d1.SampleDesc = desc->SampleDesc;
-    d1.BufferUsage = desc->BufferUsage;
-    d1.BufferCount = desc->BufferCount;
-    d1.Scaling = DXGI_SCALING_STRETCH;
-    d1.SwapEffect = desc->SwapEffect;
-    d1.Flags = desc->Flags;
-    IDXGISwapChain1 *sc1 = nullptr;
-    HRESULT hr = CreateSwapChainForHwnd(device, desc->OutputWindow, &d1, nullptr, nullptr, &sc1);
-    if (SUCCEEDED(hr)) *out = sc1;
-    return hr;
+    if (!device || !desc) return DXGI_ERROR_INVALID_CALL;
+    ID3D12CommandQueue *q = nullptr;
+    if (SUCCEEDED(device->QueryInterface(__uuidof(ID3D12CommandQueue), (void **)&q)) && q) {
+      q->Release();
+      DXGI_SWAP_CHAIN_DESC1 d1 = {};
+      d1.Width = desc->BufferDesc.Width;
+      d1.Height = desc->BufferDesc.Height;
+      d1.Format = desc->BufferDesc.Format;
+      d1.SampleDesc = desc->SampleDesc;
+      d1.BufferUsage = desc->BufferUsage;
+      d1.BufferCount = desc->BufferCount;
+      d1.Scaling = DXGI_SCALING_STRETCH;
+      d1.SwapEffect = desc->SwapEffect;
+      d1.Flags = desc->Flags;
+      IDXGISwapChain1 *sc1 = nullptr;
+      HRESULT hr = CreateSwapChainForHwnd(device, desc->OutputWindow, &d1, nullptr, nullptr, &sc1);
+      if (SUCCEEDED(hr)) *out = sc1;
+      return hr;
+    }
+    if (auto *df = ensure_dxmt_factory()) {
+      return df->CreateSwapChain(device, desc, out);
+    }
+    return DXGI_ERROR_UNSUPPORTED;
+  }
+  HRESULT STDMETHODCALLTYPE CreateSwapChainForComposition(IUnknown *device, const DXGI_SWAP_CHAIN_DESC1 *desc,
+                                                          IDXGIOutput *, IDXGISwapChain1 **out) override {
+    if (!out) return DXGI_ERROR_INVALID_CALL;
+    *out = nullptr;
+    if (!device || !desc) return DXGI_ERROR_INVALID_CALL;
+    if (auto *df = ensure_dxmt_factory()) {
+      return df->CreateSwapChainForComposition(device, desc, nullptr, out);
+    }
+    return DXGI_ERROR_UNSUPPORTED;
   }
 
-  HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND window, UINT) override { window_ = window; return S_OK; }
+  HRESULT STDMETHODCALLTYPE MakeWindowAssociation(HWND window, UINT flags) override {
+    if (flags & ~DXGI_MWA_VALID) return DXGI_ERROR_INVALID_CALL;
+    if (!window && flags) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    window_ = window;
+    assoc_flags_ = flags;
+    has_assoc_ = true;
+    if (dxmt_factory_) dxmt_factory_->MakeWindowAssociation(window, flags);
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetWindowAssociation(HWND *window) override {
     if (!window) return DXGI_ERROR_INVALID_CALL;
-    *window = window_;
+    *window = nullptr;
     return S_OK;
   }
   WINBOOL STDMETHODCALLTYPE IsCurrent() override { return TRUE; }
   WINBOOL STDMETHODCALLTYPE IsWindowedStereoEnabled() override { return FALSE; }
   UINT STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
   HRESULT STDMETHODCALLTYPE CheckFeatureSupport(DXGI_FEATURE feature, void *data, UINT size) override {
-    if (feature == DXGI_FEATURE_PRESENT_ALLOW_TEARING && data && size == sizeof(BOOL)) {
-      *(BOOL *)data = FALSE;
-      return S_OK;
-    }
-    return DXGI_ERROR_UNSUPPORTED;
+    if (!data || feature != DXGI_FEATURE_PRESENT_ALLOW_TEARING || size != sizeof(BOOL))
+      return DXGI_ERROR_INVALID_CALL;
+    *(BOOL *)data = FALSE;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE RegisterStereoStatusWindow(HWND wnd, UINT msg, DWORD *cookie) override {
+    if (!wnd || !IsWindow(wnd) || !cookie) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    *cookie = ++status_cookie_;
+    status_regs_.push_back({*cookie, true, nullptr, wnd, msg});
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE RegisterStereoStatusEvent(HANDLE event, DWORD *cookie) override {
+    if (!event || !cookie) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    *cookie = ++status_cookie_;
+    status_regs_.push_back({*cookie, true, event, nullptr, 0});
+    return S_OK;
+  }
+  void STDMETHODCALLTYPE UnregisterStereoStatus(DWORD cookie) override {
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    status_regs_.erase(std::remove_if(status_regs_.begin(), status_regs_.end(),
+                                      [cookie](const StatusReg &r) { return r.stereo && r.cookie == cookie; }),
+                       status_regs_.end());
+  }
+  HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusWindow(HWND wnd, UINT msg, DWORD *cookie) override {
+    if (!wnd || !IsWindow(wnd) || !cookie) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    *cookie = ++status_cookie_;
+    status_regs_.push_back({*cookie, false, nullptr, wnd, msg});
+    start_occlusion_watcher_locked();
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE RegisterOcclusionStatusEvent(HANDLE event, DWORD *cookie) override {
+    if (!event || !cookie) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    for (const auto &r : status_regs_)
+      if (!r.stereo && r.event == event) return DXGI_ERROR_INVALID_CALL;
+    *cookie = ++status_cookie_;
+    status_regs_.push_back({*cookie, false, event, nullptr, 0});
+    start_occlusion_watcher_locked();
+    return S_OK;
+  }
+  void STDMETHODCALLTYPE UnregisterOcclusionStatus(DWORD cookie) override {
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    status_regs_.erase(std::remove_if(status_regs_.begin(), status_regs_.end(),
+                                      [cookie](const StatusReg &r) { return !r.stereo && r.cookie == cookie; }),
+                       status_regs_.end());
   }
 #ifdef __IDXGIFactory7_INTERFACE_DEFINED__
   HRESULT STDMETHODCALLTYPE RegisterAdaptersChangedEvent(HANDLE event, DWORD *cookie) override {
@@ -479,15 +409,91 @@ public:
 #endif
 
 private:
+  struct StatusReg {
+    DWORD cookie;
+    bool stereo;
+    HANDLE event;
+    HWND wnd;
+    UINT msg;
+  };
+  IDXGIFactory2 *ensure_dxmt_factory() const {
+    std::lock_guard<std::mutex> g(dxmt_lock_);
+    if (!dxmt_tried_) {
+      dxmt_tried_ = true;
+      dxmt_create_factory(flags_, __uuidof(IDXGIFactory2), (void **)&dxmt_factory_);
+      if (dxmt_factory_ && has_assoc_) dxmt_factory_->MakeWindowAssociation(window_, assoc_flags_);
+    }
+    return dxmt_factory_;
+  }
+  static uint64_t sample_process_iconic_mask() {
+    struct Ctx {
+      DWORD pid;
+      uint64_t hash;
+    } ctx = {GetCurrentProcessId(), 14695981039346656037ull};
+    EnumWindows(
+        [](HWND hwnd, LPARAM lp) -> BOOL {
+          auto *c = reinterpret_cast<Ctx *>(lp);
+          DWORD pid = 0;
+          GetWindowThreadProcessId(hwnd, &pid);
+          if (pid == c->pid) {
+            uint64_t v = ((uint64_t)(uintptr_t)hwnd << 1) | (IsIconic(hwnd) ? 1ull : 0ull);
+            c->hash = (c->hash ^ v) * 1099511628211ull;
+          }
+          return TRUE;
+        },
+        reinterpret_cast<LPARAM>(&ctx));
+    return ctx.hash;
+  }
+
+  void start_occlusion_watcher_locked() {
+    occ_last_mask_ = sample_process_iconic_mask();
+    if (occ_thread_.joinable()) return;
+    occ_thread_ = std::thread([this]() {
+      std::unique_lock<std::mutex> lk(dxmt_lock_);
+      while (!occ_stop_) {
+        occ_cv_.wait_for(lk, std::chrono::milliseconds(5), [this] { return occ_stop_; });
+        if (occ_stop_) break;
+        bool has_occ = false;
+        for (const auto &r : status_regs_)
+          if (!r.stereo) { has_occ = true; break; }
+        if (!has_occ) continue;
+        lk.unlock();
+        uint64_t cur = sample_process_iconic_mask();
+        lk.lock();
+        if (!occ_stop_ && cur != occ_last_mask_) {
+          occ_last_mask_ = cur;
+          for (const auto &r : status_regs_) {
+            if (!r.stereo) {
+              if (r.event) SetEvent(r.event);
+              if (r.wnd) PostMessageW(r.wnd, r.msg, 0, 0);
+            }
+          }
+        }
+      }
+    });
+  }
+
   UINT flags_;
+  bool legacy_1_0_ = false;
   HWND window_ = nullptr;
+  UINT assoc_flags_ = 0;
+  bool has_assoc_ = false;
+  mutable std::mutex dxmt_lock_;
+  std::condition_variable occ_cv_;
+  std::thread occ_thread_;
+  bool occ_stop_ = false;
+  uint64_t occ_last_mask_ = 0;
+  mutable bool dxmt_tried_ = false;
+  mutable IDXGIFactory2 *dxmt_factory_ = nullptr;
   DWORD adapter_event_cookie_ = 0;
+  DWORD status_cookie_ = 0;
+  std::vector<StatusReg> status_regs_;
 };
 
-HRESULT create_factory(UINT flags, REFIID riid, void **out) {
-  if (!out) return E_POINTER;
+HRESULT create_factory(UINT flags, bool legacy_1_0, REFIID riid, void **out) {
+  if (!out) return DXGI_ERROR_INVALID_CALL;
   *out = nullptr;
-  auto *f = new Factory(flags);
+  auto *f = new Factory(flags, legacy_1_0);
   HRESULT hr = f->QueryInterface(riid, out);
   f->Release();
   return hr;
@@ -502,15 +508,15 @@ void ngx_log(const char *text) { d3d12mtl::log_line(text); }
 
 extern "C" HRESULT WINAPI CreateDXGIFactory(REFIID riid, void **factory) {
   ngx_trust_patch(true);
-  return create_factory(0, riid, factory);
+  return create_factory(0, true, riid, factory);
 }
 extern "C" HRESULT WINAPI CreateDXGIFactory1(REFIID riid, void **factory) {
   ngx_trust_patch(true);
-  return create_factory(0, riid, factory);
+  return create_factory(0, false, riid, factory);
 }
 extern "C" HRESULT WINAPI CreateDXGIFactory2(UINT flags, REFIID riid, void **factory) {
   ngx_trust_patch(true);
-  return create_factory(flags, riid, factory);
+  return create_factory(flags, false, riid, factory);
 }
 
 // The game's executable is patched as soon as it loads us (most games import dxgi.dll), before its

@@ -7,6 +7,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <objc/runtime.h>
 
 #include "tessera_post.h"
 #include "vk_cache.hpp"
@@ -43,7 +44,7 @@ static bool post_mode_wanted() {
     return v && atof(v) > 0.0;
   };
   return env_on("TESSERA_VK_POST") || env_on("TESSERA_VK_UPSCALE") || env_on("TESSERA_VK_FG") ||
-         env_on("TESSERA_VK_AA") || env_on("TESSERA_VK_HDR") || env_on("TESSERA_VK_HUD") ||
+         env_on("TESSERA_VK_AA") || env_on("TESSERA_VK_HDR") ||
          env_on("TESSERA_VK_PROBE") || env_on("TESSERA_VK_TEST_STALL_MS") || env_on("D3D12MTL_UPSCALE") ||
          env_on("D3D12MTL_FG_FORCE") || env_on("D3D12MTL_AA");
 }
@@ -52,6 +53,67 @@ static const char *gpu_name_override() {
   const char *v = getenv("TESSERA_VK_GPU_NAME");
   if (!v || !*v) v = getenv("D3D12MTL_GPU_NAME");
   return (v && *v) ? v : nullptr;
+}
+
+// Guard against macOS 27.3 Apple AGX Metal 4 compiler abort:
+//   "AGX: second-level indirections not handled in EI uniform ABI"
+// KosmicKrisp (_kk_new_render_pipeline) speculatively compiles graphics pipelines with
+// MTL4RenderPipelineDescriptor.supportIndirectCommandBuffers = Enabled (1) and relies on Metal
+// returning nil + NSError so it can clear pipeline->supports_icb and recompile with Disabled (0).
+// On macOS 27.3 AGX calls exit(1) instead of returning nil. Returning nil cleanly here triggers
+// KosmicKrisp's built-in non-ICB fallback with accurate supports_icb tracking.
+// Controlled by TESSERA_VK_NO_ICB (default 1; set 0 to disable).
+using NewRpsImp = void *(*)(id, SEL, id, id, NSError *__autoreleasing *);
+static std::atomic<NewRpsImp> g_orig_new_rps{nullptr};
+static std::atomic<uint64_t> g_icb_bypass_count{0};
+
+API_AVAILABLE(macos(26.0))
+static void *tessera_new_rps_no_icb(id self, SEL _cmd, id desc, id opts, NSError *__autoreleasing *error) {
+  if (desc && [desc isKindOfClass:[MTL4RenderPipelineDescriptor class]]) {
+    MTL4RenderPipelineDescriptor *rpd = (MTL4RenderPipelineDescriptor *)desc;
+    if (rpd.supportIndirectCommandBuffers == MTL4IndirectCommandBufferSupportStateEnabled) {
+      g_icb_bypass_count.fetch_add(1, std::memory_order_relaxed);
+      if (error) {
+        *error = [NSError errorWithDomain:@"tessera.vk"
+                                     code:1
+                                 userInfo:@{NSLocalizedDescriptionKey: @"ICB bypassed by AGX EI uniform ABI guard"}];
+      }
+      return nullptr;
+    }
+  }
+  NewRpsImp orig = g_orig_new_rps.load(std::memory_order_acquire);
+  return orig ? orig(self, _cmd, desc, opts, error) : nullptr;
+}
+
+static void install_agx_icb_guard_once() {
+  const char *env = getenv("TESSERA_VK_NO_ICB");
+  if (env && atoi(env) == 0) return;
+  static std::once_flag once;
+  std::call_once(once, [] {
+    if (@available(macOS 26.0, *)) {
+      @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) return;
+        NSError *err = nil;
+        MTL4CompilerDescriptor *cd = [MTL4CompilerDescriptor new];
+        id<MTL4Compiler> comp = [dev newCompilerWithDescriptor:cd error:&err];
+        if (!comp) return;
+        Class cls = object_getClass(comp);
+        SEL sel = @selector(newRenderPipelineStateWithDescriptor:compilerTaskOptions:error:);
+        Method m = class_getInstanceMethod(cls, sel);
+        if (!m) return;
+        NewRpsImp orig = (NewRpsImp)method_getImplementation(m);
+        if (orig && orig != tessera_new_rps_no_icb) {
+          g_orig_new_rps.store(orig, std::memory_order_release);
+          method_setImplementation(m, (IMP)tessera_new_rps_no_icb);
+          if (vk_log_on()) {
+            fprintf(stderr, "[tessera-vk] AGX EI uniform ABI guard installed on %s (TESSERA_VK_NO_ICB=1)\n",
+                    class_getName(cls));
+          }
+        }
+      }
+    }
+  });
 }
 
 static uint32_t parse_hex_env(const char *name) {
@@ -174,8 +236,18 @@ auto &surface_layer_map() {
   return *m;
 }
 
+struct PassthroughSwapchain {
+  CAMetalLayer *layer = nil;
+  TesseraColorSpace color_space = TESSERA_CS_SDR_SRGB;
+};
+
 auto &vswapchain_map() {
   static auto *m = new std::unordered_map<VkSwapchainKHR, VirtualSwapchain *>();
+  return *m;
+}
+
+auto &pswapchain_map() {
+  static auto *m = new std::unordered_map<VkSwapchainKHR, PassthroughSwapchain>();
   return *m;
 }
 
@@ -422,6 +494,7 @@ static VkResult VKAPI_CALL hook_GetPhysicalDeviceSurfaceFormatsKHR(VkPhysicalDev
 
 static VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice pd, const VkDeviceCreateInfo *pCreateInfo,
                                              const VkAllocationCallbacks *pAllocator, VkDevice *pDevice) {
+  install_agx_icb_guard_once();
   VkLayerDeviceCreateInfo *chain = (VkLayerDeviceCreateInfo *)pCreateInfo->pNext;
   while (chain && !(chain->sType == VK_STRUCTURE_TYPE_LOADER_DEVICE_CREATE_INFO && chain->function == VK_LAYER_LINK_INFO)) {
     chain = (VkLayerDeviceCreateInfo *)chain->pNext;
@@ -560,6 +633,11 @@ static void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCal
       tessera_vk::disk_cache_flush_and_destroy(D->disk_cache);
       D->disk_cache = nullptr;
     }
+    if (vk_log_on()) {
+      uint64_t n = g_icb_bypass_count.load(std::memory_order_relaxed);
+      if (n) fprintf(stderr, "[tessera-vk] AGX EI uniform ABI guard bypassed %llu speculative ICB pipeline compile(s)\n",
+                     (unsigned long long)n);
+    }
     if (D->DestroyDevice) D->DestroyDevice(device, pAllocator);
     delete D;
   }
@@ -635,7 +713,20 @@ static VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const VkSwap
 
   if (!want_post) {
     if (!D->CreateSwapchainKHR) return VK_ERROR_EXTENSION_NOT_PRESENT;
-    return D->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    VkResult r = D->CreateSwapchainKHR(device, pCreateInfo, pAllocator, pSwapchain);
+    if (r == VK_SUCCESS && *pSwapchain) {
+      PassthroughSwapchain ps = {layer, vk_colorspace_to_tessera(pCreateInfo->imageColorSpace, pCreateInfo->imageFormat)};
+      {
+        std::lock_guard<std::mutex> g(global_lock());
+        pswapchain_map()[*pSwapchain] = ps;
+      }
+      if (vk_log_on()) {
+        fprintf(stderr, "[tessera-vk] pass-through Metal 4 swapchain %ux%u fmt=%u cs=%u (zero-copy direct present)\n",
+                pCreateInfo->imageExtent.width, pCreateInfo->imageExtent.height,
+                (unsigned)pCreateInfo->imageFormat, (unsigned)ps.color_space);
+      }
+    }
+    return r;
   }
 
   auto *sc = new VirtualSwapchain();
@@ -813,6 +904,7 @@ static void VKAPI_CALL hook_DestroySwapchainKHR(VkDevice device, VkSwapchainKHR 
       sc = it->second;
       vswapchain_map().erase(it);
     }
+    pswapchain_map().erase(swapchain);
   }
   if (sc) {
     destroy_virtual_swapchain(sc);
@@ -898,15 +990,30 @@ static VkResult VKAPI_CALL hook_QueuePresentKHR(VkQueue queue, const VkPresentIn
   if (!D || !pPresentInfo) return VK_ERROR_DEVICE_LOST;
 
   bool any_virtual = false;
-  for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+  CAMetalLayer *pt_layer = nil;
+  TesseraColorSpace pt_cs = TESSERA_CS_SDR_SRGB;
+  {
     std::lock_guard<std::mutex> g(global_lock());
-    if (vswapchain_map().count(pPresentInfo->pSwapchains[i])) {
-      any_virtual = true;
-      break;
+    for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
+      if (vswapchain_map().count(pPresentInfo->pSwapchains[i])) {
+        any_virtual = true;
+        break;
+      }
+      if (!pt_layer) {
+        auto pit = pswapchain_map().find(pPresentInfo->pSwapchains[i]);
+        if (pit != pswapchain_map().end()) {
+          pt_layer = pit->second.layer;
+          pt_cs = pit->second.color_space;
+        }
+      }
     }
   }
   if (!any_virtual) {
-    return D->QueuePresentKHR ? D->QueuePresentKHR(queue, pPresentInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    VkResult r = D->QueuePresentKHR ? D->QueuePresentKHR(queue, pPresentInfo) : VK_ERROR_EXTENSION_NOT_PRESENT;
+    const char *hud_api = getenv("TESSERA_HUD_API");
+    tessera_post_hud_tick_simple((hud_api && hud_api[0]) ? hud_api : "Vulkan", "Metal 4", pt_cs);
+    tessera_bg_helper_pace((__bridge void *)pt_layer);
+    return r;
   }
 
   VkResult overall = VK_SUCCESS;

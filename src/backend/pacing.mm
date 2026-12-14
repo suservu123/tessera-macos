@@ -553,14 +553,19 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   if (S->pace_last > 0.0) {
     const double dt = now - S->pace_last;
     if (dt >= 0.004 && dt <= 0.125) {
+      const double work_dt = std::max(0.001, dt - S->present_hold_s);
       if (S->pace_ema <= 0.0) {
         S->pace_ema = dt;
+        S->pace_work_ema = work_dt;
       } else {
         const double alpha = (dt < S->pace_ema) ? 0.25 : 0.12;
         S->pace_ema += alpha * (dt - S->pace_ema);
+        const double w_alpha = (work_dt < S->pace_work_ema) ? 0.25 : 0.12;
+        S->pace_work_ema += w_alpha * (work_dt - S->pace_work_ema);
       }
     } else if (dt > 0.125) {
       S->pace_ema = 0.0;
+      S->pace_work_ema = 0.0;
       g_pacing_heavy_gpu.store(false, std::memory_order_relaxed);
     }
     if (S->pace_ema > 0.020) g_pacing_heavy_gpu.store(true, std::memory_order_relaxed);
@@ -571,10 +576,12 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   double min_dur = 0.0;
   const bool synced = present_fg_allowed() && pacing_display_sync(sync_interval, ll_mode);
   if (synced) {
-    // Under Apple Low Latency (ll_mode >= 1), skip speculative presentAfterMinimumDuration holds
-    // that add 8-16 ms of CoreAnimation display delay; only honor explicit FPS limits.
-    if (ll_mode == 0 && pace_mode > 0 && S->pace_ema > (1.0 / 85.0)) {
-      min_dur = std::clamp(S->pace_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
+    // Under Apple Low Latency (ll_mode >= 1) or VSync OFF (sync_interval == 0), skip speculative
+    // presentAfterMinimumDuration holds that add 8-16 ms of CoreAnimation display delay; when VSync
+    // is ON with ll_mode == 0, drive min_dur from unheld work time (pace_work_ema) so CoreAnimation
+    // holds can never feed back into pace_ema and trap a fast frame in a lower VBlank harmonic.
+    if (sync_interval > 0 && ll_mode == 0 && pace_mode > 0 && S->pace_work_ema > (1.0 / 85.0)) {
+      min_dur = std::clamp(S->pace_work_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
     if (fps_limit >= 10.0) {
       min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));

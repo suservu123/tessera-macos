@@ -84,6 +84,6 @@ if __name__ == '__main__':
         l, gr = step(net, y, v4, g); opt.update(net, gr); mx.eval(net.parameters(), opt.state); acc += l.item()
         if it % int(os.environ.get('EVAL', '1000')) == 0 or it == steps:
             r = ' | '.join(f'{p:.3f} dB (v4 {p0:.3f}, {p - p0:+.3f})' for p, p0 in (psnr_full(net, v) for v in vas))
-            print(f'{it} loss {acc / 1000:.6f} val {r} {time.time() - t0:.0f}s', flush=True); acc = 0
+            print(f'{it} loss {acc / int(os.environ.get('EVAL', '1000')):.6f} val {r} {time.time() - t0:.0f}s', flush=True); acc = 0
     flat = dict((k.replace('.', '_'), np.array(v)) for k, v in nn.utils.tree_flatten(net.parameters()))
     np.savez(outp, **flat)

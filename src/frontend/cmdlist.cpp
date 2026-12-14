@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <set>
 #include <string>
@@ -75,21 +76,48 @@ bool access_writes(D3D12_BARRIER_ACCESS a) {
                                           D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE;
   return (a & kWrite) != 0;
 }
+constexpr size_t kInitialCmdWords = 8192; // 64 KB pre-reserve (avoids geometric HeapReAlloc/VirtualAlloc stalls)
 } // namespace
+
+CommandList::CommandList(Device *device, D3D12_COMMAND_LIST_TYPE type) : ComObject(device), type_(type) {
+  grow_words(kInitialCmdWords);
+}
+
+CommandList::~CommandList() { std::free(words_buf_); }
+
+void CommandList::grow_words(size_t min_words) {
+  size_t cap = words_cap_ ? words_cap_ * 2 : kInitialCmdWords;
+  if (cap < min_words) cap = (min_words + 4095u) & ~size_t(4095u);
+  auto *nbuf = static_cast<uint64_t *>(std::realloc(words_buf_, cap * sizeof(uint64_t)));
+  if (!nbuf) std::abort();
+  words_buf_ = nbuf;
+  words_cap_ = cap;
+}
 
 HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) {
   if (!pAllocator) return E_INVALIDARG;
-  if (words_.capacity() > (256u * 1024u)) { // > 2 MB peak command stream (e.g. level load): release excess heap
-    std::vector<uint64_t>().swap(words_);
-    words_.reserve(4096);
+  if (!closed_) return E_FAIL;
+  if (words_cap_ > (512u * 1024u)) { // > 4 MB peak command stream (e.g. level load): release excess heap back to 64 KB
+    std::free(words_buf_);
+    words_buf_ = nullptr;
+    words_cap_ = 0;
+    words_len_ = 0;
+    grow_words(kInitialCmdWords);
   } else {
-    words_.clear();
+    words_len_ = 0;
   }
   last_ = SIZE_MAX;
+  has_vp_ = false;
+  cur_vp_count_ = 0;
+  has_sc_ = false;
+  cur_sc_count_ = 0;
   targets_known_ = false;
   num_bound_targets_ = 0;
+  rp_end_discard_count_ = 0;
   num_cleared_tex_ = 0;
   cleared_tex_overflow_ = false;
+  in_render_pass_ = false;
+  list_error_ = false;
   closed_ = false;
   gfx_.sig = nullptr;
   gfx_.flushed_target = nullptr;
@@ -106,6 +134,57 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
   primitive_ = 3;
   if (pInitialState) SetPipelineState(pInitialState);
   return S_OK;
+}
+
+void STDMETHODCALLTYPE CommandList::ClearState(ID3D12PipelineState *pPipelineState) {
+  has_vp_ = false;
+  cur_vp_count_ = 0;
+  has_sc_ = false;
+  cur_sc_count_ = 0;
+  targets_known_ = true;
+  num_bound_targets_ = 0;
+  rp_end_discard_count_ = 0;
+  gfx_.sig = nullptr;
+  gfx_.flushed_target = nullptr;
+  gfx_.bytes.clear();
+  gfx_.dirty = false;
+  cmp_.sig = nullptr;
+  cmp_.flushed_target = nullptr;
+  cmp_.bytes.clear();
+  cmp_.dirty = false;
+  cur_pso_ = nullptr;
+  cur_cs_ = nullptr;
+  traced_pso_ = nullptr;
+  traced_cs_ = nullptr;
+  skip_draws_ = false;
+  peek_inputs_ = false;
+  primitive_ = 3;
+  emit<d3dmtl_cmd_set_pso>(D3DMTL_CMD_SET_PSO);
+  emit<d3dmtl_cmd_set_compute_pso>(D3DMTL_CMD_SET_COMPUTE_PSO);
+  emit<d3dmtl_cmd_set_descriptor_heaps>(D3DMTL_CMD_SET_DESCRIPTOR_HEAPS);
+  emit<d3dmtl_cmd_set_render_targets>(D3DMTL_CMD_SET_RENDER_TARGETS);
+  emit<d3dmtl_cmd_set_viewports>(D3DMTL_CMD_SET_VIEWPORTS);
+  emit<d3dmtl_cmd_set_scissors>(D3DMTL_CMD_SET_SCISSORS);
+  emit<d3dmtl_cmd_set_index_buffer>(D3DMTL_CMD_SET_INDEX_BUFFER);
+  {
+    auto *vb = emit<d3dmtl_cmd_set_vertex_buffers>(D3DMTL_CMD_SET_VERTEX_BUFFERS);
+    vb->start = 0;
+    vb->count = D3DMTL_MAX_VERTEX_BUFFERS;
+  }
+  {
+    auto *so = emit<d3dmtl_cmd_set_so_targets>(D3DMTL_CMD_SET_SO_TARGETS);
+    so->start = 0;
+    so->count = D3DMTL_MAX_SO_SLOTS;
+  }
+  OMSetBlendFactor(nullptr);
+  OMSetStencilRef(0);
+  SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
+  {
+    auto *sr = emit<d3dmtl_cmd_set_shading_rate>(D3DMTL_CMD_SET_SHADING_RATE);
+    sr->rate_x = 1;
+    sr->rate_y = 1;
+  }
+  if (pPipelineState) SetPipelineState(pPipelineState);
 }
 
 // ---- graphics state ----
@@ -457,22 +536,41 @@ void STDMETHODCALLTYPE CommandList::IASetPrimitiveTopology(D3D12_PRIMITIVE_TOPOL
 }
 
 void STDMETHODCALLTYPE CommandList::RSSetViewports(UINT n, const D3D12_VIEWPORT *v) {
-  auto *c = emit<d3dmtl_cmd_set_viewports>(D3DMTL_CMD_SET_VIEWPORTS);
-  c->count = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
-  for (UINT i = 0; i < c->count; i++) {
-    c->vp[i][0] = v[i].TopLeftX; c->vp[i][1] = v[i].TopLeftY;
-    c->vp[i][2] = v[i].Width; c->vp[i][3] = v[i].Height;
-    c->vp[i][4] = v[i].MinDepth; c->vp[i][5] = v[i].MaxDepth;
+  static_assert(sizeof(D3D12_VIEWPORT) == sizeof(float[6]));
+  const UINT cnt = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
+  if (cnt > 0 && !v) return;
+  if (has_vp_ && cnt == cur_vp_count_ && (cnt == 0 || std::memcmp(cur_vp_, v, cnt * sizeof(float[6])) == 0)) return;
+  has_vp_ = true;
+  cur_vp_count_ = cnt;
+  if (cnt) std::memcpy(cur_vp_, v, cnt * sizeof(float[6]));
+  d3dmtl_cmd_set_viewports *c = nullptr;
+  if (last_ != SIZE_MAX && reinterpret_cast<d3dmtl_cmd_header *>(&words_buf_[last_])->op == D3DMTL_CMD_SET_VIEWPORTS) {
+    c = reinterpret_cast<d3dmtl_cmd_set_viewports *>(&words_buf_[last_]);
+    std::memset(c->vp, 0, sizeof(c->vp));
+  } else {
+    c = emit<d3dmtl_cmd_set_viewports>(D3DMTL_CMD_SET_VIEWPORTS);
   }
+  c->count = cnt;
+  if (cnt) std::memcpy(c->vp, cur_vp_, cnt * sizeof(float[6]));
 }
 
 void STDMETHODCALLTYPE CommandList::RSSetScissorRects(UINT n, const D3D12_RECT *r) {
-  auto *c = emit<d3dmtl_cmd_set_scissors>(D3DMTL_CMD_SET_SCISSORS);
-  c->count = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
-  for (UINT i = 0; i < c->count; i++) {
-    c->rect[i][0] = r[i].left; c->rect[i][1] = r[i].top;
-    c->rect[i][2] = r[i].right; c->rect[i][3] = r[i].bottom;
+  static_assert(sizeof(D3D12_RECT) == sizeof(int32_t[4]));
+  const UINT cnt = std::min<UINT>(n, D3DMTL_MAX_VIEWPORTS);
+  if (cnt > 0 && !r) return;
+  if (has_sc_ && cnt == cur_sc_count_ && (cnt == 0 || std::memcmp(cur_sc_, r, cnt * sizeof(int32_t[4])) == 0)) return;
+  has_sc_ = true;
+  cur_sc_count_ = cnt;
+  if (cnt) std::memcpy(cur_sc_, r, cnt * sizeof(int32_t[4]));
+  d3dmtl_cmd_set_scissors *c = nullptr;
+  if (last_ != SIZE_MAX && reinterpret_cast<d3dmtl_cmd_header *>(&words_buf_[last_])->op == D3DMTL_CMD_SET_SCISSORS) {
+    c = reinterpret_cast<d3dmtl_cmd_set_scissors *>(&words_buf_[last_]);
+    std::memset(c->rect, 0, sizeof(c->rect));
+  } else {
+    c = emit<d3dmtl_cmd_set_scissors>(D3DMTL_CMD_SET_SCISSORS);
   }
+  c->count = cnt;
+  if (cnt) std::memcpy(c->rect, cur_sc_, cnt * sizeof(int32_t[4]));
 }
 
 void STDMETHODCALLTYPE CommandList::OMSetRenderTargets(UINT n, const D3D12_CPU_DESCRIPTOR_HANDLE *rtvs, BOOL single_range,
@@ -518,11 +616,35 @@ void STDMETHODCALLTYPE CommandList::IASetIndexBuffer(const D3D12_INDEX_BUFFER_VI
 }
 
 void STDMETHODCALLTYPE CommandList::IASetVertexBuffers(UINT start, UINT n, const D3D12_VERTEX_BUFFER_VIEW *views) {
-  auto *c = emit<d3dmtl_cmd_set_vertex_buffers>(D3DMTL_CMD_SET_VERTEX_BUFFERS);
+  if (!n || !views || start >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT ||
+      n > D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT - start)
+    return;
+  auto *c = emit_sized<d3dmtl_cmd_set_vertex_buffers>(
+      D3DMTL_CMD_SET_VERTEX_BUFFERS, offsetof(d3dmtl_cmd_set_vertex_buffers, vb) + n * sizeof(d3dmtl_vertex_buffer));
   c->start = start;
-  c->count = std::min<UINT>(n, D3DMTL_MAX_VERTEX_BUFFERS);
-  for (UINT i = 0; i < c->count; i++)
-    if (views) c->vb[i] = {views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
+  c->count = n;
+  for (UINT i = 0; i < n; i++)
+    c->vb[i] = {views[i].BufferLocation, views[i].SizeInBytes, views[i].StrideInBytes};
+}
+
+void STDMETHODCALLTYPE CommandList::AtomicCopyBufferUINT(ID3D12Resource *dst, UINT64 dst_off, ID3D12Resource *src,
+                                                         UINT64 src_off, UINT, ID3D12Resource *const *,
+                                                         const D3D12_SUBRESOURCE_RANGE_UINT64 *) {
+  auto *b = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
+  b->after_stages = kStageBlit;
+  b->before_stages = kStageBlit;
+  b->visibility = kVisibilityDevice;
+  CopyBufferRegion(dst, dst_off, src, src_off, sizeof(UINT));
+}
+
+void STDMETHODCALLTYPE CommandList::AtomicCopyBufferUINT64(ID3D12Resource *dst, UINT64 dst_off, ID3D12Resource *src,
+                                                           UINT64 src_off, UINT, ID3D12Resource *const *,
+                                                           const D3D12_SUBRESOURCE_RANGE_UINT64 *) {
+  auto *b = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
+  b->after_stages = kStageBlit;
+  b->before_stages = kStageBlit;
+  b->visibility = kVisibilityDevice;
+  CopyBufferRegion(dst, dst_off, src, src_off, sizeof(UINT64));
 }
 
 void STDMETHODCALLTYPE CommandList::SOSetTargets(UINT start, UINT n, const D3D12_STREAM_OUTPUT_BUFFER_VIEW *views) {
@@ -600,148 +722,6 @@ void STDMETHODCALLTYPE CommandList::RSSetShadingRate(D3D12_SHADING_RATE base, co
 
 void STDMETHODCALLTYPE CommandList::RSSetShadingRateImage(ID3D12Resource *) {
   // Tier 1 VRS ignores per-tile shading rate image.
-}
-
-void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
-                                              const D3D12_TILED_RESOURCE_COORDINATE *pStart,
-                                              const D3D12_TILE_REGION_SIZE *pSize, ID3D12Resource *pBuffer,
-                                              UINT64 buf_off, D3D12_TILE_COPY_FLAGS flags) {
-  if (!pTiledResource || !pBuffer) return;
-  auto *tiled = static_cast<Resource *>(pTiledResource);
-  auto *buf = static_cast<Resource *>(pBuffer);
-  const bool to_tiled = (flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
-  const bool to_buf = (flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
-  if (!to_tiled && !to_buf) return;
-  constexpr uint64_t kTileBytes = 65536;
-
-  if (tiled->is_buffer()) {
-    const uint64_t start_tile = pStart ? (uint64_t)pStart->X : 0;
-    const uint64_t ntiles = pSize ? (uint64_t)std::max<UINT>(1, pSize->NumTiles) : 1;
-    const uint64_t res_size = tiled->desc().Width;
-    const uint64_t t_off = start_tile * kTileBytes;
-    if (t_off >= res_size) return;
-    const uint64_t copy_bytes = std::min<uint64_t>(ntiles * kTileBytes, res_size - t_off);
-    auto *c = emit<d3dmtl_cmd_copy_buffer>(D3DMTL_CMD_COPY_BUFFER);
-    if (to_tiled) {
-      c->src = buf->handle(); c->src_offset = buf_off;
-      c->dst = tiled->handle(); c->dst_offset = t_off;
-    } else {
-      c->src = tiled->handle(); c->src_offset = t_off;
-      c->dst = buf->handle(); c->dst_offset = buf_off;
-    }
-    c->size = copy_bytes;
-    return;
-  }
-
-  const UINT sub = pStart ? pStart->Subresource : 0;
-  D3D12_TILE_SHAPE shape = {};
-  D3D12_SUBRESOURCE_TILING sub_tiling = {};
-  UINT num_sub = 1;
-  device()->GetResourceTiling(pTiledResource, nullptr, nullptr, &shape, &num_sub, sub, &sub_tiling);
-  if (!shape.WidthInTexels || !shape.HeightInTexels || !shape.DepthInTexels) return;
-
-  uint32_t level = 0, slice = 0;
-  tiled->subresource(sub, &level, &slice);
-  const auto &rd = tiled->desc();
-  const uint32_t mip_w = std::max<uint32_t>(1, (uint32_t)(rd.Width >> level));
-  const uint32_t mip_h = std::max<uint32_t>(1, rd.Height >> level);
-  const uint32_t mip_d = rd.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D
-                             ? std::max<uint32_t>(1, (uint32_t)rd.DepthOrArraySize >> level) : 1;
-  const FormatInfo fi = format_info(rd.Format);
-  if (!fi.bytes) return;
-  const uint32_t blk = std::max<uint32_t>(1, fi.block);
-
-  uint32_t sx = pStart ? pStart->X : 0;
-  uint32_t sy = pStart ? pStart->Y : 0;
-  uint32_t sz = pStart ? pStart->Z : 0;
-  const bool use_box = pSize && pSize->UseBox;
-  const uint32_t bw = use_box ? std::max<uint32_t>(1, pSize->Width) : 1;
-  const uint32_t bh = use_box ? std::max<uint32_t>(1, pSize->Height) : 1;
-  const uint32_t bd = use_box ? std::max<uint32_t>(1, pSize->Depth) : 1;
-  const uint32_t total = use_box ? (bw * bh * bd) : (pSize ? std::max<uint32_t>(1, pSize->NumTiles) : 1);
-  const uint32_t row_tiles = std::max<uint32_t>(1, sub_tiling.WidthInTiles);
-  const uint32_t col_tiles = std::max<uint32_t>(1, sub_tiling.HeightInTiles);
-
-  uint32_t cx = sx, cy = sy, cz = sz;
-  for (uint32_t i = 0; i < total; i++) {
-    uint32_t tx, ty, tz;
-    if (use_box) {
-      tx = sx + (i % bw);
-      ty = sy + ((i / bw) % bh);
-      tz = sz + (i / (bw * bh));
-    } else {
-      tx = cx; ty = cy; tz = cz;
-      if (++cx >= row_tiles) { cx = 0; if (++cy >= col_tiles) { cy = 0; cz++; } }
-    }
-    const uint32_t ox = tx * shape.WidthInTexels;
-    const uint32_t oy = ty * shape.HeightInTexels;
-    const uint32_t oz = tz * shape.DepthInTexels;
-    if (ox < mip_w && oy < mip_h && oz < mip_d) {
-      const uint32_t w = std::min<uint32_t>(shape.WidthInTexels, mip_w - ox);
-      const uint32_t h = std::min<uint32_t>(shape.HeightInTexels, mip_h - oy);
-      const uint32_t d = std::min<uint32_t>(shape.DepthInTexels, mip_d - oz);
-      const uint32_t bpr = ((w + blk - 1) / blk) * fi.bytes;
-      const uint32_t bpi = bpr * ((h + blk - 1) / blk);
-      auto *c = emit<d3dmtl_cmd_copy_tex_buf>(to_tiled ? D3DMTL_CMD_COPY_BUF_TO_TEX : D3DMTL_CMD_COPY_TEX_TO_BUF);
-      c->texture = tiled->handle();
-      c->buffer = buf->handle();
-      c->level = level;
-      c->slice = slice;
-      c->x = ox; c->y = oy; c->z = oz;
-      c->width = w; c->height = h; c->depth = d;
-      c->buffer_offset = buf_off;
-      c->bytes_per_row = bpr;
-      c->bytes_per_image = bpi;
-    }
-    buf_off += kTileBytes;
-  }
-}
-
-// Usage counters (D3D12MTL_LOG): which hints the game gives that a TBDR GPU could use.
-static void count_hint(const char *what, std::atomic<uint64_t> &n) {
-  uint64_t v = ++n;
-  if (v == 1 || v == 100 || v == 10000 || v == 1000000) D3D12MTL_ERR("hint: %s called %llu times", what, (unsigned long long)v);
-}
-
-void STDMETHODCALLTYPE CommandList::DiscardResource(ID3D12Resource *r, const D3D12_DISCARD_REGION *reg) {
-  static std::atomic<uint64_t> n{0};
-  count_hint("DiscardResource", n);
-  if (!r || (reg && reg->NumRects > 0)) return;
-  auto *res = static_cast<Resource *>(r);
-  if (res->is_buffer()) return;
-  auto *c = emit<d3dmtl_cmd_discard>(D3DMTL_CMD_DISCARD);
-  c->texture = res->handle();
-  c->pad = 0;
-}
-
-// Render passes (ID3D12GraphicsCommandList4) map onto what the list already does: clears for
-// CLEAR beginning accesses, then the targets are bound. Resolve ending accesses are not done yet.
-void STDMETHODCALLTYPE CommandList::BeginRenderPass(UINT n, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *rts,
-                                                    const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *ds, D3D12_RENDER_PASS_FLAGS) {
-  static std::atomic<uint64_t> calls{0}, discards{0};
-  count_hint("BeginRenderPass", calls);
-  for (UINT i = 0; i < n && rts; i++)
-    if (rts[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) count_hint("render pass DISCARD ending access", discards);
-  if (ds && ds->DepthEndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_DISCARD) count_hint("render pass DISCARD ending access", discards);
-  D3D12_CPU_DESCRIPTOR_HANDLE handles[D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT];
-  n = std::min<UINT>(n, D3D12_SIMULTANEOUS_RENDER_TARGET_COUNT);
-  for (UINT i = 0; i < n; i++) {
-    handles[i] = rts[i].cpuDescriptor;
-    if (rts[i].BeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR)
-      ClearRenderTargetView(rts[i].cpuDescriptor, rts[i].BeginningAccess.Clear.ClearValue.Color, 0, nullptr);
-    if (rts[i].EndingAccess.Type == D3D12_RENDER_PASS_ENDING_ACCESS_TYPE_RESOLVE)
-      D3D12MTL_ERR("render pass resolves are not implemented yet");
-  }
-  if (ds) {
-    UINT flags = 0;
-    if (ds->DepthBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) flags |= D3D12_CLEAR_FLAG_DEPTH;
-    if (ds->StencilBeginningAccess.Type == D3D12_RENDER_PASS_BEGINNING_ACCESS_TYPE_CLEAR) flags |= D3D12_CLEAR_FLAG_STENCIL;
-    if (flags)
-      ClearDepthStencilView(ds->cpuDescriptor, (D3D12_CLEAR_FLAGS)flags,
-                            ds->DepthBeginningAccess.Clear.ClearValue.DepthStencil.Depth,
-                            ds->StencilBeginningAccess.Clear.ClearValue.DepthStencil.Stencil, 0, nullptr);
-  }
-  OMSetRenderTargets(n, handles, FALSE, ds ? &ds->cpuDescriptor : nullptr);
 }
 
 // Markers (Cyberpunk 2077 writes them for its crash reports). The modes (before/after other work)
@@ -914,6 +894,10 @@ void STDMETHODCALLTYPE CommandList::DrawInstanced(UINT vertices, UINT instances,
 HRESULT STDMETHODCALLTYPE CommandList::Close() {
   if (closed_) return E_FAIL;
   closed_ = true;
+  if (in_render_pass_ || list_error_) {
+    in_render_pass_ = false;
+    return E_FAIL;
+  }
   return S_OK;
 }
 
@@ -1058,7 +1042,7 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
   }
   // Merge with a barrier recorded right before (games often issue barriers one by one).
   if (last_ != SIZE_MAX) {
-    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_[last_]);
+    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_buf_[last_]);
     if (prev->h.op == D3DMTL_CMD_BARRIER) {
       constexpr uint32_t kRtFlags = D3DMTL_BARRIER_END_RT_ONLY | D3DMTL_BARRIER_BEGIN_RT_ONLY;
       const uint32_t pf = prev->flags & kRtFlags, cf = flags & kRtFlags;
@@ -1173,7 +1157,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
   if (!after) return;
   if (!before) before = kStageAll;
   if (last_ != SIZE_MAX) {
-    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_[last_]);
+    auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_buf_[last_]);
     if (prev->h.op == D3DMTL_CMD_BARRIER) {
       prev->after_stages |= after;
       prev->before_stages |= before;
@@ -1377,8 +1361,11 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
     auto *c = emit<d3dmtl_cmd_copy_tex_tex>(D3DMTL_CMD_COPY_TEX_TO_TEX);
     c->src = src->handle();
     c->dst = dst->handle();
-    src->subresource(pSrc->SubresourceIndex, &c->src_level, &c->src_slice);
-    dst->subresource(pDst->SubresourceIndex, &c->dst_level, &c->dst_slice);
+    uint32_t src_plane = 0, dst_plane = 0;
+    src->subresource(pSrc->SubresourceIndex, &c->src_level, &c->src_slice, &src_plane);
+    dst->subresource(pDst->SubresourceIndex, &c->dst_level, &c->dst_slice, &dst_plane);
+    c->src_slice |= (src_plane << 16);
+    c->dst_slice |= (dst_plane << 16);
     const auto &sd = src->desc();
     uint32_t w = std::max<uint32_t>(1, (uint32_t)(sd.Width >> c->src_level));
     uint32_t h = std::max<uint32_t>(1, sd.Height >> c->src_level);
@@ -1403,7 +1390,9 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   auto *c = emit<d3dmtl_cmd_copy_tex_buf>(dst_is_buf ? D3DMTL_CMD_COPY_TEX_TO_BUF : D3DMTL_CMD_COPY_BUF_TO_TEX);
   c->texture = tex->handle();
   c->buffer = static_cast<Resource *>(buf_loc->pResource)->handle();
-  tex->subresource(tex_loc->SubresourceIndex, &c->level, &c->slice);
+  uint32_t plane = 0;
+  tex->subresource(tex_loc->SubresourceIndex, &c->level, &c->slice, &plane);
+  c->slice |= (plane << 16);
   c->buffer_offset = fp.Offset;
   c->bytes_per_row = fp.Footprint.RowPitch;
   // Offsets in the footprint are in blocks for block-compressed formats; Metal sizes are in

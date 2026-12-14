@@ -4,6 +4,7 @@
 // else is "not supported" (zeroed option structs), which engines handle by taking their
 // fallback paths. Values for Apple GPUs: SIMD width 32, unified memory, tile-based.
 #include "frontend.hpp"
+#include "format_caps.hpp"
 #include "../common/formats.hpp"
 
 #include <algorithm>
@@ -82,6 +83,7 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     o->CrossNodeSharingTier = D3D12_CROSS_NODE_SHARING_TIER_NOT_SUPPORTED;
     o->MaxGPUVirtualAddressBitsPerResource = 40;
     o->TypedUAVLoadAdditionalFormats = TRUE;
+    o->OutputMergerLogicOp = TRUE;
     return S_OK;
   }
   case D3D12_FEATURE_ARCHITECTURE: {
@@ -138,44 +140,19 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   case D3D12_FEATURE_FORMAT_SUPPORT: {
     auto *s = static_cast<D3D12_FEATURE_DATA_FORMAT_SUPPORT *>(data);
     if (size != sizeof(*s)) return E_INVALIDARG;
-    s->Support1 = D3D12_FORMAT_SUPPORT1_NONE;
-    s->Support2 = D3D12_FORMAT_SUPPORT2_NONE;
-    if (s->Format == DXGI_FORMAT_UNKNOWN) return S_OK;
-    FormatInfo fi = format_info(s->Format);
-    UINT vtx = vertex_format(s->Format);
-    if (!fi.mtl && !vtx) return E_FAIL;
-    if (vtx) s->Support1 |= D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER;
-    if (s->Format == DXGI_FORMAT_R16_UINT || s->Format == DXGI_FORMAT_R32_UINT) s->Support1 |= D3D12_FORMAT_SUPPORT1_IA_INDEX_BUFFER;
-    if (fi.mtl) {
-      s->Support1 |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
-                     D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
-                     D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_MIP;
-      if (is_depth_format(fi.mtl)) {
-        s->Support1 |= D3D12_FORMAT_SUPPORT1_DEPTH_STENCIL | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON;
-      } else {
-        s->Support1 |= D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
-                       D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD |
-                       D3D12_FORMAT_SUPPORT1_DISPLAY | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
-        s->Support2 |= D3D12_FORMAT_SUPPORT2_UAV_TYPED_LOAD | D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
-      }
-    }
-    return S_OK;
+    return query_dxgi_format_support(s->Format, s->Support1, s->Support2);
   }
   case D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS: {
     auto *m = static_cast<D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS *>(data);
     if (size != sizeof(*m)) return E_INVALIDARG;
-    // Apple7 GPUs render with 1, 2 and 4 samples.
-    bool ok = format_info(m->Format).mtl && (m->SampleCount == 1 || m->SampleCount == 2 || m->SampleCount == 4);
-    m->NumQualityLevels = ok ? 1 : 0;
+    if (!is_valid_dxgi_format_enum(m->Format)) return E_INVALIDARG;
+    m->NumQualityLevels = msaa_quality_levels(m->Format, m->SampleCount);
     return S_OK;
   }
   case D3D12_FEATURE_FORMAT_INFO: {
     auto *f = static_cast<D3D12_FEATURE_DATA_FORMAT_INFO *>(data);
     if (size != sizeof(*f)) return E_INVALIDARG;
-    FormatInfo fi = format_info(f->Format);
-    if (!fi.mtl) return E_INVALIDARG;
-    f->PlaneCount = has_stencil(fi.mtl) ? 2 : 1;
-    return S_OK;
+    return query_dxgi_format_plane_count(f->Format, f->PlaneCount);
   }
   case D3D12_FEATURE_GPU_VIRTUAL_ADDRESS_SUPPORT: {
     FEATURE(D3D12_FEATURE_DATA_GPU_VIRTUAL_ADDRESS_SUPPORT, g)
@@ -190,7 +167,7 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
     o->WaveLaneCountMax = 32;
     o->TotalLaneCount = 32 * 16 * 32; // order of magnitude for a 16-core GPU; engines use it to size work
     o->ExpandedComputeResourceStates = TRUE;
-    o->Int64ShaderOps = experimental_atomic64(); // Metal has 64-bit integers; see below for atomics
+    o->Int64ShaderOps = TRUE;
     return S_OK;
   }
   case D3D12_FEATURE_D3D12_OPTIONS9: {
@@ -215,7 +192,7 @@ HRESULT Device::check_feature(D3D12_FEATURE feature, void *data, UINT size) {
   }
   case D3D12_FEATURE_SHADER_CACHE: {
     FEATURE(D3D12_FEATURE_DATA_SHADER_CACHE, c)
-    c->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_LIBRARY; // a run-time library (PipelineLibrary)
+    c->SupportFlags = D3D12_SHADER_CACHE_SUPPORT_SINGLE_PSO | D3D12_SHADER_CACHE_SUPPORT_LIBRARY;
     return S_OK;
   }
   case D3D12_FEATURE_D3D12_OPTIONS5: {

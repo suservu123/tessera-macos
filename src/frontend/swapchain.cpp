@@ -87,7 +87,12 @@ public:
       d3dmtl_handle_arg a = {handle_};
       backend_call(D3DMTL_CALL_SWAPCHAIN_DESTROY, &a);
     }
-    if (latency_event_) CloseHandle(latency_event_);
+    if (latency_event_) {
+      queue_->device()->register_swapchain_latency(latency_event_, false);
+      CloseHandle(latency_event_);
+    }
+    for (CommandQueue *pq : present_queues_)
+      if (pq) pq->Release();
     queue_->Release();
   }
 
@@ -114,6 +119,7 @@ public:
     }
     handle_ = a.swapchain;
     latency_event_ = CreateEventW(nullptr, FALSE, TRUE, nullptr);
+    if (latency_event_) queue_->device()->register_swapchain_latency(latency_event_, true);
     D3D12MTL_LOG("swap chain init: %ux%u format %u buffers %u", desc_.Width, desc_.Height, (unsigned)desc_.Format, desc_.BufferCount);
     return make_buffers();
   }
@@ -122,6 +128,7 @@ public:
   HRESULT STDMETHODCALLTYPE GetDevice(REFIID riid, void **device) override { return queue_->QueryInterface(riid, device); }
 
   HRESULT STDMETHODCALLTYPE Present(UINT sync_interval, UINT flags) override {
+    if (FAILED(queue_->device()->GetDeviceRemovedReason())) return queue_->device()->GetDeviceRemovedReason();
     if (flags & DXGI_PRESENT_TEST) return S_OK;
     if (take_skip_present()) { // a frame Streamline generated: not shown (ours is made at the real present)
       static std::atomic<int> logged{0};
@@ -144,7 +151,8 @@ public:
     }
     d3dmtl_swapchain_present a = {};
     a.swapchain = handle_;
-    a.queue = queue_->handle();
+    CommandQueue *active_q = (index_ < present_queues_.size() && present_queues_[index_]) ? present_queues_[index_] : queue_;
+    a.queue = active_q->handle();
     a.texture = buffers_[index_]->handle();
     a.sync_interval = sync_interval;
     uint32_t pflags = hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0;
@@ -186,19 +194,30 @@ public:
   UINT STDMETHODCALLTYPE GetCurrentBackBufferIndex() override { return index_; }
 
   HRESULT STDMETHODCALLTYPE ResizeBuffers(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags) override {
-    if (count) desc_.BufferCount = count;
+    if (count != 0 && (count < 2 || count > DXGI_MAX_SWAP_CHAIN_BUFFERS)) return DXGI_ERROR_INVALID_CALL;
+    DXGI_FORMAT next_fmt = desc_.Format;
     if (format != DXGI_FORMAT_UNKNOWN) {
       if (!layer_format(format)) return DXGI_ERROR_INVALID_CALL;
-      desc_.Format = format;
+      next_fmt = format;
+    }
+    if (count) desc_.BufferCount = count;
+    if (format != DXGI_FORMAT_UNKNOWN) {
+      desc_.Format = next_fmt;
       if (desc_.Format == DXGI_FORMAT_R16G16B16A16_FLOAT && color_space_ == DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709)
         color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G10_NONE_P709;
       else if (!color_space_ok(color_space_, desc_.Format))
         color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
     }
+    for (CommandQueue *pq : present_queues_)
+      if (pq) pq->Release();
+    present_queues_.clear();
+    creation_node_masks_.clear();
     desc_.Width = width;
     desc_.Height = height;
     desc_.Flags = flags;
     fill_size();
+    source_w_ = desc_.Width;
+    source_h_ = desc_.Height;
     release_buffers();
     d3dmtl_swapchain_resize a = {handle_, desc_.Width, desc_.Height, layer_format(desc_.Format, color_space_),
                                  (uint32_t)color_space_ + 1};
@@ -207,6 +226,87 @@ public:
     if (backend_call(D3DMTL_CALL_SWAPCHAIN_RESIZE, &a) != D3DMTL_OK) return E_FAIL;
     index_ = 0;
     return make_buffers();
+  }
+
+  HRESULT STDMETHODCALLTYPE ResizeBuffers1(UINT count, UINT width, UINT height, DXGI_FORMAT format, UINT flags,
+                                           const UINT *node_masks, IUnknown *const *present_queues) override {
+    const UINT eff_count = count ? count : desc_.BufferCount;
+    if (eff_count < 2 || eff_count > DXGI_MAX_SWAP_CHAIN_BUFFERS) return DXGI_ERROR_INVALID_CALL;
+    if (!node_masks || !present_queues) return DXGI_ERROR_INVALID_CALL;
+    if (format != DXGI_FORMAT_UNKNOWN && !layer_format(format)) return DXGI_ERROR_INVALID_CALL;
+    std::vector<CommandQueue *> new_queues(eff_count, nullptr);
+    std::vector<UINT> new_masks(eff_count, 1);
+    for (UINT i = 0; i < eff_count; i++) {
+      if (!present_queues[i] || node_masks[i] > 1) {
+        for (CommandQueue *q : new_queues)
+          if (q) q->Release();
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      CommandQueue *cq = nullptr;
+      if (FAILED(present_queues[i]->QueryInterface(kCommandQueueIID, (void **)&cq)) || !cq) {
+        for (CommandQueue *q : new_queues)
+          if (q) q->Release();
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      D3D12_COMMAND_QUEUE_DESC qd = {};
+#if defined(_MSC_VER) || !defined(_WIN32)
+      qd = cq->GetDesc();
+#else
+      cq->GetDesc(&qd);
+#endif
+      if (cq->device() != queue_->device() || qd.Type != D3D12_COMMAND_LIST_TYPE_DIRECT) {
+        cq->Release();
+        for (CommandQueue *q : new_queues)
+          if (q) q->Release();
+        return DXGI_ERROR_INVALID_CALL;
+      }
+      new_queues[i] = cq;
+      new_masks[i] = node_masks[i] ? node_masks[i] : 1;
+    }
+    HRESULT hr = ResizeBuffers(eff_count, width, height, format, flags);
+    if (FAILED(hr)) {
+      for (CommandQueue *q : new_queues)
+        if (q) q->Release();
+      return hr;
+    }
+    present_queues_ = std::move(new_queues);
+    creation_node_masks_ = std::move(new_masks);
+    // Recreate buffers with exact CreationNodeMask per slot.
+    release_buffers();
+    return make_buffers();
+  }
+
+  HRESULT STDMETHODCALLTYPE SetRotation(DXGI_MODE_ROTATION r) override {
+    if (r < DXGI_MODE_ROTATION_IDENTITY || r > DXGI_MODE_ROTATION_ROTATE270) return DXGI_ERROR_INVALID_CALL;
+    rotation_ = r;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetRotation(DXGI_MODE_ROTATION *r) override {
+    if (!r) return DXGI_ERROR_INVALID_CALL;
+    *r = rotation_;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetSourceSize(UINT w, UINT h) override {
+    if (!w || !h || w > desc_.Width || h > desc_.Height) return E_INVALIDARG;
+    source_w_ = w;
+    source_h_ = h;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetSourceSize(UINT *w, UINT *h) override {
+    if (!w || !h) return E_INVALIDARG;
+    *w = source_w_ ? source_w_ : desc_.Width;
+    *h = source_h_ ? source_h_ : desc_.Height;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetBackgroundColor(const DXGI_RGBA *c) override {
+    if (!c) return E_INVALIDARG;
+    bg_color_ = *c;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetBackgroundColor(DXGI_RGBA *c) override {
+    if (!c) return E_INVALIDARG;
+    *c = bg_color_;
+    return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE GetDesc(DXGI_SWAP_CHAIN_DESC *d) override {
@@ -430,7 +530,6 @@ private:
   }
 
   HRESULT make_buffers() {
-    D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
     D3D12_RESOURCE_DESC rd = {};
     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
     rd.Width = desc_.Width;
@@ -441,6 +540,9 @@ private:
     rd.SampleDesc.Count = 1;
     rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     for (UINT i = 0; i < desc_.BufferCount; i++) {
+      D3D12_HEAP_PROPERTIES heap = {D3D12_HEAP_TYPE_DEFAULT};
+      heap.CreationNodeMask = (i < creation_node_masks_.size() && creation_node_masks_[i]) ? creation_node_masks_[i] : 1;
+      heap.VisibleNodeMask = 1;
       Resource *r = nullptr;
       HRESULT hr = create_object<Resource>(__uuidof(ID3D12Resource), (void **)&r, queue_->device(), heap,
                                            D3D12_HEAP_FLAG_NONE, rd);
@@ -452,11 +554,19 @@ private:
 
   void release_buffers() {
     if (!buffers_.empty()) {
-      // The GPU may still read the last presented buffer: drain the queue first.
+      // The GPU may still read the last presented buffer: drain all queues first.
       ID3D12Fence *fence = nullptr;
       if (SUCCEEDED(queue_->device()->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence))) {
-        queue_->Signal(fence, 1);
-        fence->SetEventOnCompletion(1, nullptr);
+        UINT64 fv = 1;
+        queue_->Signal(fence, fv);
+        fence->SetEventOnCompletion(fv, nullptr);
+        for (CommandQueue *pq : present_queues_) {
+          if (pq && pq != queue_) {
+            ++fv;
+            pq->Signal(fence, fv);
+            fence->SetEventOnCompletion(fv, nullptr);
+          }
+        }
         fence->Release();
       }
     }
@@ -469,6 +579,11 @@ private:
   DXGI_SWAP_CHAIN_DESC1 desc_;
   d3dmtl_handle handle_ = 0;
   std::vector<Resource *> buffers_;
+  std::vector<CommandQueue *> present_queues_;
+  std::vector<UINT> creation_node_masks_;
+  DXGI_MODE_ROTATION rotation_ = DXGI_MODE_ROTATION_IDENTITY;
+  UINT source_w_ = 0, source_h_ = 0;
+  DXGI_RGBA bg_color_ = {};
   UINT index_ = 0;
   UINT present_count_ = 0;
   int applied_output_cs_ = -1; // the g_output_color_space value last applied
@@ -485,10 +600,13 @@ private:
 } // namespace
 } // namespace d3d12mtl
 
+#include "../wine/x64_bridge.hpp"
+
 using namespace d3d12mtl;
 
 extern "C" HRESULT WINAPI d3d12mtl_create_swapchain(IUnknown *queue, IDXGIFactory *factory, HWND hwnd,
                                                     const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **out) {
+  D3D12MTL_X64_FWD(d3d12mtl_create_swapchain, queue, factory, hwnd, desc, out);
   if (!out || !desc || !queue) return DXGI_ERROR_INVALID_CALL;
   *out = nullptr;
   CommandQueue *q = nullptr;
@@ -508,34 +626,40 @@ extern "C" HRESULT WINAPI d3d12mtl_create_swapchain(IUnknown *queue, IDXGIFactor
 // For vendor libraries (our amd_ags_x64.dll): the colour space the display is switched to, as a driver-side HDR
 // switch does on Windows; every swap chain takes it at its next Present.
 extern "C" void WINAPI d3d12mtl_set_output_color_space(int cs) {
+  D3D12MTL_X64_FWD(d3d12mtl_set_output_color_space, cs);
   D3D12MTL_LOG("output colour space %d (from a vendor library)", cs);
   g_output_color_space.store(cs, std::memory_order_relaxed);
 }
 
 // GAP-D-01: real PE -> Unix latency bridge for NVAPI Reflex (SetEnvironmentVariableA never reaches Unix getenv).
 extern "C" void WINAPI d3d12mtl_set_reflex_latency(int max_frames) {
+  D3D12MTL_X64_FWD(d3d12mtl_set_reflex_latency, max_frames);
   D3D12MTL_LOG("Reflex max frame latency -> %d", max_frames);
   g_reflex_latency.store(max_frames, std::memory_order_relaxed);
 }
 
 extern "C" void WINAPI d3d12mtl_set_reflex_mode(int mode) {
+  D3D12MTL_X64_FWD(d3d12mtl_set_reflex_mode, mode);
   const int m = std::clamp(mode, 0, 2);
   D3D12MTL_LOG("Reflex low-latency mode -> %d (%s)", m, m == 2 ? "On+Boost" : m == 1 ? "On" : "Off");
   g_reflex_mode.store(m, std::memory_order_relaxed);
 }
 
 extern "C" void WINAPI d3d12mtl_note_reflex_sleep(uint32_t slept_us) {
+  D3D12MTL_X64_FWD(d3d12mtl_note_reflex_sleep, slept_us);
   g_reflex_slept_us.store(slept_us, std::memory_order_relaxed);
   g_reflex_sleep_seen.store(true, std::memory_order_release);
 }
 
 extern "C" uint32_t WINAPI d3d12mtl_get_present_hold_us(uint64_t *out_seq) {
+  D3D12MTL_X64_FWD(d3d12mtl_get_present_hold_us, out_seq);
   const uint64_t seq = g_last_present_hold_seq.load(std::memory_order_acquire);
   if (out_seq) *out_seq = seq;
   return g_last_present_hold_us.load(std::memory_order_relaxed);
 }
 
 extern "C" HRESULT WINAPI d3d12mtl_adapter_info(d3dmtl_device_create *out) {
+  D3D12MTL_X64_FWD(d3d12mtl_adapter_info, out);
   if (!out) return E_POINTER;
   memset(out, 0, sizeof(*out));
   out->abi_version = D3DMTL_ABI_VERSION;

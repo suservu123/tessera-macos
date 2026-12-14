@@ -65,6 +65,11 @@ verb=${1:-}; shift || true
 #                                        to WineD3D -> Vulkan -> Metal 4 when -dxm-fg / -dxm-anr-fg / -dxm-dx9-vulkan is set)
 #   -dxm-dx9 / -dxm-dx9-vulkan / -dxm-no-dx9-vulkan  force WineD3D-Vulkan -> Metal 4 post-chain for DX9 (or GL fallback)
 #   -dxm-gl-zink / -dxm-no-gl-zink       route OpenGL (up to 4.6) through Mesa EGL/Zink -> Metal 4 (WINE_USE_EGL=1)
+#   -dxm-emu=<crossarch|fex|auto>        ARM64EC x86-64 translator: Apple CrossArchitecture (rosetta_xtajit,
+#                                        default when installed on macOS 26/27+) or FEX (libarm64ecfex.dll)
+#   -dxm-crossarch / -dxm-fex            shorthand for -dxm-emu=crossarch / -dxm-emu=fex (32-bit stays on FEX)
+#   -dxm-crossarch-safe                  enable CROSSARCH_XTAJIT_SAFE_MODE=1 under CrossArchitecture
+#   -dxm-x64-frontend / -dxm-no-x64-frontend  in-JIT x86-64 D3D12 recording frontend (d3d12x64.dll, default on)
 #   -dxm-fast-x87 / -dxm-no-fast-x87     FEX 64-bit hardware x87 float mode for 32-bit/DX8/DX9 games (default auto)
 #   -dxm-cache-max-gb=<N>                auto-trim shader/PSO caches to <N> GB after exit (default 4)
 #   -dxm-audio-quality / -dxm-no-bt-hfp / -dxm-audio-downmix / -dxm-net-qos  Wine audio & socket QoS controls
@@ -287,6 +292,12 @@ for a in "$@"; do
         -dxm-no-fsync) export PROTON_NO_FSYNC=1 WINEDXMSYNC=0; D3D12METAL_DXMSYNC=0 ;;
         -dxm-dxmsync) D3D12METAL_DXMSYNC=1 ;;
         -dxm-no-dxmsync) D3D12METAL_DXMSYNC=0; export WINEDXMSYNC=0 ;;
+        -dxm-emu=*) D3D12METAL_EMU=${a#-dxm-emu=} ;;
+        -dxm-crossarch) D3D12METAL_EMU=crossarch ;;
+        -dxm-fex) D3D12METAL_EMU=fex ;;
+        -dxm-crossarch-safe) D3D12METAL_EMU=crossarch; export CROSSARCH_XTAJIT_SAFE_MODE=1 ;;
+        -dxm-x64-frontend) export D3D12MTL_X64_FRONTEND=1 ;;
+        -dxm-no-x64-frontend) export D3D12MTL_X64_FRONTEND=0 ;;
         -dxm-malloc-compact) D3D12METAL_MALLOC_COMPACT=1 ;;
         -dxm-no-malloc-compact) D3D12METAL_MALLOC_COMPACT=0 ;;
         -dxm-fsync-stats) export WINE_FSYNC_STATS=10 ;;
@@ -294,8 +305,8 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_FORCE_*|FEX_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
-                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*)" >&2 ;;
+                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_FORCE_*|FEX_*|CROSSARCH_*|XTAJIT_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*, CROSSARCH_*, XTAJIT_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
         -dxm-linux) D3D12METAL_ENGINE=linux ;;
@@ -411,6 +422,13 @@ case $verb in
                 api=dx11
                 dmc5_auto_dx11=1
             fi
+            # Red Dead Redemption 2 (AppID 1174180): DX12 (d3d12mtl Metal 4) delivers ~1.6x higher FPS
+            # (~37.1 vs ~22.9 fps), ~1.9 GB less RAM, native HDR10, and DLSS -> MetalFX over Vulkan;
+            # default auto-route selects dx12 while explicit -dxm-api=vulkan stays fully supported.
+            if [ "${D3D12METAL_API:-}" != vulkan ] && { [ "$appid" = 1174180 ] || [ -f "$gdir/RDR2.exe" ]; }; then
+                api=dx12
+                rdr2_auto_dx12=1
+            fi
             case $api in
                 dx12) mode=dx12 ;;
                 vulkan) mode=vulkan ;;
@@ -436,6 +454,37 @@ case $verb in
                 shift
                 set -- "$ctrl_target" "$@"
                 control_bypassed=$(basename "$ctrl_target")
+            fi
+        fi
+        # Red Dead Redemption 2 (AppID 1174180): sync Settings/system.xml <API> tag with the active
+        # mode (without touching user quality/resolution/DLSS presets), enable Wine yield coalescing
+        # for RDR2's high NtYieldExecution rate, and remove our DX12 NGX/NVAPI shims in Vulkan mode.
+        # Never override vulkan-1=b (RDR2 requires native vulkan-1.dll + SocialClubVulkanLayer.dll).
+        if [ "$appid" = 1174180 ] || [ -f "$gdir/RDR2.exe" ]; then
+            export WINE_YIELD_COALESCE=${WINE_YIELD_COALESCE:-1}
+            rdr2_xml="$data/pfx/drive_c/users/steamuser/Documents/Rockstar Games/Red Dead Redemption 2/Settings/system.xml"
+            if [ -w "$rdr2_xml" ] && { [ "$mode" = dx12 ] || [ "$mode" = vulkan ]; }; then
+                rdr2_api_tag="kSettingAPI_DX12"
+                [ "$mode" = vulkan ] && rdr2_api_tag="kSettingAPI_Vulkan"
+                "$PY" -I -c '
+import re, sys
+p, api = sys.argv[1], sys.argv[2]
+raw = open(p, "rb").read()
+nl = "\r\n" if b"\r\n" in raw else "\n"
+txt = raw.decode("utf-8", errors="ignore").replace("\r\n", "\n")
+new = re.sub(r"<API>kSettingAPI_(?:DX12|Vulkan)</API>", f"<API>{api}</API>", txt)
+if new != txt:
+    open(p, "wb").write(new.replace("\n", nl).encode("utf-8"))
+' "$rdr2_xml" "$rdr2_api_tag" 2>/dev/null || true
+            fi
+            if [ "$mode" = vulkan ]; then
+                if [ -f "$gdir/nvngx.dll" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$gdir/nvngx.dll"; then
+                    rm -f "$gdir/nvngx.dll"
+                fi
+                rdr2_nvapi="$data/pfx/drive_c/windows/system32/nvapi64.dll"
+                if [ -f "$rdr2_nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$rdr2_nvapi"; then
+                    rm -f "$rdr2_nvapi"
+                fi
             fi
         fi
         vk_layer_mode=0
@@ -814,8 +863,12 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
         if [ "${D3D12METAL_LOG:-0}" = 1 ]; then
             export D3D12MTL_LOG=1
-        elif [ "${D3D12MTL_LOG:-}" = 0 ]; then
-            unset D3D12MTL_LOG
+        else
+            [ "${D3D12MTL_LOG:-}" = 0 ] && unset D3D12MTL_LOG
+            # Suppress thousands of synchronous Wine fixme: stderr writes (e.g. GetProcessInformation,
+            # list_manager_GetConnectivity) during boot and gameplay when debug logging is off,
+            # while keeping real err: lines and +msgbox crash dialogs enabled.
+            [ -z "${WINEDEBUG+x}" ] && export WINEDEBUG="fixme-all,+msgbox"
         fi
         # Unreal Engine 5 needs 64-bit atomics for Direct3D 12 and has no other working path
         # here; shaders that really use them get placeholder pipelines (Apple7 has none).
@@ -853,21 +906,59 @@ with open(sys.argv[1], "rb") as f:
         if [ "${vk_layer_mode:-0}" = 1 ] && [ -n "${D3D12MTL_GPU_NAME:-}" ]; then
             export TESSERA_VK_GPU_NAME="${TESSERA_VK_GPU_NAME:-$D3D12MTL_GPU_NAME}"
         fi
+        # ARM64EC x86-64 translator selection: Apple CrossArchitecture (rosetta_xtajit) when staged in
+        # the active Wine runtime on macOS 26/27+ (Darwin >= 25), with clean toggle/fallback to FEX
+        # (libarm64ecfex.dll). 32-bit WoW64 (HKLM\Software\Microsoft\Wow64\x86 = libwow64fex.dll) stays untouched.
+        active_wine=${WINE_INSTALL:-$STOCK}
+        emu_req=${D3D12METAL_EMU:-auto}
+        darwin_major=$(uname -r 2>/dev/null | cut -d. -f1)
+        crossarch_avail=0
+        if [ "${darwin_major:-0}" -ge 25 ] && \
+           [ -d "$active_wine/lib/external/CrossArchitecture.framework" ] && \
+           [ -f "$active_wine/lib/wine/aarch64-unix/libcrossarchitecture.so" ] && \
+           [ -f "$active_wine/lib/wine/aarch64-windows/libcrossarchitecture.dll" ]; then
+            crossarch_avail=1
+        fi
+        emu_fallback_note=""
+        case $emu_req in
+            crossarch|rosetta|xtajit)
+                if [ "$crossarch_avail" = 1 ]; then
+                    resolved_emu=crossarch
+                    want_emu_dll="libcrossarchitecture.dll"
+                else
+                    resolved_emu=fex
+                    want_emu_dll="libarm64ecfex.dll"
+                    emu_fallback_note=" (CrossArchitecture unavailable in $active_wine; fell back to FEX)"
+                fi ;;
+            fex)
+                resolved_emu=fex
+                want_emu_dll="libarm64ecfex.dll" ;;
+            auto|*)
+                if [ "$crossarch_avail" = 1 ]; then
+                    resolved_emu=crossarch
+                    want_emu_dll="libcrossarchitecture.dll"
+                else
+                    resolved_emu=fex
+                    want_emu_dll="libarm64ecfex.dll"
+                fi ;;
+        esac
         { echo "=== $(date '+%F %T') d3d12-metal ($mode${use_mtld3d:+, mtld3d=$use_mtld3d}) $verb: $*";
+          echo "emu: $resolved_emu ($want_emu_dll)${emu_fallback_note}${CROSSARCH_XTAJIT_SAFE_MODE:+ [SAFE_MODE=1]}";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
           [ "${FEX_X87REDUCEDPRECISION:-0}" = 1 ] && echo "fex: FEX_X87REDUCEDPRECISION=1";
           [ "${fex_no_anon_cache:-0}" = 1 ] && echo "fex: FEX_DISKCACHEANONCACHING=0 (Control/CoherentGTJS DiskCache::Store crash fix)";
           [ -n "${redlauncher_skipped:-}" ] && echo "launcher: auto --launcher-skip for REDprelauncher.exe (pass -dxm-redlauncher to keep REDlauncher)";
           [ -n "${control_bypassed:-}" ] && echo "control: auto-bypass Control.exe -> $control_bypassed (pass -dxm-control-launcher to keep launcher)";
           [ -n "${dmc5_auto_dx11:-}" ] && echo "dmc5: auto DX11 Metal 4 (pass -dxm-api=dx12 to override)";
+          [ -n "${rdr2_auto_dx12:-}" ] && echo "rdr2: auto DX12 Metal 4 (pass -dxm-api=vulkan to override)";
           [ -n "${grim_auto_x64:-}" ] && echo "grimdawn: auto /x64 (pass -dxm-no-x64 to stay 32-bit)${grim_opt_tuned:+, options.txt tuned (maxResourceThreads/tripleBuffer)}";
           [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (PE imports mscoree.dll: $mscoree_hit)";
           [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
-            { echo "launch flags: mode=$mode api=${detected_api:-forced} dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
+            { echo "launch flags: mode=$mode api=${detected_api:-forced} emu=$resolved_emu($want_emu_dll) dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX|CROSSARCH|XTAJIT)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi
@@ -883,11 +974,38 @@ with open(sys.argv[1], "rb") as f:
             D3D12METAL_CAPTURE=0
             D3D12METAL_STREAM_SAFE=auto
         fi
+        # Initialize a brand-new prefix upfront when CrossArchitecture is selected so Wow64\amd64,
+        # HwSchMode=2, ServicesPipeTimeout, and Vietnamese fonts take effect on the very first launch
+        # (steamplay-run.sh skips wineboot -u once system.reg exists, so there is zero double boot).
+        if [ ! -f "$compat/pfx/system.reg" ] && [ "$want_emu_dll" = "libcrossarchitecture.dll" ] && [ -x "$active_wine/bin/wine" ]; then
+            mkdir -p "$compat/pfx"
+            WINEPREFIX="$compat/pfx" WINEDEBUG=-all "$active_wine/bin/wine" wineboot -u >/dev/null 2>&1 || true
+        fi
         # A full-screen game window captures the displays (Wine's CaptureDisplaysForFullscreen), so
         # macOS shows its frames directly instead of compositing them: WindowServer took ~22 % of
         # the GPU while compositing Expedition 33 (30 vs 36.5 fps). D3D12METAL_CAPTURE=0 or
         # -dxm-no-capture turns it off (written into the prefix on every launch).
         if [ -d "$compat/pfx" ] && [ -x "${WINE_INSTALL:-$STOCK}/bin/wine" ]; then
+            if [ "$want_emu_dll" = "libcrossarchitecture.dll" ] && [ -f "$active_wine/lib/wine/aarch64-windows/libcrossarchitecture.dll" ]; then
+                sys32_ca="$compat/pfx/drive_c/windows/system32/libcrossarchitecture.dll"
+                if [ ! -f "$sys32_ca" ] || ! cmp -s "$active_wine/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$sys32_ca"; then
+                    mkdir -p "$compat/pfx/drive_c/windows/system32"
+                    cp -p "$active_wine/lib/wine/aarch64-windows/libcrossarchitecture.dll" "$sys32_ca"
+                fi
+            fi
+            need_emu_reg=1
+            if [ -f "$compat/pfx/system.reg" ] && awk -v want="@=\"$want_emu_dll\"" '
+                tolower($0) ~ /^\[software\\\\microsoft\\\\wow64\\\\amd64\]/ { in_sec=1; next }
+                /^\[/ { in_sec=0 }
+                in_sec && $0 == want { found=1; exit 0 }
+                END { exit(found ? 0 : 1) }
+            ' "$compat/pfx/system.reg" 2>/dev/null; then
+                need_emu_reg=0
+            fi
+            if [ "$need_emu_reg" = 1 ]; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
+                    reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$want_emu_dll" /f >/dev/null 2>&1
+            fi
             cap=$([ "${D3D12METAL_CAPTURE:-1}" = 1 ] && echo y || echo n)
             # Only boot wine reg add when user.reg doesn't already have the desired value (saves 1-4 s per launch).
             need_reg=1
@@ -917,6 +1035,23 @@ with open(sys.argv[1], "rb") as f:
             if [ "$need_hags" = 1 ]; then
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\System\CurrentControlSet\Control\GraphicsDrivers' /v HwSchMode /t REG_DWORD /d 2 /f >/dev/null 2>&1
+            fi
+            # Wine's services.exe defaults service_pipe_timeout to 10 s (vs Windows' 30 s) and reads
+            # ServicesPipeTimeout as REG_SZ (programs/services/services.c). Packed/obfuscated services
+            # under FEX (e.g. RockstarService.exe) can take ~15-20 s to unpack before calling
+            # StartServiceCtrlDispatcherW; raising the timeout to 60 s avoids error 1053 timeouts.
+            need_svcto=1
+            if [ -f "$compat/pfx/system.reg" ] && awk '
+                tolower($0) ~ /^\[system\\\\(currentcontrolset|controlset001)\\\\control\]/ { in_sec=1; next }
+                /^\[/ { in_sec=0 }
+                in_sec && $0 == "\"ServicesPipeTimeout\"=\"60000\"" { found=1; exit 0 }
+                END { exit(found ? 0 : 1) }
+            ' "$compat/pfx/system.reg" 2>/dev/null; then
+                need_svcto=0
+            fi
+            if [ "$need_svcto" = 1 ]; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
+                    reg add 'HKLM\System\CurrentControlSet\Control' /v ServicesPipeTimeout /t REG_SZ /d 60000 /f >/dev/null 2>&1
             fi
             if { [ "$mode" = dx8 ] || [ "$mode" = dx9 ]; } && [ "${use_mtld3d:-0}" = 0 ]; then
                 if [ "$mode" = dx9 ]; then

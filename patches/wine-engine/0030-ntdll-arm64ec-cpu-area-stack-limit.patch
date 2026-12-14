@@ -1,0 +1,38 @@
+# Tessera ARM64EC CHPE_V2_CPU_AREA_INFO stack limit & free-at-base fix (Apple CrossArchitecture compat)
+#
+# 1. virtual_alloc_thread_stack(..., guard_page=FALSE) sets stack.StackLimit = stack.DeallocationStack,
+#    while cpu_area = stack.DeallocationStack + kernel_stack_guard_size (0x1000 == page_size).
+#    Setting EmulatorStackLimit = stack.StackLimit + page_size made EmulatorStackLimit == cpu_area,
+#    leaving 0 bytes for CHPE_V2_CPU_AREA_INFO + ARM64EC_NT_CONTEXT + SuspendDoorbell (0x590 bytes)
+#    and causing Apple CrossArchitecture's ThreadInit() (libcrossarchitecture.dll) to fail with
+#    STATUS_INVALID_PARAMETER (0xc000000d) when checking EmulatorStackLimit >= (ULONG_PTR)cpu_area + 0x590.
+#    Reserve a dedicated 4 KB metadata page [cpu_area, cpu_area + page_size) below EmulatorStackLimit.
+# 2. In virtual_free_teb(), subtract kernel_stack_guard_size from teb->ChpeV2CpuAreaInfo so
+#    NtFreeVirtualMemory(..., MEM_RELEASE) frees at view->base instead of failing with
+#    STATUS_FREE_VM_NOT_AT_BASE (256 KB leak per ARM64EC thread exit).
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1413,7 +1413,7 @@ NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_size, SIZE
+         cpu_area = (CHPE_V2_CPU_AREA_INFO *)((char*)stack.DeallocationStack + kernel_stack_guard_size);
+         cpu_area->ContextAmd64 = (ARM64EC_NT_CONTEXT *)&cpu_area->EmulatorDataInline;
+         cpu_area->EmulatorStackBase  = (ULONG_PTR)stack.StackBase;
+-        cpu_area->EmulatorStackLimit = (ULONG_PTR)stack.StackLimit + page_size;
++        cpu_area->EmulatorStackLimit = (ULONG_PTR)cpu_area + page_size;
+         teb->ChpeV2CpuAreaInfo = cpu_area;
+     }
+ #endif
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4952,8 +4952,9 @@ void virtual_free_teb( TEB *teb )
+ #ifdef __aarch64__
+     if (teb->ChpeV2CpuAreaInfo)
+     {
++        void *chpe_base = (char *)teb->ChpeV2CpuAreaInfo - kernel_stack_guard_size;
+         size = 0;
+-        NtFreeVirtualMemory( GetCurrentProcess(), (void **)&teb->ChpeV2CpuAreaInfo, &size, MEM_RELEASE );
++        NtFreeVirtualMemory( GetCurrentProcess(), &chpe_base, &size, MEM_RELEASE );
+     }
+ #endif
+     if (thread_data->kernel_stack)

@@ -12,6 +12,50 @@
 
 namespace d3d12mtl {
 
+// Queries the primary display adapter's LUID via Wine/Windows D3DKMT so DXGI, D3D12, DXCore,
+// QueryDisplayConfig, and NVAPI all report one coherent LUID.
+inline LUID primary_adapter_luid() {
+  static const LUID cached = []() -> LUID {
+    struct D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME {
+      WCHAR DeviceName[CCHDEVICENAME];
+      UINT hAdapter;
+      LUID AdapterLuid;
+      UINT VidPnSourceId;
+    };
+    struct D3DKMT_CLOSEADAPTER { UINT hAdapter; };
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (gdi) {
+      using PFN_Open = LONG(WINAPI *)(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *);
+      using PFN_Close = LONG(WINAPI *)(const D3DKMT_CLOSEADAPTER *);
+      auto open_fn = reinterpret_cast<PFN_Open>(reinterpret_cast<void *>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromGdiDisplayName")));
+      auto close_fn = reinterpret_cast<PFN_Close>(reinterpret_cast<void *>(GetProcAddress(gdi, "D3DKMTCloseAdapter")));
+      if (open_fn) {
+        WCHAR dev_name[CCHDEVICENAME] = L"\\\\.\\DISPLAY1";
+        DISPLAY_DEVICEW dd = {};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); i++) {
+          if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+            memcpy(dev_name, dd.DeviceName, sizeof(dev_name));
+            break;
+          }
+        }
+        D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {};
+        memcpy(open.DeviceName, dev_name, sizeof(dev_name));
+        if (open_fn(&open) == 0 && (open.AdapterLuid.LowPart || open.AdapterLuid.HighPart)) {
+          if (close_fn && open.hAdapter) {
+            D3DKMT_CLOSEADAPTER cl = {open.hAdapter};
+            close_fn(&cl);
+          }
+          return open.AdapterLuid;
+        }
+      }
+    }
+    return LUID{0x4d544c34, 0};
+  }();
+  return cached;
+}
+
 // IDXGIObject: private data and parent.
 template <class Stub> class DxgiObjectBase : public Stub {
 public:
@@ -20,7 +64,11 @@ public:
     if (parent_) parent_->Release();
     parent_ = parent;
   }
-  ~DxgiObjectBase() { if (parent_) parent_->Release(); }
+  ~DxgiObjectBase() {
+    for (auto &e : pd_)
+      if (e.is_iface && e.iface) e.iface->Release();
+    if (parent_) parent_->Release();
+  }
 
   HRESULT STDMETHODCALLTYPE GetParent(REFIID riid, void **parent) override {
     if (!parent) return E_POINTER;
@@ -28,22 +76,63 @@ public:
     return parent_ ? parent_->QueryInterface(riid, parent) : E_NOINTERFACE;
   }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT size, const void *data) override {
+    if (!data && size) return DXGI_ERROR_INVALID_CALL;
     std::lock_guard<std::mutex> g(lock_);
-    for (size_t i = 0; i < pd_.size(); i++)
-      if (pd_[i].first == guid) { pd_.erase(pd_.begin() + i); break; }
-    if (data && size) pd_.emplace_back(guid, std::vector<uint8_t>((const uint8_t *)data, (const uint8_t *)data + size));
+    bool existed = false;
+    for (size_t i = 0; i < pd_.size(); i++) {
+      if (pd_[i].guid == guid) {
+        if (pd_[i].is_iface && pd_[i].iface) pd_[i].iface->Release();
+        pd_.erase(pd_.begin() + i);
+        existed = true;
+        break;
+      }
+    }
+    if (!data) return existed ? S_OK : S_FALSE;
+    PdEntry e;
+    e.guid = guid;
+    e.is_iface = false;
+    e.iface = nullptr;
+    if (size) e.bytes.assign((const uint8_t *)data, (const uint8_t *)data + size);
+    pd_.push_back(std::move(e));
     return S_OK;
   }
-  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *object) override {
+    std::lock_guard<std::mutex> g(lock_);
+    IUnknown *nc = const_cast<IUnknown *>(object);
+    if (nc) nc->AddRef();
+    for (size_t i = 0; i < pd_.size(); i++) {
+      if (pd_[i].guid == guid) {
+        if (pd_[i].is_iface && pd_[i].iface) pd_[i].iface->Release();
+        pd_.erase(pd_.begin() + i);
+        break;
+      }
+    }
+    PdEntry e;
+    e.guid = guid;
+    e.is_iface = true;
+    e.iface = nc;
+    pd_.push_back(std::move(e));
+    return S_OK;
+  }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *size, void *data) override {
     std::lock_guard<std::mutex> g(lock_);
     if (!size) return E_INVALIDARG;
     for (auto &e : pd_) {
-      if (e.first != guid) continue;
-      if (!data) { *size = (UINT)e.second.size(); return S_OK; }
-      if (*size < e.second.size()) { *size = (UINT)e.second.size(); return DXGI_ERROR_MORE_DATA; }
-      *size = (UINT)e.second.size();
-      memcpy(data, e.second.data(), e.second.size());
+      if (e.guid != guid) continue;
+      if (e.is_iface) {
+        const UINT need = (UINT)sizeof(IUnknown *);
+        if (!data) { *size = need; return S_OK; }
+        if (*size < need) { *size = need; return DXGI_ERROR_MORE_DATA; }
+        *size = need;
+        if (e.iface) e.iface->AddRef();
+        memcpy(data, &e.iface, need);
+        return S_OK;
+      }
+      const UINT need = (UINT)e.bytes.size();
+      if (!data) { *size = need; return S_OK; }
+      if (*size < need) { *size = need; return DXGI_ERROR_MORE_DATA; }
+      *size = need;
+      if (need) memcpy(data, e.bytes.data(), need);
       return S_OK;
     }
     *size = 0;
@@ -51,9 +140,15 @@ public:
   }
 
 private:
+  struct PdEntry {
+    GUID guid;
+    bool is_iface = false;
+    IUnknown *iface = nullptr;
+    std::vector<uint8_t> bytes;
+  };
   IUnknown *parent_ = nullptr;
   std::mutex lock_;
-  std::vector<std::pair<GUID, std::vector<uint8_t>>> pd_;
+  std::vector<PdEntry> pd_;
 };
 
 // MTLPixelFormat of the CAMetalLayer for a swap chain format + DXGI color space (0 = unsupported).
@@ -68,6 +163,7 @@ inline uint32_t layer_format(DXGI_FORMAT f, DXGI_COLOR_SPACE_TYPE cs = DXGI_COLO
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: return mtlfmt::BGRA8Unorm;
   case DXGI_FORMAT_R10G10B10A2_UNORM:
     return cs == DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 ? mtlfmt::RGBA16Float : mtlfmt::BGR10A2Unorm;
+  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM: return mtlfmt::BGR10A2Unorm;
   case DXGI_FORMAT_R16G16B16A16_FLOAT: return mtlfmt::RGBA16Float;
   default: return 0;
   }

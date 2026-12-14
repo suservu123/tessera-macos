@@ -107,6 +107,9 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS *ep) {
 inline void install() {
   char v[8];
   if (!GetEnvironmentVariableA("D3D12MTL_CRASH_INFO", v, sizeof(v)) || v[0] == '0') return;
+  HMODULE self = nullptr;
+  GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                     reinterpret_cast<LPCWSTR>(&handler), &self);
   AddVectoredExceptionHandler(1, handler); // no log here: DllMain holds the loader lock, and logging loads d3d12.dll
 }
 

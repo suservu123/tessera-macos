@@ -1,0 +1,21 @@
+LIBRARY d3d12x64.dll
+EXPORTS
+    D3D12CreateDevice @101
+    D3D12GetDebugInterface @102
+    D3D12CreateRootSignatureDeserializer @103
+    D3D12CreateVersionedRootSignatureDeserializer @104
+    D3D12EnableExperimentalFeatures @105
+    D3D12GetInterface @106
+    D3D12SerializeRootSignature @107
+    D3D12SerializeVersionedRootSignature @108
+    D3D12SDKVersion DATA
+    d3d12mtl_debug_backend_calls
+    d3d12mtl_create_swapchain
+    d3d12mtl_adapter_info
+    d3d12mtl_log_line
+    d3d12mtl_set_output_color_space
+    d3d12mtl_set_reflex_latency
+    d3d12mtl_get_present_hold_us
+    d3d12mtl_set_reflex_mode
+    d3d12mtl_note_reflex_sleep
+    d3d12x64_bind_unix_call

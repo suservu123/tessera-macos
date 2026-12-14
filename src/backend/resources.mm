@@ -356,7 +356,8 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   // lives in a buffer, so rewritten shaders (dxil_patch.cpp) can reach its words as a raw/ROV buffer.
   // Compact layout (D3D12MTL_A64_COMPACT=1, default): 256-byte header (row pitch in word 0), texture at
   // offset 256 with cache-staggered bytesPerRow (58-87% less VRAM, no L1 set aliasing).
-  if (emulate_atomic64(d) && a->pixel_format == MTLPixelFormatRG32Uint && (usage & MTLTextureUsageShaderWrite) &&
+  if (emulate_atomic64(d) && a->storage != D3DMTL_STORAGE_SHARED && a->pixel_format == MTLPixelFormatRG32Uint &&
+      (usage & MTLTextureUsageShaderWrite) &&
       a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1) {
     const bool compact = a64_compact();
     NSUInteger align = std::max<NSUInteger>(kA64HeaderBytes, [d->mtl minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRG32Uint]);
@@ -495,6 +496,136 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   a->texture = retain(t);
   return D3DMTL_OK;
 }
+
+static uint32_t texture_subresource_io(d3dmtl_texture_subresource_io *a, bool write) {
+  if (!a || !a->device || !a->texture || !a->data_ptr) return D3DMTL_E_INVALIDARG;
+  if (!a->w || !a->h || !a->d) return D3DMTL_OK;
+  Device *d = dev(a->device);
+  id<MTLTexture> tex = borrow<id<MTLTexture>>(a->texture);
+  if (!tex) return D3DMTL_E_INVALIDARG;
+  if (a->level >= tex.mipmapLevelCount) return D3DMTL_E_INVALIDARG;
+  const bool is_3d = (tex.textureType == MTLTextureType3D);
+  NSUInteger max_slices = is_3d ? 1 : tex.arrayLength;
+  if (tex.textureType == MTLTextureTypeCube || tex.textureType == MTLTextureTypeCubeArray) max_slices *= 6;
+  if (a->slice >= max_slices) return D3DMTL_E_INVALIDARG;
+
+  const NSUInteger mip_w = std::max<NSUInteger>(1, tex.width >> a->level);
+  const NSUInteger mip_h = std::max<NSUInteger>(1, tex.height >> a->level);
+  const NSUInteger mip_d = is_3d ? std::max<NSUInteger>(1, tex.depth >> a->level) : 1;
+  if (a->x >= mip_w || a->y >= mip_h || a->z >= mip_d) return D3DMTL_E_INVALIDARG;
+  const NSUInteger w = std::min<NSUInteger>(a->w, mip_w - a->x);
+  const NSUInteger h = std::min<NSUInteger>(a->h, mip_h - a->y);
+  const NSUInteger depth = std::min<NSUInteger>(a->d, mip_d - a->z);
+  if (!w || !h || !depth) return D3DMTL_OK;
+
+  const uint32_t blk = a->block_size ? a->block_size : 1u;
+  const uint32_t bsz = a->block_bytes ? a->block_bytes : 4u;
+  const NSUInteger bw = (w + blk - 1) / blk;
+  const NSUInteger bh = (h + blk - 1) / blk;
+  const NSUInteger min_bpr = bw * bsz;
+  const NSUInteger caller_bpr = a->row_pitch >= min_bpr ? a->row_pitch : min_bpr;
+  const NSUInteger caller_bpi = a->depth_pitch >= caller_bpr * bh ? a->depth_pitch : caller_bpr * bh;
+  uint8_t *user_ptr = reinterpret_cast<uint8_t *>((uintptr_t)a->data_ptr);
+
+  if (tex.storageMode == MTLStorageModeShared) {
+    const MTLRegion region = MTLRegionMake3D(a->x, a->y, a->z, w, h, depth);
+    const bool direct_ok = (caller_bpr % bsz == 0) && (!is_3d || (caller_bpi % bsz == 0));
+    if (direct_ok) {
+      const NSUInteger bpi = is_3d ? caller_bpi : 0;
+      if (write)
+        [tex replaceRegion:region mipmapLevel:a->level slice:a->slice withBytes:user_ptr bytesPerRow:caller_bpr bytesPerImage:bpi];
+      else
+        [tex getBytes:user_ptr bytesPerRow:caller_bpr bytesPerImage:bpi fromRegion:region mipmapLevel:a->level slice:a->slice];
+      return D3DMTL_OK;
+    }
+    const NSUInteger pack_bpr = min_bpr;
+    const NSUInteger pack_bpi = pack_bpr * bh;
+    std::vector<uint8_t> tmp(pack_bpi * depth);
+    if (write) {
+      for (NSUInteger z = 0; z < depth; z++)
+        for (NSUInteger r = 0; r < bh; r++)
+          memcpy(tmp.data() + z * pack_bpi + r * pack_bpr, user_ptr + z * caller_bpi + r * caller_bpr, min_bpr);
+      [tex replaceRegion:region mipmapLevel:a->level slice:a->slice withBytes:tmp.data()
+             bytesPerRow:pack_bpr bytesPerImage:(is_3d ? pack_bpi : 0)];
+    } else {
+      [tex getBytes:tmp.data() bytesPerRow:pack_bpr bytesPerImage:(is_3d ? pack_bpi : 0)
+         fromRegion:region mipmapLevel:a->level slice:a->slice];
+      for (NSUInteger z = 0; z < depth; z++)
+        for (NSUInteger r = 0; r < bh; r++)
+          memcpy(user_ptr + z * caller_bpi + r * caller_bpr, tmp.data() + z * pack_bpi + r * pack_bpr, min_bpr);
+    }
+    return D3DMTL_OK;
+  }
+
+  // Private texture fallback: drain pending zero-clear if this texture is queued, then stage via shared MTLBuffer.
+  {
+    bool pending = false;
+    {
+      std::lock_guard<std::mutex> zg(d->zero_lock);
+      for (id<MTLTexture> zt : d->zero_pending) {
+        if (zt == tex) { pending = true; break; }
+      }
+    }
+    if (pending) flush_zero_pending(d);
+  }
+  const NSUInteger align = std::max<NSUInteger>(bsz, 256);
+  const NSUInteger stage_bpr = (min_bpr + align - 1) & ~(align - 1);
+  const NSUInteger stage_bpi = stage_bpr * bh;
+  const NSUInteger stage_bytes = std::max<NSUInteger>(stage_bpi * depth, 256);
+  id<MTLBuffer> tmp = [d->mtl newBufferWithLength:stage_bytes options:MTLResourceStorageModeShared];
+  if (!tmp) return D3DMTL_E_OUTOFMEMORY;
+  uint8_t *tmp_ptr = static_cast<uint8_t *>(tmp.contents);
+  if (write) {
+    for (NSUInteger z = 0; z < depth; z++)
+      for (NSUInteger r = 0; r < bh; r++)
+        memcpy(tmp_ptr + z * stage_bpi + r * stage_bpr, user_ptr + z * caller_bpi + r * caller_bpr, min_bpr);
+  }
+  {
+    std::lock_guard<std::mutex> g(d->cpu_io_lock);
+    if (!d->cpu_io_queue) d->cpu_io_queue = [d->mtl newCommandQueue];
+    if (!d->cpu_io_queue) return D3DMTL_E_FAIL;
+    id<MTLCommandBuffer> cb = [d->cpu_io_queue commandBuffer];
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (write) {
+      [blit copyFromBuffer:tmp
+              sourceOffset:0
+         sourceBytesPerRow:stage_bpr
+       sourceBytesPerImage:stage_bpi
+                sourceSize:MTLSizeMake(w, h, depth)
+                 toTexture:tex
+          destinationSlice:a->slice
+          destinationLevel:a->level
+         destinationOrigin:MTLOriginMake(a->x, a->y, a->z)];
+    } else {
+      [blit copyFromTexture:tex
+                sourceSlice:a->slice
+                sourceLevel:a->level
+               sourceOrigin:MTLOriginMake(a->x, a->y, a->z)
+                 sourceSize:MTLSizeMake(w, h, depth)
+                   toBuffer:tmp
+          destinationOffset:0
+     destinationBytesPerRow:stage_bpr
+   destinationBytesPerImage:stage_bpi];
+    }
+    [blit endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status == MTLCommandBufferStatusError) {
+      BERR("texture_%s_subresource blit failed: %s", write ? "write" : "read",
+           cb.error ? cb.error.localizedDescription.UTF8String : "unknown");
+      return D3DMTL_E_FAIL;
+    }
+  }
+  if (!write) {
+    for (NSUInteger z = 0; z < depth; z++)
+      for (NSUInteger r = 0; r < bh; r++)
+        memcpy(user_ptr + z * caller_bpi + r * caller_bpr, tmp_ptr + z * stage_bpi + r * stage_bpr, min_bpr);
+  }
+  return D3DMTL_OK;
+}
+
+uint32_t texture_write_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, true); }
+uint32_t texture_read_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, false); }
 
 // Frees the graves whose queues have finished the work submitted before the destroy.
 // Snapshots grow monotonically per queue, so the oldest graves finish first.
@@ -714,6 +845,12 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
 uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   Device *d = dev(a->device);
   id<MTLTexture> t = borrow<id<MTLTexture>>(a->texture);
+  if (!t || a->pixel_format == 0) return D3DMTL_E_INVALIDARG;
+  const NSUInteger total_mips = t.mipmapLevelCount;
+  NSUInteger total_slices = (t.textureType == MTLTextureType3D) ? 1 : t.arrayLength;
+  if (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray) total_slices *= 6;
+  if (a->level_count == 0 || (uint64_t)a->level_start + a->level_count > total_mips) return D3DMTL_E_INVALIDARG;
+  if (a->slice_count == 0 || (uint64_t)a->slice_start + a->slice_count > total_slices) return D3DMTL_E_INVALIDARG;
   const bool need_object = (a->view & D3DMTL_TEX_VIEW_NEED_OBJECT) != 0;
   if (!need_object && view_pool_enabled()) {
     if (@available(macOS 26.0, *)) {

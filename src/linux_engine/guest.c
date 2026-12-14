@@ -538,12 +538,12 @@ static NTSTATUS forward(uint32_t code, void *params)
 #define E(n) static NTSTATUS e##n(void *p) { return forward(n, p); }
 E(0) E(1) E(2) E(3) E(4) E(5) E(6) E(7) E(8) E(9) E(10) E(11) E(12) E(13) E(14) E(15)
 E(16) E(17) E(18) E(19) E(20) E(21) E(22) E(23) E(24) E(25) E(26) E(27) E(28) E(29) E(30) E(31)
-E(32) E(33) E(34)
+E(32) E(33) E(34) E(35) E(36)
 #undef E
 
 __attribute__((visibility("default"))) const unixlib_entry_t __wine_unix_call_funcs[D3DMTL_CALL_COUNT] = {
     e0, e1, e2, e3, e4, e5, e6, e7, e8, e9, e10, e11, e12, e13, e14, e15,
     e16, e17, e18, e19, e20, e21, e22, e23, e24, e25, e26, e27, e28, e29, e30, e31,
-    e32, e33, e34,
+    e32, e33, e34, e35, e36,
 };
-_Static_assert(D3DMTL_CALL_COUNT == 35, "update the entries when call codes change");
+_Static_assert(D3DMTL_CALL_COUNT == 37, "update the entries when call codes change");

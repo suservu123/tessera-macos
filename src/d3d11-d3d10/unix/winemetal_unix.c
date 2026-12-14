@@ -1702,6 +1702,7 @@ _MetalDrawable_texture(void *obj) {
 static NTSTATUS
 _MetalLayer_nextDrawable(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
+  tessera_bg_helper_pace((void *)params->handle);
   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
   return STATUS_SUCCESS;
 }

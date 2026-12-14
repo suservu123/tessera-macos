@@ -27,6 +27,7 @@ struct SwapChain {
   std::shared_ptr<std::atomic<float>> ll_total_ms = std::make_shared<std::atomic<float>>(0.0f);
   double pace_last = 0.0;             // adaptive presentAfterMinimumDuration: last present time
   double pace_ema = 0.0;              // asymmetric EMA of frame period (seconds)
+  double pace_work_ema = 0.0;         // EMA of unheld frame work time (dt - present_hold_s)
   double fps_cap_next_t = 0.0;        // GAP-D-08 / P5: unified high-precision FPS cap deadline (works with tearing & FG)
   Device *device;
   void *metal_view = nullptr;

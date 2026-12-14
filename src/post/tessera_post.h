@@ -66,8 +66,14 @@ bool tessera_qos_is_enabled(void);
 // Populate config from TESSERA_POST_* / TESSERA_VK_* / D3D12MTL_* environment variables.
 void tessera_post_config_from_env(TesseraPostConfig *cfg);
 
-// Lightweight Metal HUD tick for direct-present paths (e.g. D3D11 without upscale/FG copy pass).
+// Lightweight Metal HUD tick for direct-present paths (e.g. D3D11 / Vulkan without post copy pass).
 void tessera_post_hud_tick_simple(const char *api_label, const char *backend_label, TesseraColorSpace cs);
+
+// Pace background / occluded launcher helper processes (e.g. SocialClubHelper.exe, Launcher.exe,
+// EpicWebHelper.exe, EADesktop.exe) to TESSERA_BG_HELPER_FPS (default 4; 0 disables) so invisible
+// Chromium/launcher splash loops don't burn CPU, GPU, and wineserver RPCs while a game is running.
+// Safe to call from any thread; never blocks on the main queue and no-ops immediately for games.
+void tessera_bg_helper_pace(void *ca_metal_layer);
 
 // Live in-flight shader / pipeline compilation task counter displayed on Line 1 of the Metal HUD.
 void tessera_post_shader_task_add(uint32_t count);

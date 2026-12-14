@@ -8,6 +8,7 @@
 // Only samplers and texture views that differ from the whole texture cross to the backend
 // (once per distinct sampler/view); buffer and whole-texture descriptors are plain writes.
 #include "frontend.hpp"
+#include "view_validate.hpp"
 #include "../common/formats.hpp"
 
 #include <algorithm>
@@ -159,60 +160,31 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
       D3D12MTL_ERR("SRV component mapping %#x (format %u) is ignored", key.first, key.second);
     }
   }
-  // Texture: format, type, mip and array range of the view
-  uint32_t fmt = view_format(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
-  uint32_t type = r->texture_type();
   uint32_t lvl0 = 0, nlvl = rd.MipLevels, sl0 = 0, nsl = r->array_size();
+  DXGI_FORMAT resolved_srv_fmt = DXGI_FORMAT_UNKNOWN;
+  if (!validate_texture_srv(r, desc, lvl0, nlvl, sl0, nsl, resolved_srv_fmt)) {
+    D3D12MTL_ERR("CreateShaderResourceView: invalid texture SRV refused (res fmt %u, view fmt %u)",
+                 rd.Format, desc ? desc->Format : 0);
+    return;
+  }
+  uint32_t fmt = view_format(r, resolved_srv_fmt);
+  uint32_t type = r->texture_type();
   float min_lod = 0;
   if (desc) {
-    auto mips = [&](UINT most, UINT count, float clamp) {
-      lvl0 = most;
-      nlvl = count == UINT(-1) ? rd.MipLevels - most : count;
-      min_lod = std::max(0.0f, clamp - (float)most); // the clamp counts from the resource's mip 0, the view from lvl0
+    auto clamp_lod = [&](UINT most, float clamp) {
+      min_lod = std::max(0.0f, clamp - (float)most);
     };
     switch (desc->ViewDimension) {
-    case D3D12_SRV_DIMENSION_TEXTURE1D:
-      type = mtltex::Type1D; nsl = 1;
-      mips(desc->Texture1D.MostDetailedMip, desc->Texture1D.MipLevels, desc->Texture1D.ResourceMinLODClamp);
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY:
-      type = mtltex::Type1DArray;
-      mips(desc->Texture1DArray.MostDetailedMip, desc->Texture1DArray.MipLevels, desc->Texture1DArray.ResourceMinLODClamp);
-      sl0 = desc->Texture1DArray.FirstArraySlice; nsl = desc->Texture1DArray.ArraySize;
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE2D:
-      type = mtltex::Type2D; nsl = 1;
-      mips(desc->Texture2D.MostDetailedMip, desc->Texture2D.MipLevels, desc->Texture2D.ResourceMinLODClamp);
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY:
-      type = mtltex::Type2DArray;
-      mips(desc->Texture2DArray.MostDetailedMip, desc->Texture2DArray.MipLevels, desc->Texture2DArray.ResourceMinLODClamp);
-      sl0 = desc->Texture2DArray.FirstArraySlice; nsl = desc->Texture2DArray.ArraySize;
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DMS:
-      type = mtltex::Type2DMultisample; nsl = 1;
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY:
-      type = mtltex::Type2DMultisampleArray;
-      sl0 = desc->Texture2DMSArray.FirstArraySlice; nsl = desc->Texture2DMSArray.ArraySize;
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURE3D:
-      type = mtltex::Type3D;
-      mips(desc->Texture3D.MostDetailedMip, desc->Texture3D.MipLevels, desc->Texture3D.ResourceMinLODClamp);
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURECUBE:
-      type = mtltex::TypeCube; nsl = 6;
-      mips(desc->TextureCube.MostDetailedMip, desc->TextureCube.MipLevels, desc->TextureCube.ResourceMinLODClamp);
-      break;
-    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY:
-      type = mtltex::TypeCubeArray;
-      mips(desc->TextureCubeArray.MostDetailedMip, desc->TextureCubeArray.MipLevels,
-           desc->TextureCubeArray.ResourceMinLODClamp);
-      sl0 = desc->TextureCubeArray.First2DArrayFace; nsl = desc->TextureCubeArray.NumCubes * 6;
-      break;
-    default:
-      D3D12MTL_ERR("SRV dimension %u not supported", desc->ViewDimension);
-      return;
+    case D3D12_SRV_DIMENSION_TEXTURE1D: type = mtltex::Type1D; clamp_lod(desc->Texture1D.MostDetailedMip, desc->Texture1D.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURE1DARRAY: type = mtltex::Type1DArray; clamp_lod(desc->Texture1DArray.MostDetailedMip, desc->Texture1DArray.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURE2D: type = mtltex::Type2D; clamp_lod(desc->Texture2D.MostDetailedMip, desc->Texture2D.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DARRAY: type = mtltex::Type2DArray; clamp_lod(desc->Texture2DArray.MostDetailedMip, desc->Texture2DArray.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMS: type = mtltex::Type2DMultisample; break;
+    case D3D12_SRV_DIMENSION_TEXTURE2DMSARRAY: type = mtltex::Type2DMultisampleArray; break;
+    case D3D12_SRV_DIMENSION_TEXTURE3D: type = mtltex::Type3D; clamp_lod(desc->Texture3D.MostDetailedMip, desc->Texture3D.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBE: type = mtltex::TypeCube; clamp_lod(desc->TextureCube.MostDetailedMip, desc->TextureCube.ResourceMinLODClamp); break;
+    case D3D12_SRV_DIMENSION_TEXTURECUBEARRAY: type = mtltex::TypeCubeArray; clamp_lod(desc->TextureCubeArray.MostDetailedMip, desc->TextureCubeArray.ResourceMinLODClamp); break;
+    default: return;
     }
   }
   type = array_view_type(type);
@@ -241,13 +213,23 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
                                                          D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
   memset(d, 0, sizeof(*d));
+  {
+    std::lock_guard<std::mutex> g(uav_lock);
+    uav_table.erase(dest.ptr);
+  }
   if (!res) return;
   auto *r = static_cast<Resource *>(res);
 
   if (r->is_buffer()) {
     if (!desc || desc->ViewDimension != D3D12_UAV_DIMENSION_BUFFER) return;
+    if (!(r->desc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) return;
+    const bool raw = (desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW) != 0;
+    const bool structured = desc->Buffer.StructureByteStride != 0;
+    if (raw && (structured || desc->Format != DXGI_FORMAT_R32_TYPELESS)) return;
+    if (structured && desc->Format != DXGI_FORMAT_UNKNOWN) return;
+    if (!raw && !structured && !format_info(desc->Format).mtl) return;
     write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                      desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_UAV_FLAG_RAW, true);
+                      desc->Buffer.StructureByteStride, raw, true);
     // UAV counter (append/consume buffers, IncrementCounter/DecrementCounter): Metal Shader Converter
     // reads the counter as element textureViewOffsetInElements of an R32Uint texture buffer bound as
     // the descriptor's texture view (metal_irconverter_runtime.h, IRRuntimeCreateAppendBufferView).
@@ -281,28 +263,22 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     return;
   }
 
-  // Texture UAV: one mip level
-  uint32_t fmt = view_format(r, desc ? desc->Format : DXGI_FORMAT_UNKNOWN);
   uint32_t type = r->texture_type(), lvl = 0, sl0 = 0, nsl = r->array_size();
+  DXGI_FORMAT resolved_uav_fmt = DXGI_FORMAT_UNKNOWN;
+  if (!validate_texture_uav(r, desc, lvl, sl0, nsl, resolved_uav_fmt)) {
+    D3D12MTL_ERR("CreateUnorderedAccessView: invalid texture UAV refused (res fmt %u, view fmt %u)",
+                 r->desc().Format, desc ? desc->Format : 0);
+    return;
+  }
+  uint32_t fmt = view_format(r, resolved_uav_fmt);
   if (desc) {
     switch (desc->ViewDimension) {
-    case D3D12_UAV_DIMENSION_TEXTURE1D: type = mtltex::Type1D; lvl = desc->Texture1D.MipSlice; nsl = 1; break;
-    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY:
-      type = mtltex::Type1DArray; lvl = desc->Texture1DArray.MipSlice;
-      sl0 = desc->Texture1DArray.FirstArraySlice; nsl = desc->Texture1DArray.ArraySize;
-      break;
-    case D3D12_UAV_DIMENSION_TEXTURE2D: type = mtltex::Type2D; lvl = desc->Texture2D.MipSlice; nsl = 1; break;
-    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY:
-      type = mtltex::Type2DArray; lvl = desc->Texture2DArray.MipSlice;
-      sl0 = desc->Texture2DArray.FirstArraySlice; nsl = desc->Texture2DArray.ArraySize;
-      break;
-    case D3D12_UAV_DIMENSION_TEXTURE3D:
-      // Metal views cannot select W slices; the whole level is bound (D3D12's WSize subset is a hint).
-      type = mtltex::Type3D; lvl = desc->Texture3D.MipSlice; nsl = 1;
-      break;
-    default:
-      D3D12MTL_ERR("UAV dimension %u not supported", desc->ViewDimension);
-      return;
+    case D3D12_UAV_DIMENSION_TEXTURE1D: type = mtltex::Type1D; break;
+    case D3D12_UAV_DIMENSION_TEXTURE1DARRAY: type = mtltex::Type1DArray; break;
+    case D3D12_UAV_DIMENSION_TEXTURE2D: type = mtltex::Type2D; break;
+    case D3D12_UAV_DIMENSION_TEXTURE2DARRAY: type = mtltex::Type2DArray; break;
+    case D3D12_UAV_DIMENSION_TEXTURE3D: type = mtltex::Type3D; break;
+    default: return;
     }
   }
   type = array_view_type(type);

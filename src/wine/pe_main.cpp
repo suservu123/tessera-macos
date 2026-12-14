@@ -9,8 +9,10 @@
 
 #include <cstdint>
 #include <cstdio>
+#include <string>
 
 #include "d3d12mtl_abi.h"
+#include "x64_bridge.hpp"
 
 typedef UINT64 unixlib_handle_t;
 extern "C" {
@@ -46,6 +48,101 @@ void log_line(const char *text) {
 
 // For dxgi.dll, which has no unix library of its own.
 extern "C" void WINAPI d3d12mtl_log_line(const char *text) { d3d12mtl::log_line(text); }
+
+#if defined(__arm64ec__) || defined(_M_ARM64EC)
+namespace d3d12mtl {
+namespace {
+uint32_t WINAPI bridge_unix_call(uint32_t code, void *params) { return wine_unix_call(code, params); }
+
+HMODULE load_x64_frontend_dll() {
+  char opt[8] = {};
+  if (GetEnvironmentVariableA("D3D12MTL_X64_FRONTEND", opt, sizeof(opt)) && opt[0] == '0') return nullptr;
+
+  auto try_root = [](const wchar_t *root, size_t len) -> HMODULE {
+    if (len >= 4 && root[0] == L'\\' && root[1] == L'?' && root[2] == L'?' && root[3] == L'\\') {
+      root += 4;
+      len -= 4;
+    }
+    std::wstring p;
+    if (!(len >= 2 && root[1] == L':')) p = L"Z:";
+    for (size_t i = 0; i < len; ++i) p.push_back(root[i] == L'/' ? L'\\' : root[i]);
+    p += L"\\lib\\wine\\aarch64-windows\\d3d12x64.dll";
+    return LoadLibraryW(p.c_str());
+  };
+
+  wchar_t buf[1024] = {};
+  DWORD n = GetEnvironmentVariableW(L"WINE_INSTALL", buf, 1024);
+  if (n && n < 1024) {
+    if (HMODULE h = try_root(buf, n)) return h;
+  }
+  n = GetEnvironmentVariableW(L"WINELOADER", buf, 1024);
+  if (n && n < 1024) {
+    std::wstring wl(buf, n);
+    for (auto &ch : wl) {
+      if (ch == L'/') ch = L'\\';
+    }
+    auto lib_pos = wl.find(L"\\lib\\wine\\");
+    if (lib_pos != std::wstring::npos) {
+      if (HMODULE h = try_root(wl.c_str(), lib_pos)) return h;
+    }
+    for (int k = 0; k < 2; ++k) {
+      auto pos = wl.find_last_of(L'\\');
+      if (pos == std::wstring::npos) {
+        wl.clear();
+        break;
+      }
+      wl.resize(pos);
+    }
+    if (!wl.empty()) {
+      if (HMODULE h = try_root(wl.c_str(), wl.size())) return h;
+    }
+  }
+  return LoadLibraryW(L"d3d12x64.dll");
+}
+} // namespace
+
+const X64FrontendTable *x64_frontend() {
+  static const X64FrontendTable *tbl = []() -> const X64FrontendTable * {
+    HMODULE m = load_x64_frontend_dll();
+    if (!m) return nullptr;
+    using PFN_Bind = void(WINAPI *)(uint32_t(WINAPI *)(uint32_t, void *));
+    auto bind_fn = reinterpret_cast<PFN_Bind>(reinterpret_cast<void *>(GetProcAddress(m, "d3d12x64_bind_unix_call")));
+    if (!bind_fn) {
+      FreeLibrary(m);
+      return nullptr;
+    }
+    bind_fn(&bridge_unix_call);
+
+    static X64FrontendTable t = {};
+#define RESOLVE_X64(name)                                                                                              \
+  t.p##name = reinterpret_cast<decltype(t.p##name)>(reinterpret_cast<void *>(GetProcAddress(m, #name)));               \
+  if (!t.p##name) {                                                                                                    \
+    FreeLibrary(m);                                                                                                    \
+    return nullptr;                                                                                                    \
+  }
+    RESOLVE_X64(D3D12CreateDevice);
+    RESOLVE_X64(D3D12GetDebugInterface);
+    RESOLVE_X64(D3D12CreateRootSignatureDeserializer);
+    RESOLVE_X64(D3D12CreateVersionedRootSignatureDeserializer);
+    RESOLVE_X64(D3D12EnableExperimentalFeatures);
+    RESOLVE_X64(D3D12GetInterface);
+    RESOLVE_X64(D3D12SerializeRootSignature);
+    RESOLVE_X64(D3D12SerializeVersionedRootSignature);
+    RESOLVE_X64(d3d12mtl_debug_backend_calls);
+    RESOLVE_X64(d3d12mtl_create_swapchain);
+    RESOLVE_X64(d3d12mtl_adapter_info);
+    RESOLVE_X64(d3d12mtl_set_output_color_space);
+    RESOLVE_X64(d3d12mtl_set_reflex_latency);
+    RESOLVE_X64(d3d12mtl_get_present_hold_us);
+    RESOLVE_X64(d3d12mtl_set_reflex_mode);
+    RESOLVE_X64(d3d12mtl_note_reflex_sleep);
+#undef RESOLVE_X64
+    return &t;
+  }();
+  return tbl;
+}
+} // namespace d3d12mtl
+#endif
 
 #if defined(__x86_64__) || defined(__arm64ec__) || defined(_M_ARM64EC)
 namespace {
@@ -103,6 +200,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID reserved
   char v[4];
   if (GetEnvironmentVariableA("D3D12MTL_CRASHDUMP", v, sizeof(v)) && v[0] == '1') AddVectoredExceptionHandler(1, crash_dump);
 #endif
+  LoadLibraryW(L"winemetal.dll");
   // Fails when the DLL is not loaded as a Wine builtin or d3d12.so is missing next to Wine's
   // other unix libraries.
   return __wine_init_unix_call() == 0;

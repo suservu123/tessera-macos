@@ -16,12 +16,14 @@
 // D3D12MTL_NVAPI_ARCH (default 0x190, Ada) and D3D12MTL_NVAPI_DRIVER (default 57602, 576.02) set
 // what is reported.
 #include <windows.h>
+#include <d3d12.h>
 
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 #include "../common/reflex_pacer.hpp"
 
 namespace {
@@ -30,16 +32,57 @@ typedef int32_t NvAPI_Status;
 typedef uint32_t NvU32;
 typedef char NvAPI_ShortString[64];
 constexpr NvAPI_Status NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_INVALID_ARGUMENT = -5, NVAPI_NVIDIA_DEVICE_NOT_FOUND = -6,
-                       NVAPI_END_ENUMERATION = -7, NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101,
-                       NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100, NVAPI_NOT_SUPPORTED = -104,
-                       NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9, NVAPI_SETTING_NOT_FOUND = -161,
-                       NVAPI_PROFILE_NOT_FOUND = -162, NVAPI_EXECUTABLE_NOT_FOUND = -164;
+                       NVAPI_END_ENUMERATION = -7, NVAPI_INCOMPATIBLE_STRUCT_VERSION = -9, NVAPI_INVALID_POINTER = -14,
+                       NVAPI_EXPECTED_LOGICAL_GPU_HANDLE = -100, NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE = -101,
+                       NVAPI_INVALID_COMBINATION = -103, NVAPI_NOT_SUPPORTED = -104,
+                       NVAPI_SETTING_NOT_FOUND = -160, NVAPI_PROFILE_NOT_FOUND = -163, NVAPI_EXECUTABLE_NOT_FOUND = -166;
 constexpr NvU32 kMaxGpus = 64;
 
 // The one GPU: fake handles, as NVAPI's are opaque.
 void *const kPhysical = (void *)(uintptr_t)0x10de0001;
 void *const kLogical = (void *)(uintptr_t)0x10de0101;
-constexpr LUID kAdapterLuid = {0x4d544c34, 0}; // "MTL4": the LUID dx12-metal's DXGI adapter and D3D12 device report
+
+LUID adapter_luid() {
+  static const LUID cached = []() -> LUID {
+    struct D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME {
+      WCHAR DeviceName[CCHDEVICENAME];
+      UINT hAdapter;
+      LUID AdapterLuid;
+      UINT VidPnSourceId;
+    };
+    struct D3DKMT_CLOSEADAPTER { UINT hAdapter; };
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    if (!gdi) gdi = LoadLibraryW(L"gdi32.dll");
+    if (gdi) {
+      using PFN_Open = LONG(WINAPI *)(D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME *);
+      using PFN_Close = LONG(WINAPI *)(const D3DKMT_CLOSEADAPTER *);
+      auto open_fn = reinterpret_cast<PFN_Open>(reinterpret_cast<void *>(GetProcAddress(gdi, "D3DKMTOpenAdapterFromGdiDisplayName")));
+      auto close_fn = reinterpret_cast<PFN_Close>(reinterpret_cast<void *>(GetProcAddress(gdi, "D3DKMTCloseAdapter")));
+      if (open_fn) {
+        WCHAR dev_name[CCHDEVICENAME] = L"\\\\.\\DISPLAY1";
+        DISPLAY_DEVICEW dd = {};
+        dd.cb = sizeof(dd);
+        for (DWORD i = 0; EnumDisplayDevicesW(nullptr, i, &dd, 0); i++) {
+          if (dd.StateFlags & DISPLAY_DEVICE_PRIMARY_DEVICE) {
+            memcpy(dev_name, dd.DeviceName, sizeof(dev_name));
+            break;
+          }
+        }
+        D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME open = {};
+        memcpy(open.DeviceName, dev_name, sizeof(dev_name));
+        if (open_fn(&open) == 0 && (open.AdapterLuid.LowPart || open.AdapterLuid.HighPart)) {
+          if (close_fn && open.hAdapter) {
+            D3DKMT_CLOSEADAPTER cl = {open.hAdapter};
+            close_fn(&cl);
+          }
+          return open.AdapterLuid;
+        }
+      }
+    }
+    return LUID{0x4d544c34, 0};
+  }();
+  return cached;
+}
 
 FILE *g_log;
 void log(const char *fmt, ...) {
@@ -79,7 +122,24 @@ NvU32 env_u32(const char *name, NvU32 def) {
   return n && n < sizeof(v) ? (NvU32)strtoul(v, nullptr, 0) : def;
 }
 NvU32 arch() { return env_u32("D3D12MTL_NVAPI_ARCH", 0x190); }       // NV_GPU_ARCHITECTURE_AD100
-NvU32 driver() { return env_u32("D3D12MTL_NVAPI_DRIVER", 57602); }  // 576.02
+NvU32 driver() {
+  char v[32] = {};
+  DWORD n = GetEnvironmentVariableA("D3D12MTL_NVAPI_DRIVER", v, sizeof(v));
+  if (n && n < sizeof(v)) return (NvU32)strtoul(v, nullptr, 0);
+  // Check Windows display class DriverVersion (e.g. "32.0.16.1714" -> 61714, "31.0.15.5222" -> 55222).
+  wchar_t reg_ver[64] = {};
+  DWORD sz = sizeof(reg_ver);
+  static const wchar_t kClassKey[] = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
+  if (RegGetValueW(HKEY_LOCAL_MACHINE, kClassKey, L"DriverVersion", RRF_RT_REG_SZ, nullptr, reg_ver, &sz) == ERROR_SUCCESS) {
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    if (swscanf(reg_ver, L"%u.%u.%u.%u", &a, &b, &c, &d) == 4 && c >= 14 && c <= 19 && d < 10000) {
+      return (NvU32)((c - 10) * 10000u + d);
+    }
+  }
+  char nvext[8] = {};
+  if (GetEnvironmentVariableA("MULLION_ENABLE_NVEXT", nvext, sizeof(nvext)) > 0) return 99999u;
+  return 57602u; // 576.02 default for Streamline / DLSS
+}
 void branch(NvAPI_ShortString s) { snprintf(s, sizeof(NvAPI_ShortString), "r%u_%02u", driver() / 100, driver() % 100); }
 
 bool struct_ok(const void *p, NvU32 min_size) {
@@ -144,6 +204,23 @@ NvAPI_Status __cdecl SYS_GetDisplayDriverInfo(DisplayDriverInfo *i) {
   return NVAPI_OK;
 }
 
+struct DisplayDriverVersion {
+  NvU32 version;
+  NvU32 drvVersion;
+  NvU32 bldChangeListNum;
+  NvAPI_ShortString szBuildBranchString;
+  NvAPI_ShortString szAdapterString;
+};
+NvAPI_Status __cdecl GetDisplayDriverVersion(void *, DisplayDriverVersion *v) {
+  if (!v) return NVAPI_INVALID_POINTER;
+  if (v->version != ((1u << 16) | (NvU32)sizeof(DisplayDriverVersion))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  v->drvVersion = driver();
+  v->bldChangeListNum = 0;
+  branch(v->szBuildBranchString);
+  snprintf(v->szAdapterString, sizeof(NvAPI_ShortString), "Apple GPU (dx12-metal)");
+  return NVAPI_OK;
+}
+
 // ---- GPUs ----
 NvAPI_Status __cdecl EnumPhysicalGPUs(void *handles[kMaxGpus], NvU32 *count) {
   if (!handles || !count) return NVAPI_INVALID_ARGUMENT;
@@ -174,7 +251,8 @@ struct LogicalGpuData { NvU32 version; void *pOSAdapterId; NvU32 physicalGpuCoun
 NvAPI_Status __cdecl GPU_GetLogicalGpuInfo(void *logical, LogicalGpuData *d) {
   if (logical != kLogical) return NVAPI_EXPECTED_LOGICAL_GPU_HANDLE;
   if (!struct_ok(d, 24)) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
-  if (d->pOSAdapterId) memcpy(d->pOSAdapterId, &kAdapterLuid, sizeof(LUID));
+  const LUID luid = adapter_luid();
+  if (d->pOSAdapterId) memcpy(d->pOSAdapterId, &luid, sizeof(LUID));
   d->physicalGpuCount = 1;
   d->physicalGpuHandles[0] = kPhysical;
   return NVAPI_OK;
@@ -182,7 +260,8 @@ NvAPI_Status __cdecl GPU_GetLogicalGpuInfo(void *logical, LogicalGpuData *d) {
 NvAPI_Status __cdecl GPU_GetAdapterIdFromPhysicalGpu(void *physical, void *luid) {
   if (physical != kPhysical) return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
   if (!luid) return NVAPI_INVALID_ARGUMENT;
-  memcpy(luid, &kAdapterLuid, sizeof(LUID));
+  const LUID cur = adapter_luid();
+  memcpy(luid, &cur, sizeof(LUID));
   return NVAPI_OK;
 }
 struct ArchInfo { NvU32 version, architecture, implementation, revision; };
@@ -609,6 +688,123 @@ NvAPI_Status __cdecl DRS_GetSetting(void *hSession, void *hProfile, NvU32 settin
   return NVAPI_SETTING_NOT_FOUND;
 }
 
+// ---- D3D12 Raytracing Ex (forwards standard DXR 1.1 geometries to ID3D12Device5 / ID3D12GraphicsCommandList4) ----
+struct NvRtGeometryDescExPrefix {
+  uint32_t type;
+  D3D12_RAYTRACING_GEOMETRY_FLAGS flags;
+  union {
+    D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC triangles;
+    D3D12_RAYTRACING_GEOMETRY_AABBS_DESC aabbs;
+    uint8_t pad[144];
+  };
+};
+struct NvRtBuildInputsEx {
+  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE type;
+  uint32_t flags;
+  NvU32 numDescs;
+  D3D12_ELEMENTS_LAYOUT descsLayout;
+  NvU32 geometryDescStrideInBytes;
+  union {
+    D3D12_GPU_VIRTUAL_ADDRESS instanceDescs;
+    const void *pGeometryDescs;
+    const NvRtGeometryDescExPrefix *const *ppGeometryDescs;
+  };
+};
+struct NvRtBuildDescEx {
+  D3D12_GPU_VIRTUAL_ADDRESS destAccelerationStructureData;
+  NvRtBuildInputsEx inputs;
+  D3D12_GPU_VIRTUAL_ADDRESS sourceAccelerationStructureData;
+  D3D12_GPU_VIRTUAL_ADDRESS scratchAccelerationStructureData;
+};
+struct NvRtPrebuildParams {
+  NvU32 version;
+  const NvRtBuildInputsEx *pDesc;
+  D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO *pInfo;
+};
+struct NvRtBuildParams {
+  NvU32 version;
+  const NvRtBuildDescEx *pDesc;
+  NvU32 numPostbuildInfoDescs;
+  const D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC *pPostbuildInfoDescs;
+};
+
+constexpr uint32_t kNvRtExtendedBuildFlagsMask = (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9);
+
+static NvAPI_Status convert_rt_inputs(const NvRtBuildInputsEx &ex,
+                                      D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS *out,
+                                      std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> *geoms) {
+  if (ex.flags & kNvRtExtendedBuildFlagsMask) return NVAPI_NOT_SUPPORTED;
+  memset(out, 0, sizeof(*out));
+  out->Type = ex.type;
+  out->Flags = (D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS)ex.flags;
+  out->NumDescs = ex.numDescs;
+  if (ex.type == D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL) {
+    out->DescsLayout = ex.descsLayout;
+    out->InstanceDescs = ex.instanceDescs;
+    return NVAPI_OK;
+  }
+  if (ex.type != D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL) return NVAPI_INVALID_ARGUMENT;
+  geoms->resize(ex.numDescs);
+  const size_t stride = ex.geometryDescStrideInBytes ? ex.geometryDescStrideInBytes : sizeof(NvRtGeometryDescExPrefix);
+  for (NvU32 i = 0; i < ex.numDescs; i++) {
+    const NvRtGeometryDescExPrefix *g = nullptr;
+    if (ex.descsLayout == D3D12_ELEMENTS_LAYOUT_ARRAY_OF_POINTERS) {
+      if (!ex.ppGeometryDescs || !ex.ppGeometryDescs[i]) return NVAPI_INVALID_POINTER;
+      g = ex.ppGeometryDescs[i];
+    } else {
+      if (!ex.pGeometryDescs) return NVAPI_INVALID_POINTER;
+      g = reinterpret_cast<const NvRtGeometryDescExPrefix *>(static_cast<const char *>(ex.pGeometryDescs) + i * stride);
+    }
+    if (g->type >= 2u) return NVAPI_NOT_SUPPORTED; // OMM, DMM, Spheres, LSS
+    D3D12_RAYTRACING_GEOMETRY_DESC &dst = (*geoms)[i];
+    memset(&dst, 0, sizeof(dst));
+    dst.Type = (D3D12_RAYTRACING_GEOMETRY_TYPE)g->type;
+    dst.Flags = g->flags;
+    if (g->type == D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES) dst.Triangles = g->triangles;
+    else dst.AABBs = g->aabbs;
+  }
+  out->DescsLayout = D3D12_ELEMENTS_LAYOUT_ARRAY;
+  out->pGeometryDescs = geoms->empty() ? nullptr : geoms->data();
+  return NVAPI_OK;
+}
+
+NvAPI_Status __cdecl D3D12_GetRaytracingCaps(void *dev, int type, void *data, size_t data_size) {
+  if (!dev || !data) return NVAPI_INVALID_POINTER;
+  if (type < 0 || type > 6 || data_size != sizeof(NvU32)) return NVAPI_INVALID_ARGUMENT;
+  *static_cast<NvU32 *>(data) = 0; // CAP_NONE for all NVIDIA proprietary RT extensions
+  return NVAPI_OK;
+}
+
+NvAPI_Status __cdecl D3D12_GetRaytracingAccelerationStructurePrebuildInfoEx(ID3D12Device5 *dev, NvRtPrebuildParams *params) {
+  if (!dev || !params) return NVAPI_INVALID_ARGUMENT;
+  if (params->version != ((1u << 16) | (NvU32)sizeof(NvRtPrebuildParams))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (!params->pDesc || !params->pInfo) return NVAPI_INVALID_POINTER;
+  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS std_in = {};
+  std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geoms;
+  NvAPI_Status st = convert_rt_inputs(*params->pDesc, &std_in, &geoms);
+  if (st != NVAPI_OK) return st;
+  dev->GetRaytracingAccelerationStructurePrebuildInfo(&std_in, params->pInfo);
+  return NVAPI_OK;
+}
+
+NvAPI_Status __cdecl D3D12_BuildRaytracingAccelerationStructureEx(ID3D12GraphicsCommandList4 *list, const NvRtBuildParams *params) {
+  if (!list || !params) return NVAPI_INVALID_ARGUMENT;
+  if (params->version != ((1u << 16) | (NvU32)sizeof(NvRtBuildParams))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
+  if (!params->pDesc) return NVAPI_INVALID_POINTER;
+  if (params->numPostbuildInfoDescs > 0 && !params->pPostbuildInfoDescs) return NVAPI_INVALID_COMBINATION;
+  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS std_in = {};
+  std::vector<D3D12_RAYTRACING_GEOMETRY_DESC> geoms;
+  NvAPI_Status st = convert_rt_inputs(params->pDesc->inputs, &std_in, &geoms);
+  if (st != NVAPI_OK) return st;
+  D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC std_desc = {};
+  std_desc.DestAccelerationStructureData = params->pDesc->destAccelerationStructureData;
+  std_desc.Inputs = std_in;
+  std_desc.SourceAccelerationStructureData = params->pDesc->sourceAccelerationStructureData;
+  std_desc.ScratchAccelerationStructureData = params->pDesc->scratchAccelerationStructureData;
+  list->BuildRaytracingAccelerationStructure(&std_desc, params->numPostbuildInfoDescs, params->pPostbuildInfoDescs);
+  return NVAPI_OK;
+}
+
 struct Entry { NvU32 id; const char *name; void *fn; };
 #define F(name, id, fn) {id, #name, (void *)(fn)}
 const Entry kTable[] = {
@@ -616,6 +812,7 @@ const Entry kTable[] = {
     F(NvAPI_Unload, 0xd22bdd7e, Unload),
     F(NvAPI_GetErrorMessage, 0x6c2d048c, GetErrorMessage),
     F(NvAPI_GetInterfaceVersionString, 0x01053fa5, GetInterfaceVersionString),
+    F(NvAPI_GetDisplayDriverVersion, 0xf951a4d1, GetDisplayDriverVersion),
     F(NvAPI_SYS_GetDriverAndBranchVersion, 0x2926aaad, SYS_GetDriverAndBranchVersion),
     F(NvAPI_SYS_GetDisplayDriverInfo, 0x721faceb, SYS_GetDisplayDriverInfo),
     F(NvAPI_EnumPhysicalGPUs, 0xe5ac921f, EnumPhysicalGPUs),
@@ -641,7 +838,9 @@ const Entry kTable[] = {
     F(NvAPI_D3D12_QueryFlipMeteringCaps, 0x6194b19d, D3D12_QueryFlipMeteringCaps),
     F(NvAPI_D3D12_IsNvShaderExtnOpCodeSupported, 0x3dfacec8, D3D12_IsNvShaderExtnOpCodeSupported),
     F(NvAPI_D3D12_SetNvShaderExtnSlotSpace, 0xac2dfeb5, NotSupported),
-    F(NvAPI_D3D12_GetRaytracingCaps, 0x85a6c2a0, NotSupported),
+    F(NvAPI_D3D12_GetRaytracingCaps, 0x85a6c2a0, D3D12_GetRaytracingCaps),
+    F(NvAPI_D3D12_GetRaytracingAccelerationStructurePrebuildInfoEx, 0x8d025b77, D3D12_GetRaytracingAccelerationStructurePrebuildInfoEx),
+    F(NvAPI_D3D12_BuildRaytracingAccelerationStructureEx, 0xe24ead45, D3D12_BuildRaytracingAccelerationStructureEx),
     F(NvAPI_D3D12_GetGraphicsCapabilities, 0x01e87354, NotSupported),
     F(NvAPI_D3D_GetCurrentSLIState, 0x4b708b54, NotSupported),
     F(NvAPI_D3D_ImplicitSLIControl, 0x2aede111, NotSupported),
@@ -684,6 +883,9 @@ extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(NvU32 id) {
 
 extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) {
+    char nvext[8] = {};
+    DWORD n = GetEnvironmentVariableA("MULLION_ENABLE_NVEXT", nvext, sizeof(nvext));
+    if (n > 0 && n < sizeof(nvext) && nvext[0] == '0') return FALSE;
     // MUL-02: never call fopen()/log() under the Win32 Loader Lock in DllMain.
     DisableThreadLibraryCalls(instance);
   }

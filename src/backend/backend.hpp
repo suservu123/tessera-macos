@@ -204,13 +204,7 @@ struct Device {
   dispatch_source_t mem_pressure_src = nil;
   void start_residency_heartbeat();
   void stop_residency_heartbeat();
-  ~Device() {
-    nan_scan_present(true);
-    if (pso_archive_state) pso_archive_state->prewarm_stop.store(true, std::memory_order_release);
-    flush_pso_archive(true);
-    stop_residency_heartbeat();
-    view_pool_shutdown(this);
-  }
+  ~Device();
   // D3D12 committed resources start zeroed; Metal textures start with old memory. Render-target
   // and depth textures are cleared to zero by the next submit on any queue (before its work).
   std::mutex zero_lock;
@@ -339,6 +333,8 @@ struct Device {
   id<MTLCommandQueue> mfx_m3_queue;
   id<MTLSharedEvent> mfx_m3_event;
   uint64_t mfx_m3_seq = 0;
+  std::mutex cpu_io_lock;
+  id<MTLCommandQueue> cpu_io_queue = nil;
   CounterHeapPool counter_pool;
   ViewPoolManager view_pool;
   uint32_t f16_overflow_mask = 0; // bit0=RGBA16F, bit1=RG11B10F overflow to +Inf (D3D12MTL_DIAG_PROBE)
@@ -399,7 +395,16 @@ bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted; // shader.mm
 void evict_mem_lib_cache_pressure(); // shader.mm: drop in-memory MTLLibrary cache on macOS memory pressure
 void reclaim_pso_memory(bool drained); // shader.mm: reclaim temporary PSO job zone + idle malloc pages
+void pso_pool_drain_device(Device *d); // shader.mm: cancel queued & await running async PSO jobs for `d`
 void demote_pcore_overrides();       // backend.mm: release P-core QoS overrides on background/eco mode
+inline Device::~Device() {
+  pso_pool_drain_device(this);
+  nan_scan_present(true);
+  if (pso_archive_state) pso_archive_state->prewarm_stop.store(true, std::memory_order_release);
+  flush_pso_archive(true);
+  stop_residency_heartbeat();
+  view_pool_shutdown(this);
+}
 uint64_t allocator_cap();      // per-allocator cap in bytes, 0 = no cap (D3D12MTL_ALLOC_CAP_MB, live, default 96)
 uint64_t allocator_pool_cap(); // total idle allocator pool cap in bytes, 0 = legacy 64-count cap (D3D12MTL_ALLOC_POOL_MB, live, default 128 on <=16 GB Macs, 256 on >16 GB)
 extern std::atomic<uint64_t> g_allocators_dropped;
@@ -693,6 +698,11 @@ struct Queue {
 
 inline Queue *que(d3dmtl_handle h) { return reinterpret_cast<Queue *>((uintptr_t)h); }
 
+// Metal limits buffer bind points to 0..30 (31 total): 0..5 are MSC IR argument/uniform buffers,
+// 6..29 are 24 physical vertex buffer slots, and 30 is the permanent zero vertex buffer.
+// D3D12 IA slots 0..31 map 1:1 for 0..23 and remap unused physical slots when a PSO uses slots 24..31.
+constexpr uint32_t kMetalVertexBufferSlots = 24;
+
 // Converted shaders (shader.mm).
 struct RootSignature;   // wraps IRRootSignature*
 struct Pipeline;
@@ -704,11 +714,12 @@ struct AsyncPso {
   std::condition_variable cv;
   std::atomic<Pipeline *> real{nullptr};
   std::function<Pipeline *()> create; // moved out when claimed by worker or wait()
+  uint64_t dev_handle = 0;
   uint8_t state = Queued;
   bool destroy_on_done = false;       // set by pso_destroy() if still Queued/Running
   Pipeline *ready() const { return real.load(std::memory_order_acquire); }
   Pipeline *wait(); // claims & runs inline if still Queued, else blocks until Done (shader.mm)
-  void destroy_async(); // deletes real now if Done, else defers deletion to compiler thread
+  void destroy_async(); // cancels Queued job or awaits Running job and deletes real
 };
 Pipeline *resolve_pso(Pipeline *p, bool can_skip);
 inline bool rt_remap_pso_on() {
@@ -758,6 +769,9 @@ struct Pipeline {
   // size of 0,0,0 = no amplification shader.
   bool mesh = false;
   MTLSize mesh_threads = MTLSizeMake(1, 1, 1), object_threads = MTLSizeMake(0, 0, 0);
+  bool has_high_vb = false;
+  uint8_t vb_phys_to_d3d[kMetalVertexBufferSlots] = {0,  1,  2,  3,  4,  5,  6,  7,  8,  9,  10, 11,
+                                                     12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23};
   std::shared_ptr<AsyncPso> async; // non-null: a proxy (placeholder = true) for a pipeline still compiling
 };
 using GraphicsPipeline = Pipeline;
@@ -802,7 +816,10 @@ bool typed_offset_fix(); // dxil_patch.cpp: typed buffer views not 16-byte align
 bool dxil_uses_typed_buffers(const void *code, size_t size);
 bool dxil_fix_typed_offsets(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool const_div_fix(); // dxil_patch.cpp: macOS 27.3 Metal miscompile of 32-bit constant dividends (on unless D3D12MTL_FIX_CONST_DIV=0)
+bool dxil_opt_enabled(); // dxil_patch.cpp: safe single-pass DXIL IR algebraic optimizations (D3D12MTL_DXIL_OPT=1 default)
 bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
+bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt, bool do_cdiv,
+                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, bool allow_fbf,
                               std::vector<uint8_t> *out, int *replaced, bool *hsr_enabled, bool *fbf_enabled,
                               uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err);
@@ -831,6 +848,9 @@ bool has_stencil(MTLPixelFormat f);
 uint32_t heap_create(d3dmtl_heap_create *a);
 uint32_t buffer_create(d3dmtl_buffer_create *a);
 uint32_t texture_create(d3dmtl_texture_create *a);
+uint32_t texture_write_subresource(d3dmtl_texture_subresource_io *a);
+uint32_t texture_read_subresource(d3dmtl_texture_subresource_io *a);
+void flush_zero_pending(Device *d);
 void reap_graves(Device *d);
 uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a);
 uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a);

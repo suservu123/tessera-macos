@@ -175,6 +175,11 @@ struct DeviceCreate {
   void restore(d3dmtl_device_create &out, const d3dmtl_device_create &g) { out.exe_base = g.exe_base; }
 };
 
+struct TexSubresourceIO {
+  void operator()(d3dmtl_texture_subresource_io &io) { io.data_ptr = hp(io.data_ptr); }
+  void restore(d3dmtl_texture_subresource_io &out, const d3dmtl_texture_subresource_io &g) { out.data_ptr = g.data_ptr; }
+};
+
 uint32_t dispatch(uint32_t code, uint64_t guest) {
   switch (code) {
   case D3DMTL_CALL_QUEUE_SUBMIT: return call_copied<d3dmtl_queue_submit>(code, guest, Submit{});
@@ -184,6 +189,9 @@ uint32_t dispatch(uint32_t code, uint64_t guest) {
   case D3DMTL_CALL_UPDATE_TILE_MAPPINGS: return call_copied<d3dmtl_tile_mapping_update>(code, guest, TileUpdate{});
   case D3DMTL_CALL_COPY_TILE_MAPPINGS: return call_copied<d3dmtl_tile_mapping_copy>(code, guest, TileCopy{});
   case D3DMTL_CALL_RT_PREBUILD_INFO: return call_copied<d3dmtl_rt_prebuild_info>(code, guest, RtPrebuild{});
+  case D3DMTL_CALL_TEXTURE_WRITE_SUBRESOURCE:
+  case D3DMTL_CALL_TEXTURE_READ_SUBRESOURCE:
+    return call_copied<d3dmtl_texture_subresource_io>(code, guest, TexSubresourceIO{});
   case D3DMTL_CALL_DEVICE_CREATE:
   case D3DMTL_CALL_ADAPTER_INFO: return call_copied<d3dmtl_device_create>(code, guest, DeviceCreate{});
   default: return d3d12mtl_backend_call(code, host(guest)); // no pointers in the struct

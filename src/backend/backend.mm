@@ -297,7 +297,7 @@ id<MTLRenderPipelineState> clear_pipeline_in_pass(Device *d, const MTLPixelForma
 id<MTLComputePipelineState> clear_uav_cs_pipeline(Device *d, int type_idx, int elem_idx);
 
 std::atomic<uint64_t> g_cmp_bar_skipped{0}, g_cmp_bar_scoped{0};
-std::atomic<uint64_t> g_q_bar_all{0}, g_q_bar_frag{0};
+std::atomic<uint64_t> g_q_bar_all{0}, g_q_bar_frag{0}, g_q_bar_scoped{0};
 std::atomic<uint64_t> g_stage_bar_overlap{0}, g_stage_bar_frag{0}, g_frag_uav_overlap{0};
 std::atomic<uint64_t> g_ei_rej_disp{0}, g_ei_rej_cnt{0}, g_ei_rej_patch{0}, g_ei_rej_mesh{0}, g_ei_rej_pred{0}, g_ei_rej_align{0};
 std::atomic<uint64_t> g_clear_uav_cs{0}, g_fill_u64_fast{0};
@@ -764,8 +764,9 @@ private:
     bool pso_dirty = false;
   };
   uint64_t bound_res_heap_ = 0, bound_smp_heap_ = 0, bound_root_args_ = 0;
-  d3dmtl_vertex_buffer bound_vbs_[D3DMTL_MAX_VERTEX_BUFFERS] = {};
-  uint32_t vb_dirty_mask_ = (1u << D3DMTL_MAX_VERTEX_BUFFERS) - 1u;
+  d3dmtl_vertex_buffer bound_vbs_[kMetalVertexBufferSlots] = {};
+  uint32_t vb_dirty_mask_ = ~0u;
+  bool bound_high_vb_ = false;
   const bool pass_merge_barrier_ = live_value("D3D12MTL_PASS_MERGE_BARRIER", 1) != 0;
   bool deferred_rt_end_bar_ = false;
   d3dmtl_cmd_barrier deferred_rt_end_cmd_ = {};
@@ -774,7 +775,8 @@ private:
   void invalidate_args_cache() {
     bound_res_heap_ = bound_smp_heap_ = bound_root_args_ = 0;
     memset(bound_vbs_, 0, sizeof(bound_vbs_));
-    vb_dirty_mask_ = (1u << D3DMTL_MAX_VERTEX_BUFFERS) - 1u;
+    vb_dirty_mask_ = ~0u;
+    bound_high_vb_ = false;
   }
   void note_barrier_diag(const d3dmtl_cmd_barrier *c) {
     uint8_t next_kind = 3; // 0=same_rt, 1=diff_rt, 2=compute/copy, 3=list_end
@@ -1071,10 +1073,15 @@ private:
     case D3DMTL_CMD_COPY_TEX_TO_BUF: {
       if (tsprof_ && ts_what_.find("copy tex->buf") == std::string::npos) ts_what_ += " copy tex->buf";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
-      [compute() copyFromTexture:borrow<id<MTLTexture>>(c->texture) sourceSlice:c->slice sourceLevel:c->level
+      id<MTLTexture> tex = borrow<id<MTLTexture>>(c->texture);
+      const uint32_t plane = c->slice >> 16, slice = c->slice & 0xffffu;
+      MTLBlitOption opts = MTLBlitOptionNone;
+      if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+        opts = plane ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+      [compute() copyFromTexture:tex sourceSlice:slice sourceLevel:c->level
               sourceOrigin:MTLOriginMake(c->x, c->y, c->z) sourceSize:MTLSizeMake(c->width, c->height, c->depth)
                   toBuffer:borrow<id<MTLBuffer>>(c->buffer) destinationOffset:c->buffer_offset
-        destinationBytesPerRow:c->bytes_per_row destinationBytesPerImage:c->bytes_per_image];
+        destinationBytesPerRow:c->bytes_per_row destinationBytesPerImage:c->bytes_per_image options:opts];
       note_cmp_stage(MTLStageBlit);
       break;
     }
@@ -1082,11 +1089,16 @@ private:
       if (tsprof_ && ts_what_.find("copy buf->tex") == std::string::npos) ts_what_ += " copy buf->tex";
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_buf *>(h);
       discarded_.erase(c->texture);
+      id<MTLTexture> tex = borrow<id<MTLTexture>>(c->texture);
+      const uint32_t plane = c->slice >> 16, slice = c->slice & 0xffffu;
+      MTLBlitOption opts = MTLBlitOptionNone;
+      if (tex.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+        opts = plane ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
       [compute() copyFromBuffer:borrow<id<MTLBuffer>>(c->buffer) sourceOffset:c->buffer_offset
               sourceBytesPerRow:c->bytes_per_row sourceBytesPerImage:c->bytes_per_image
                      sourceSize:MTLSizeMake(c->width, c->height, c->depth)
-                      toTexture:borrow<id<MTLTexture>>(c->texture) destinationSlice:c->slice
-               destinationLevel:c->level destinationOrigin:MTLOriginMake(c->x, c->y, c->z)];
+                      toTexture:tex destinationSlice:slice
+               destinationLevel:c->level destinationOrigin:MTLOriginMake(c->x, c->y, c->z) options:opts];
       note_cmp_stage(MTLStageBlit);
       break;
     }
@@ -1095,10 +1107,10 @@ private:
       auto *c = reinterpret_cast<const d3dmtl_cmd_copy_tex_tex *>(h);
       discarded_.erase(c->dst);
       if (copy_bc_reinterpret(c)) { note_cmp_stage(MTLStageBlit); break; }
-      [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:c->src_slice sourceLevel:c->src_level
+      [compute() copyFromTexture:borrow<id<MTLTexture>>(c->src) sourceSlice:(c->src_slice & 0xffffu) sourceLevel:c->src_level
                     sourceOrigin:MTLOriginMake(c->src_x, c->src_y, c->src_z)
                       sourceSize:MTLSizeMake(c->width, c->height, c->depth)
-                       toTexture:borrow<id<MTLTexture>>(c->dst) destinationSlice:c->dst_slice
+                       toTexture:borrow<id<MTLTexture>>(c->dst) destinationSlice:(c->dst_slice & 0xffffu)
                 destinationLevel:c->dst_level destinationOrigin:MTLOriginMake(c->dst_x, c->dst_y, c->dst_z)];
       note_cmp_stage(MTLStageBlit);
       break;
@@ -2979,15 +2991,35 @@ private:
       [queue_->args setAddress:gfx_.root_args atIndex:kIRArgumentBufferBindPoint];
       bound_root_args_ = gfx_.root_args;
     }
-    while (uint32_t m = vb_dirty_mask_) {
-      const uint32_t i = (uint32_t)__builtin_ctz(m);
-      vb_dirty_mask_ &= m - 1u;
-      if (gfx_.vbs[i].va && (gfx_.vbs[i].va != bound_vbs_[i].va || gfx_.vbs[i].stride != bound_vbs_[i].stride)) {
-        [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
-        bound_vbs_[i] = gfx_.vbs[i];
+    if (!gfx_.pso->has_high_vb) {
+      if (bound_high_vb_) {
+        bound_high_vb_ = false;
+        memset(bound_vbs_, 0, sizeof(bound_vbs_));
+        vb_dirty_mask_ = ~0u;
+      }
+      uint32_t m = vb_dirty_mask_ & ((1u << kMetalVertexBufferSlots) - 1u);
+      vb_dirty_mask_ = 0;
+      while (m) {
+        const uint32_t i = (uint32_t)__builtin_ctz(m);
+        m &= m - 1u;
+        if (gfx_.vbs[i].va && (gfx_.vbs[i].va != bound_vbs_[i].va || gfx_.vbs[i].stride != bound_vbs_[i].stride)) {
+          [queue_->args setAddress:gfx_.vbs[i].va attributeStride:gfx_.vbs[i].stride atIndex:kIRVertexBufferBindPoint + i];
+          bound_vbs_[i] = gfx_.vbs[i];
+        }
+      }
+    } else {
+      bound_high_vb_ = true;
+      vb_dirty_mask_ = 0;
+      for (uint32_t phys = 0; phys < kMetalVertexBufferSlots; phys++) {
+        const uint32_t d3d_slot = gfx_.pso->vb_phys_to_d3d[phys];
+        const auto &vb = gfx_.vbs[d3d_slot];
+        if (vb.va && (vb.va != bound_vbs_[phys].va || vb.stride != bound_vbs_[phys].stride)) {
+          [queue_->args setAddress:vb.va attributeStride:vb.stride atIndex:kIRVertexBufferBindPoint + phys];
+          bound_vbs_[phys] = vb;
+        }
       }
     }
-    // queue_->zero_vb is permanently bound at kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS in queue_create.
+    // queue_->zero_vb is permanently bound at kIRVertexBufferBindPoint + kMetalVertexBufferSlots in queue_create.
     if (late_pass_ && !late_vs_synced_ &&
         (force_vs_barrier || (late_vs_barrier_ && (gfx_.pso->vs_reads || gfx_.pso->gs || gfx_.pso->tess || gfx_.pso->mesh)))) {
       late_vs_barrier_ = false;
@@ -3459,12 +3491,14 @@ private:
   // Cross-encoder stage-scoped queue barriers (D3D12MTL_STAGE_BARRIERS, live, default 1):
   // overlaps barrier-free Render<->Compute and Fragment-only Compute->Render transitions.
   const bool stage_barriers_ = live_value("D3D12MTL_STAGE_BARRIERS", 1) != 0;
+  const bool fine_barriers_ = live_value("D3D12MTL_FINE_BARRIERS", 1) != 0;
   const int clear_uav_cs_ = (int)live_value("D3D12MTL_CLEAR_UAV_CS", 2);
-  // Phase 4 live switches: FRAG_ONLY_FIX & FUSE_EI_PREPASS promoted to default 1 (verified on E33);
-  // TBDR_DONTCARE stays opt-in (0) for titles that use DiscardResource or same-list attachment overwrites.
+  // Phase 4 + Phase 2 live switches: FRAG_ONLY_FIX, FUSE_EI_PREPASS & TBDR_DONTCARE all default on (1).
+  // TBDR_DONTCARE uses bindless-safe cross-list DiscardResource / whole-view Clear look-ahead while
+  // preserving cross-list render-pass merging for non-discarded passes (per-pass !pass_has_dontcare_store_).
   const bool frag_only_fix_ = live_value("D3D12MTL_FRAG_ONLY_FIX", 1) != 0;
   const bool fuse_ei_prepass_ = live_value("D3D12MTL_FUSE_EI_PREPASS", 1) != 0;
-  const bool tbdr_dontcare_ = live_value("D3D12MTL_TBDR_DONTCARE", 0) != 0;
+  const bool tbdr_dontcare_ = live_value("D3D12MTL_TBDR_DONTCARE", 1) != 0;
   const bool keep_late_pass_ = live_value("D3D12MTL_KEEP_LATE_PASS", 1) != 0;
   const bool query_defer_ = live_value("D3D12MTL_QUERY_DEFER", 1) != 0;
   const bool occ_fake_ = live_value("D3D12MTL_OCCLUSION_FAKE", 0) != 0;
@@ -3486,7 +3520,7 @@ private:
     if (!ei_direct_ || queue_->ei_stats) return false;
     if (pred_on) { if (count_stats && profile_on()) g_ei_rej_pred++; return false; }
     if (c->kind == D3DMTL_EI_DISPATCH) {
-      if (!ei_direct_disp_ || c->max_count != 1u) {
+      if (!ei_direct_disp_) {
         if (count_stats && profile_on()) g_ei_rej_disp++;
         return false;
       }
@@ -3938,7 +3972,7 @@ private:
     // subsequent lists of the same submit continue the exact same render pass (no barrier/clear),
     // hoist their indirect draws into the same pre-pass so list_continues_pass() keeps the pass open.
     if (ei_hoist_xlist_ && !stop && !saw_uav_write && pclears_.empty() && stream_keep_open_ &&
-        render_list_merge() && list_merge() && next_streams_ && next_stream_count_ > 0 && !tbdr_dontcare_ &&
+        render_list_merge() && list_merge() && next_streams_ && next_stream_count_ > 0 &&
         (gfx_.rts.num_rts || gfx_.rts.dsv.texture)) {
       for (uint32_t s = 0; s < next_stream_count_ && !stop && !saw_uav_write; s++) {
         const uint8_t *sp = reinterpret_cast<const uint8_t *>((uintptr_t)next_streams_[s].data);
@@ -4312,6 +4346,22 @@ private:
     id<MTL4ArgumentTable> args_tbl = queue_->args;
     if (!has_root && !has_vb && !has_ib) {
       if (c->kind == D3DMTL_EI_DRAW) {
+        if (c->max_count >= 4) {
+          using SetAddrFn = void (*)(id, SEL, uint64_t, NSUInteger);
+          using DrawIndFn = void (*)(id, SEL, MTLPrimitiveType, uint64_t);
+          SEL s_set = @selector(setAddress:atIndex:);
+          SEL s_draw = @selector(drawPrimitives:indirectBuffer:);
+          auto fn_set = (SetAddrFn)class_getMethodImplementation(object_getClass(args_tbl), s_set);
+          auto fn_draw = (DrawIndFn)class_getMethodImplementation(object_getClass(render_), s_draw);
+          if (fn_set && fn_draw) {
+            for (uint32_t i = 0; i < c->max_count; i++) {
+              const uint64_t act = act_base + (uint64_t)i * act_stride;
+              fn_set(args_tbl, s_set, act, kIRArgumentBufferDrawArgumentsBindPoint);
+              fn_draw(render_, s_draw, prim, act);
+            }
+            return;
+          }
+        }
         for (uint32_t i = 0; i < c->max_count; i++) {
           const uint64_t act = act_base + (uint64_t)i * act_stride;
           [args_tbl setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
@@ -4321,6 +4371,22 @@ private:
         const MTLIndexType idx_type = (MTLIndexType)gfx_.ib.index_type;
         const uint64_t ib_va = gfx_.ib.va;
         const uint32_t ib_size = gfx_.ib.size;
+        if (c->max_count >= 4) {
+          using SetAddrFn = void (*)(id, SEL, uint64_t, NSUInteger);
+          using DrawIdxIndFn = void (*)(id, SEL, MTLPrimitiveType, MTLIndexType, uint64_t, NSUInteger, uint64_t);
+          SEL s_set = @selector(setAddress:atIndex:);
+          SEL s_draw = @selector(drawIndexedPrimitives:indexType:indexBuffer:indexBufferLength:indirectBuffer:);
+          auto fn_set = (SetAddrFn)class_getMethodImplementation(object_getClass(args_tbl), s_set);
+          auto fn_draw = (DrawIdxIndFn)class_getMethodImplementation(object_getClass(render_), s_draw);
+          if (fn_set && fn_draw) {
+            for (uint32_t i = 0; i < c->max_count; i++) {
+              const uint64_t act = act_base + (uint64_t)i * act_stride;
+              fn_set(args_tbl, s_set, act, kIRArgumentBufferDrawArgumentsBindPoint);
+              fn_draw(render_, s_draw, prim, idx_type, ib_va, ib_size, act);
+            }
+            return;
+          }
+        }
         for (uint32_t i = 0; i < c->max_count; i++) {
           const uint64_t act = act_base + (uint64_t)i * act_stride;
           [args_tbl setAddress:act atIndex:kIRArgumentBufferDrawArgumentsBindPoint];
@@ -4340,7 +4406,14 @@ private:
             struct { uint64_t va; uint32_t size; uint32_t stride; } vbv;
             memcpy(&vbv, shared_args + cmd_off + c->vb_offsets[v], 16);
             if (c->vb_slots[v] < D3DMTL_MAX_VERTEX_BUFFERS && vbv.va) {
-              [args_tbl setAddress:vbv.va attributeStride:vbv.stride atIndex:kIRVertexBufferBindPoint + c->vb_slots[v]];
+              uint32_t phys = c->vb_slots[v];
+              if (gfx_.pso->has_high_vb) {
+                phys = kMetalVertexBufferSlots;
+                for (uint32_t m = 0; m < kMetalVertexBufferSlots; m++)
+                  if (gfx_.pso->vb_phys_to_d3d[m] == c->vb_slots[v]) { phys = m; break; }
+              }
+              if (phys < kMetalVertexBufferSlots)
+                [args_tbl setAddress:vbv.va attributeStride:vbv.stride atIndex:kIRVertexBufferBindPoint + phys];
             }
           }
         }
@@ -4365,13 +4438,8 @@ private:
     }
     if (has_root) bound_root_args_ = 0;
     if (has_vb) {
-      for (uint32_t v = 0; v < c->num_vb_args && v < D3DMTL_MAX_EI_VBS; v++) {
-        const uint32_t slot = c->vb_slots[v];
-        if (slot < D3DMTL_MAX_VERTEX_BUFFERS) {
-          bound_vbs_[slot] = {};
-          vb_dirty_mask_ |= (1u << slot);
-        }
-      }
+      memset(bound_vbs_, 0, sizeof(bound_vbs_));
+      vb_dirty_mask_ = ~0u;
     }
   }
 
@@ -4938,6 +5006,49 @@ private:
         unsynced_render_ = true;
         return;
       }
+      if (fine_barriers_ && had_app_barrier && pending_after_ && asked_before) {
+        // Fine-grained stage-scoped queue barriers (D3D12MTL_FINE_BARRIERS=1): narrow after/before
+        // queue stages to the actual producer/consumer domains instead of stalling kAll -> kAll.
+        const MTL4VisibilityOptions vis = pending_vis_ | MTL4VisibilityOptionDevice;
+        if (!render) {
+          MTLStages q_after = kAll;
+          if (prev_render) {
+            if (!unsynced_compute_ && !(pending_after_ & kComp)) {
+              const MTLStages vs_geom = MTLStageVertex | MTLStageObject | MTLStageMesh;
+              q_after = (pending_after_ & vs_geom) ? kRender : (MTLStageFragment | MTLStageTile);
+            }
+          } else {
+            if (!unsynced_render_ || !(pending_after_ & kRender)) q_after = kComp;
+          }
+          sum_->barriers++;
+          if (q_after == kAll) g_q_bar_all++;
+          else g_q_bar_scoped++;
+          [enc barrierAfterQueueStages:q_after beforeStages:kComp visibilityOptions:vis];
+          if (q_after & kRender) unsynced_render_ = false;
+          unsynced_compute_ = true;
+          cmp_synced_queue_ = true;
+          list_synced_compute_ = true;
+        } else {
+          MTLStages q_after = kAll;
+          if (!prev_render) {
+            if (!unsynced_render_ || !(pending_after_ & kRender)) q_after = kComp;
+          } else {
+            if (!unsynced_compute_ || !(pending_after_ & kComp)) q_after = kRender;
+          }
+          sum_->barriers++;
+          if (q_after == kAll) g_q_bar_all++;
+          else g_q_bar_scoped++;
+          [enc barrierAfterQueueStages:q_after beforeStages:kRender visibilityOptions:vis];
+          if (q_after & kComp) unsynced_compute_ = false;
+          unsynced_render_ = true;
+          list_synced_render_ = true;
+        }
+        pending_after_ = 0;
+        pending_before_ = 0;
+        pending_vs_trans_ = false;
+        pending_vis_ = MTL4VisibilityOptionNone;
+        return;
+      }
     }
 
     {
@@ -5230,17 +5341,22 @@ void fault_log_handler(int sig, siginfo_t *si, void *uc) {
     Dl_info r = {};
     ours |= dladdr((void *)ras[i], &r) && r.dli_fbase == me.dli_fbase;
   }
-  if (ours && logged++ < 4) {
+      if (ours && logged++ < 4) {
     char line[384];
     for (int i = 0; i < nra; i++) {
       Dl_info r = {};
       dladdr((void *)ras[i], &r);
       const char *mod = r.dli_fname ? strrchr(r.dli_fname, '/') : nullptr;
-      int n = snprintf(line, sizeof(line), i ? "d3d12mtl[backend]:   %s %s+%#llx (%s)\n" : "d3d12mtl[backend]: FAULT signal %d at %s+%#llx (%s), address %p\n",
-                       i ? (i == 1 ? "lr" : "from") : "", mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase),
-                       r.dli_sname ? r.dli_sname : "?", si->si_addr);
-      if (!i) n = snprintf(line, sizeof(line), "d3d12mtl[backend]: FAULT signal %d at %s+%#llx (%s), address %p\n", sig,
-                           mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase), r.dli_sname ? r.dli_sname : "?", si->si_addr);
+      int n = 0;
+      if (i) {
+        n = snprintf(line, sizeof(line), "d3d12mtl[backend]:   %s %s+%#llx (%s)\n",
+                     i == 1 ? "lr" : "from", mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase),
+                     r.dli_sname ? r.dli_sname : "?");
+      } else {
+        n = snprintf(line, sizeof(line), "d3d12mtl[backend]: FAULT signal %d at %s+%#llx (%s), address %p\n", sig,
+                     mod ? mod + 1 : "?", (unsigned long long)(ras[i] - (uint64_t)r.dli_fbase),
+                     r.dli_sname ? r.dli_sname : "?", si->si_addr);
+      }
       write(2, line, n);
     }
   }
@@ -6082,7 +6198,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   if (!q) return D3DMTL_E_FAIL;
   [q addResidencySet:d->residency];
   MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
-  atd.maxBufferBindCount = kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS + 1; // + the zero buffer
+  atd.maxBufferBindCount = kIRVertexBufferBindPoint + kMetalVertexBufferSlots + 1; // + the zero buffer (31 total)
   atd.supportAttributeStrides = YES; // D3D12 vertex strides are per binding
   NSError *err = nil;
   id<MTL4ArgumentTable> args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
@@ -6123,7 +6239,7 @@ uint32_t queue_create(d3dmtl_queue_create *a) {
   *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(Q->zero_vb.contents) + 32) = 1;
   *reinterpret_cast<uint16_t *>(static_cast<uint8_t *>(Q->zero_vb.contents) + 48) = 2;
   d->add(Q->zero_vb);
-  [Q->args setAddress:Q->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + D3DMTL_MAX_VERTEX_BUFFERS];
+  [Q->args setAddress:Q->zero_vb.gpuAddress attributeStride:16 atIndex:kIRVertexBufferBindPoint + kMetalVertexBufferSlots];
   Q->timeline = [d->mtl newSharedEvent];
   Q->timeline.signaledValue = 0;
   {
@@ -7635,6 +7751,9 @@ std::string pass_profile_report(double frames) {
     const double invf = 1.0 / std::max(1.0, frames);
     const uint64_t qall = g_q_bar_all.exchange(0);
     const uint64_t qfrag = g_q_bar_frag.exchange(0);
+    const uint64_t qsc = g_q_bar_scoped.exchange(0);
+    const uint64_t tbdr_ld = g_tbdr_load_dc.exchange(0);
+    const uint64_t tbdr_st = g_tbdr_store_dc.exchange(0);
     const uint64_t csc = g_cmp_bar_scoped.load(std::memory_order_relaxed);
     const uint64_t csk = g_cmp_bar_skipped.load(std::memory_order_relaxed);
     const uint64_t clb = g_clears_batched.load(std::memory_order_relaxed);
@@ -7646,9 +7765,10 @@ std::string pass_profile_report(double frames) {
       if (!g_queues.empty() && g_queues[0] && g_queues[0]->device)
         g_queues[0]->device->counter_pool.stats(&ch_heaps, &ch_units);
     }
-    if (qall || qfrag || vp_pooled || vp_obj || ch_heaps) {
-      BLOG("encstats: qbar_all=%.1f/f qbar_frag=%.1f/f cmp_scoped=%llu cmp_skipped=%llu clears_folded=%llu views=%llu(pool)/%llu(obj) counter_heaps=%u/%u(%u slices)",
-           qall * invf, qfrag * invf, (unsigned long long)csc, (unsigned long long)csk, (unsigned long long)clb,
+    if (qall || qfrag || qsc || tbdr_ld || tbdr_st || vp_pooled || vp_obj || ch_heaps) {
+      BLOG("encstats: qbar_all=%.1f/f qbar_scoped=%.1f/f qbar_frag=%.1f/f tbdr_dc=%llu/%llu cmp_scoped=%llu cmp_skipped=%llu clears_folded=%llu views=%llu(pool)/%llu(obj) counter_heaps=%u/%u(%u slices)",
+           qall * invf, qsc * invf, qfrag * invf, (unsigned long long)tbdr_ld, (unsigned long long)tbdr_st,
+           (unsigned long long)csc, (unsigned long long)csk, (unsigned long long)clb,
            (unsigned long long)vp_pooled, (unsigned long long)vp_obj, ch_heaps, CounterHeapPool::kMaxHeaps, ch_units);
     }
   }
@@ -7743,6 +7863,7 @@ MTL4CommitOptions *commit_options(Queue *q) {
   return commit_options_impl(q, nullptr, true);
 }
 bool trace_sync() { return trace_sync_impl(); }
+void flush_zero_pending(Device *d) { zero_new_textures(d, nullptr); }
 
 } // namespace d3d12mtl::backend
 
@@ -7768,6 +7889,8 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
       return texture_create(t);
     }
     case D3DMTL_CALL_TEXTURE_CREATE: return texture_create((d3dmtl_texture_create *)params);
+    case D3DMTL_CALL_TEXTURE_WRITE_SUBRESOURCE: return texture_write_subresource((d3dmtl_texture_subresource_io *)params);
+    case D3DMTL_CALL_TEXTURE_READ_SUBRESOURCE: return texture_read_subresource((d3dmtl_texture_subresource_io *)params);
     case D3DMTL_CALL_RESOURCE_DESTROY: return resource_destroy((d3dmtl_resource_destroy *)params);
     case D3DMTL_CALL_EVENT_CREATE: return event_create((d3dmtl_event_create *)params);
     case D3DMTL_CALL_EVENT_DESTROY: return event_destroy(((d3dmtl_handle_arg *)params)->handle);

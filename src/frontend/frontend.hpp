@@ -100,6 +100,10 @@ uint32_t pack_clear_value(DXGI_FORMAT format, const void *values, bool is_float,
 uint32_t vertex_format(DXGI_FORMAT f); // MTLVertexFormat, 0 = unsupported
 bool is_depth_format(uint32_t mtl_format);
 bool has_stencil(uint32_t mtl_format);
+struct Placement;
+HRESULT make_resource(class Device *dev, const D3D12_HEAP_PROPERTIES &heap, D3D12_HEAP_FLAGS flags,
+                      const D3D12_RESOURCE_DESC &desc, const Placement &place, bool force_view, bool sparse,
+                      REFIID riid, void **ppv);
 
 // ---- COM plumbing ----
 
@@ -164,15 +168,29 @@ protected:
 // ID3D12Object: private data and names.
 template <class Stub> class ObjectBase : public Stub {
 public:
+  ~ObjectBase() {
+    for (auto &e : pd_)
+      if (e.is_iface && e.iface) e.iface->Release();
+  }
   HRESULT STDMETHODCALLTYPE GetPrivateData(REFGUID guid, UINT *pDataSize, void *pData) override {
     std::lock_guard<std::mutex> g(pd_lock_);
     if (!pDataSize) return E_INVALIDARG;
     for (auto &e : pd_) {
-      if (e.first == guid) {
-        if (!pData) { *pDataSize = (UINT)e.second.size(); return S_OK; }
-        if (*pDataSize < e.second.size()) { *pDataSize = (UINT)e.second.size(); return DXGI_ERROR_MORE_DATA; }
-        *pDataSize = (UINT)e.second.size();
-        memcpy(pData, e.second.data(), e.second.size());
+      if (e.guid == guid) {
+        if (e.is_iface) {
+          const UINT need = (UINT)sizeof(IUnknown *);
+          if (!pData) { *pDataSize = need; return S_OK; }
+          if (*pDataSize < need) { *pDataSize = need; return DXGI_ERROR_MORE_DATA; }
+          *pDataSize = need;
+          if (e.iface) e.iface->AddRef();
+          memcpy(pData, &e.iface, need);
+          return S_OK;
+        }
+        const UINT need = (UINT)e.bytes.size();
+        if (!pData) { *pDataSize = need; return S_OK; }
+        if (*pDataSize < need) { *pDataSize = need; return DXGI_ERROR_MORE_DATA; }
+        *pDataSize = need;
+        if (need) memcpy(pData, e.bytes.data(), need);
         return S_OK;
       }
     }
@@ -180,22 +198,55 @@ public:
     return DXGI_ERROR_NOT_FOUND;
   }
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override {
+    if (!pData && DataSize) return E_INVALIDARG;
     std::lock_guard<std::mutex> g(pd_lock_);
-    for (size_t i = 0; i < pd_.size(); i++)
-      if (pd_[i].first == guid) { pd_.erase(pd_.begin() + i); break; }
-    if (pData && DataSize)
-      pd_.emplace_back(guid, std::vector<uint8_t>((const uint8_t *)pData, (const uint8_t *)pData + DataSize));
+    bool existed = false;
+    for (size_t i = 0; i < pd_.size(); i++) {
+      if (pd_[i].guid == guid) {
+        if (pd_[i].is_iface && pd_[i].iface) pd_[i].iface->Release();
+        pd_.erase(pd_.begin() + i);
+        existed = true;
+        break;
+      }
+    }
+    if (!pData) return existed ? S_OK : (HRESULT)1 /* S_FALSE */;
+    PdEntry e;
+    e.guid = guid;
+    e.is_iface = false;
+    e.iface = nullptr;
+    if (DataSize) e.bytes.assign((const uint8_t *)pData, (const uint8_t *)pData + DataSize);
+    pd_.push_back(std::move(e));
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetPrivateDataInterface(REFGUID guid, const IUnknown *pData) override {
-    D3D12MTL_STUB(); // interface lifetime tracking not needed yet
+    std::lock_guard<std::mutex> g(pd_lock_);
+    IUnknown *nc = const_cast<IUnknown *>(pData);
+    if (nc) nc->AddRef();
+    for (size_t i = 0; i < pd_.size(); i++) {
+      if (pd_[i].guid == guid) {
+        if (pd_[i].is_iface && pd_[i].iface) pd_[i].iface->Release();
+        pd_.erase(pd_.begin() + i);
+        break;
+      }
+    }
+    PdEntry e;
+    e.guid = guid;
+    e.is_iface = true;
+    e.iface = nc;
+    pd_.push_back(std::move(e));
     return S_OK;
   }
   HRESULT STDMETHODCALLTYPE SetName(LPCWSTR Name) override { return S_OK; }
 
 private:
+  struct PdEntry {
+    GUID guid;
+    bool is_iface = false;
+    IUnknown *iface = nullptr;
+    std::vector<uint8_t> bytes;
+  };
   std::mutex pd_lock_;
-  std::vector<std::pair<GUID, std::vector<uint8_t>>> pd_;
+  std::vector<PdEntry> pd_;
 };
 
 class Device;
@@ -239,7 +290,11 @@ public:
   uint64_t atomic_buffer_size() const { return buffer_size_; }
 
   HRESULT STDMETHODCALLTYPE Map(UINT Subresource, const D3D12_RANGE *pReadRange, void **ppData) override;
-  void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) override {}
+  void STDMETHODCALLTYPE Unmap(UINT Subresource, const D3D12_RANGE *pWrittenRange) override;
+  HRESULT STDMETHODCALLTYPE WriteToSubresource(UINT DstSubresource, const D3D12_BOX *pDstBox, const void *pSrcData,
+                                               UINT SrcRowPitch, UINT SrcDepthPitch) override;
+  HRESULT STDMETHODCALLTYPE ReadFromSubresource(void *pDstData, UINT DstRowPitch, UINT DstDepthPitch, UINT SrcSubresource,
+                                                const D3D12_BOX *pSrcBox) override;
 #if defined(_MSC_VER) || !defined(_WIN32)
   D3D12_RESOURCE_DESC STDMETHODCALLTYPE GetDesc() override { return desc_; }
 #else
@@ -274,10 +329,15 @@ public:
   bool typed_view(uint32_t pixel_format, uint32_t element_size, uint64_t first, uint32_t count, bool writable,
                   uint64_t *resource_id, uint32_t *element_offset, bool rgb32 = false);
   uint32_t array_size() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : desc_.DepthOrArraySize; }
-  // D3D12 subresource index -> (mip level, array slice). Planes are not supported yet.
-  void subresource(UINT index, uint32_t *level, uint32_t *slice) const {
-    *level = index % desc_.MipLevels;
-    *slice = index / desc_.MipLevels;
+  uint32_t plane_count() const { return has_stencil(mtl_format_) ? 2u : 1u; }
+  // D3D12 subresource index -> (mip level, array slice, plane slice).
+  void subresource(UINT index, uint32_t *level, uint32_t *slice, uint32_t *plane = nullptr) const {
+    const uint32_t mips = std::max<uint32_t>(1, desc_.MipLevels);
+    const uint32_t arr = std::max<uint32_t>(1, array_size());
+    const uint32_t per_plane = mips * arr;
+    *level = index % mips;
+    *slice = (index / mips) % arr;
+    if (plane) *plane = index / per_plane;
   }
 
 private:
@@ -321,6 +381,14 @@ private:
   std::unordered_map<ViewKey, size_t, ViewKeyHash> views_map_;
   std::unordered_map<ViewKey, size_t, ViewKeyHash> views_obj_map_;
   std::mutex views_lock_;
+  struct TexMap {
+    std::vector<uint8_t> data;
+    UINT row_pitch = 0;
+    UINT depth_pitch = 0;
+    uint32_t refs = 0;
+  };
+  std::mutex tex_map_lock_;
+  std::unordered_map<UINT, TexMap> tex_maps_;
 public:
   d3dmtl_handle last_view_ = 0; // the texture behind the id view_id returned last (debugging, D3D12MTL_PEEK_DIR)
 private:
@@ -389,13 +457,15 @@ class CommandList final
                        ID3D12GraphicsCommandList3, ID3D12GraphicsCommandList2, ID3D12GraphicsCommandList1,
                        ID3D12GraphicsCommandList, ID3D12CommandList, ID3D12DeviceChild, ID3D12Object> {
 public:
-  CommandList(Device *device, D3D12_COMMAND_LIST_TYPE type) : ComObject(device), type_(type) {}
+  CommandList(Device *device, D3D12_COMMAND_LIST_TYPE type);
+  ~CommandList() override;
 
   D3D12_COMMAND_LIST_TYPE STDMETHODCALLTYPE GetType() override { return type_; }
   // D3DMTL_METALFX_GUID (include/d3d12mtl_metalfx.h) records a MetalFX upscale.
   HRESULT STDMETHODCALLTYPE SetPrivateData(REFGUID guid, UINT DataSize, const void *pData) override;
   HRESULT STDMETHODCALLTYPE Close() override;
   HRESULT STDMETHODCALLTYPE Reset(ID3D12CommandAllocator *pAllocator, ID3D12PipelineState *pInitialState) override;
+  void STDMETHODCALLTYPE ClearState(ID3D12PipelineState *pPipelineState) override;
   void STDMETHODCALLTYPE ClearRenderTargetView(D3D12_CPU_DESCRIPTOR_HANDLE RenderTargetView, const FLOAT ColorRGBA[4],
                                                UINT NumRects, const D3D12_RECT *pRects) override;
   void STDMETHODCALLTYPE ResourceBarrier(UINT NumBarriers, const D3D12_RESOURCE_BARRIER *pBarriers) override;
@@ -466,7 +536,7 @@ public:
   void STDMETHODCALLTYPE BeginRenderPass(UINT NumRenderTargets, const D3D12_RENDER_PASS_RENDER_TARGET_DESC *pRenderTargets,
                                          const D3D12_RENDER_PASS_DEPTH_STENCIL_DESC *pDepthStencil,
                                          D3D12_RENDER_PASS_FLAGS Flags) override;
-  void STDMETHODCALLTYPE EndRenderPass() override {}
+  void STDMETHODCALLTYPE EndRenderPass() override;
   void STDMETHODCALLTYPE SetProtectedResourceSession(ID3D12ProtectedResourceSession *) override {}
   void STDMETHODCALLTYPE BeginQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override;
   void STDMETHODCALLTYPE EndQuery(ID3D12QueryHeap *heap, D3D12_QUERY_TYPE type, UINT index) override;
@@ -491,6 +561,14 @@ public:
   void STDMETHODCALLTYPE ExecuteIndirect(ID3D12CommandSignature *pCommandSignature, UINT MaxCommandCount,
                                          ID3D12Resource *pArgumentBuffer, UINT64 ArgumentBufferOffset,
                                          ID3D12Resource *pCountBuffer, UINT64 CountBufferOffset) override;
+  void STDMETHODCALLTYPE AtomicCopyBufferUINT(ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer,
+                                              UINT64 SrcOffset, UINT Dependencies,
+                                              ID3D12Resource *const *ppDependentResources,
+                                              const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override;
+  void STDMETHODCALLTYPE AtomicCopyBufferUINT64(
+      ID3D12Resource *pDstBuffer, UINT64 DstOffset, ID3D12Resource *pSrcBuffer, UINT64 SrcOffset, UINT Dependencies,
+      ID3D12Resource *const *ppDependentResources,
+      const D3D12_SUBRESOURCE_RANGE_UINT64 *pDependentSubresourceRanges) override;
 
   // Enhanced barriers (ID3D12GraphicsCommandList7), depth bounds, ray tracing (rt.cpp)
   void STDMETHODCALLTYPE Barrier(UINT32 NumBarrierGroups, const D3D12_BARRIER_GROUP *pBarrierGroups) override;
@@ -506,19 +584,27 @@ public:
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode) override;
 
   bool closed() const { return closed_; }
-  d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_.data(), words_.size() * 8}; }
+  d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_buf_, words_len_ * 8}; }
 
 private:
-  template <class T> T *emit(uint16_t op, size_t extra = 0) {
-    static_assert(sizeof(T) % 8 == 0);
-    size_t bytes = sizeof(T) + ((extra + 7) & ~size_t(7));
-    size_t at = words_.size();
-    words_.resize(at + bytes / 8, 0);
-    T *cmd = reinterpret_cast<T *>(&words_[at]);
+  void grow_words(size_t min_words);
+  template <class T> T *emit_sized(uint16_t op, size_t raw_bytes) {
+    const size_t bytes = (raw_bytes + 7) & ~size_t(7);
+    const size_t nwords = bytes >> 3;
+    const size_t at = words_len_;
+    if (__builtin_expect(at + nwords > words_cap_, 0)) grow_words(at + nwords);
+    uint64_t *dst = words_buf_ + at;
+    __builtin_memset(dst, 0, bytes);
+    words_len_ = at + nwords;
+    T *cmd = reinterpret_cast<T *>(dst);
     cmd->h.op = op;
     cmd->h.size = (uint32_t)bytes;
     last_ = at;
     return cmd;
+  }
+  template <class T> T *emit(uint16_t op, size_t extra = 0) {
+    static_assert(sizeof(T) % 8 == 0);
+    return emit_sized<T>(op, sizeof(T) + extra);
   }
   // Root arguments: a CPU copy of a top-level argument buffer (MSC layout), sent as one record
   // before a draw/dispatch when it changed. Graphics and compute have one each.
@@ -534,9 +620,19 @@ private:
   void flush_root_args(RootState &st, class PipelineState *pso, uint16_t op);
 
   D3D12_COMMAND_LIST_TYPE type_;
-  bool closed_ = false;
-  std::vector<uint64_t> words_; // 8-byte aligned command stream
-  size_t last_ = SIZE_MAX;      // word index of the last record (to merge barriers)
+  bool closed_ = true;
+  bool in_render_pass_ = false;
+  bool list_error_ = false;
+  uint64_t *words_buf_ = nullptr; // 8-byte aligned bump-allocated command stream (64 KB initial)
+  size_t words_len_ = 0;
+  size_t words_cap_ = 0;
+  size_t last_ = SIZE_MAX;        // word index of the last record (to merge barriers)
+  bool has_vp_ = false;
+  uint32_t cur_vp_count_ = 0;
+  float cur_vp_[D3DMTL_MAX_VIEWPORTS][6] = {};
+  bool has_sc_ = false;
+  uint32_t cur_sc_count_ = 0;
+  int32_t cur_sc_[D3DMTL_MAX_VIEWPORTS][4] = {};
   // Resources bound as render / depth targets (OMSetRenderTargets), for D3DMTL_BARRIER_PASS.
   struct BoundTarget {
     d3dmtl_handle resource = 0;
@@ -544,6 +640,8 @@ private:
   };
   BoundTarget bound_targets_[D3DMTL_MAX_RTS + 1] = {};
   uint32_t num_bound_targets_ = 0;
+  d3dmtl_handle rp_end_discards_[D3DMTL_MAX_RTS + 1] = {};
+  uint32_t rp_end_discard_count_ = 0;
   bool targets_known_ = false; // false at the start of a list: a pass of the list before may go on
   d3dmtl_handle cleared_tex_[32] = {};
   uint32_t num_cleared_tex_ = 0;
@@ -631,18 +729,25 @@ public:
   mutable int trace_count = 0;
   d3dmtl_handle handle() const { return handle_; }
   RootSignature *root() const { return root_; }
+  uint64_t desc_fingerprint() const { return desc_fingerprint_; }
+  static uint64_t compute_graphics_fingerprint(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &d,
+                                               const D3D12_SHADER_BYTECODE &as, const D3D12_SHADER_BYTECODE &ms);
+  static uint64_t compute_compute_fingerprint(const D3D12_COMPUTE_PIPELINE_STATE_DESC &d);
+  HRESULT STDMETHODCALLTYPE GetCachedBlob(ID3DBlob **ppBlob) override;
   // The SET_PSO record for this pipeline, including encoder-side raster state.
   void fill(d3dmtl_cmd_set_pso *c) const;
 
 private:
   HRESULT init_compute();
-  RootSignature *embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders);
+  RootSignature *embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders,
+                                         bool *out_mismatch = nullptr);
   D3D12_GRAPHICS_PIPELINE_STATE_DESC desc_ = {};
   D3D12_COMPUTE_PIPELINE_STATE_DESC cdesc_ = {};
   D3D12_SHADER_BYTECODE as_ = {}, ms_ = {};
   bool compute_ = false;
   RootSignature *root_ = nullptr;
   d3dmtl_handle handle_ = 0;
+  uint64_t desc_fingerprint_ = 0;
   uint32_t cull_ = 0, winding_ = 0, fill_ = 0, clip_ = 0;
   bool traced_ = false;
   bool skipped_ = false;
@@ -662,35 +767,44 @@ private:
   std::vector<uint8_t> data_;
 };
 
+struct FenceCore {
+  d3dmtl_handle event = 0;
+  std::atomic<uint32_t> public_wrappers{0};
+#ifdef _WIN32
+  std::mutex wait_lock;
+  std::condition_variable wait_cv;
+  std::multimap<UINT64, std::pair<HANDLE, UINT64>> waits;
+  std::thread waiter;
+  bool stop = false;
+  void drain_reached(UINT64 done);
+  void shutdown_waiters();
+#endif
+  ~FenceCore();
+};
+
 class Fence final
     : public ComObject<DeviceChildBase<Stub_ID3D12Fence1<ID3D12Fence1>>, ID3D12Fence1, ID3D12Fence, ID3D12Pageable,
                        ID3D12DeviceChild, ID3D12Object> {
 public:
-  Fence(Device *device, UINT64 initial) : ComObject(device), initial_(initial) {}
+  Fence(Device *device, UINT64 initial, D3D12_FENCE_FLAGS flags = D3D12_FENCE_FLAG_NONE)
+      : ComObject(device), initial_(initial), flags_(flags) {}
+  Fence(Device *device, std::shared_ptr<FenceCore> core, D3D12_FENCE_FLAGS flags = D3D12_FENCE_FLAG_SHARED);
   ~Fence();
   HRESULT init();
   UINT64 STDMETHODCALLTYPE GetCompletedValue() override;
   HRESULT STDMETHODCALLTYPE SetEventOnCompletion(UINT64 Value, HANDLE hEvent) override;
   HRESULT STDMETHODCALLTYPE Signal(UINT64 Value) override;
-  d3dmtl_handle handle() const { return event_; }
-  D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags() override { return D3D12_FENCE_FLAG_NONE; }
+  d3dmtl_handle handle() const { return core_ ? core_->event : 0; }
+  const std::shared_ptr<FenceCore> &core() const { return core_; }
+  D3D12_FENCE_FLAGS STDMETHODCALLTYPE GetCreationFlags() override { return flags_; }
   // Block until the fence reaches `value` or `timeout_ms` passes (UINT64_MAX = forever).
   bool wait_value(UINT64 value, UINT64 timeout_ms, UINT64 *out_completed = nullptr);
   bool wait(UINT64 value, UINT64 timeout_ms);
 
 private:
-  UINT64 initial_;
-  d3dmtl_handle event_ = 0;
-#ifdef _WIN32
-  // SetEventOnCompletion: one waiter thread per fence serves every pending (value, event) pair,
-  // lowest value first (a thread per call cost a thread creation each time and could pile up).
-  void waiter_loop();
-  std::mutex wait_lock_;
-  std::condition_variable wait_cv_;
-  std::multimap<UINT64, std::pair<HANDLE, UINT64>> waits_; // value -> event, when asked (QPC ticks)
-  std::thread waiter_;
-  bool stop_ = false;
-#endif
+  UINT64 initial_ = 0;
+  D3D12_FENCE_FLAGS flags_ = D3D12_FENCE_FLAG_NONE;
+  std::shared_ptr<FenceCore> core_;
 };
 
 // ID3D12CommandSignature: the argument layout of ExecuteIndirect, resolved against the root
@@ -752,10 +866,11 @@ class PipelineLibrary final
     : public ComObject<DeviceChildBase<Stub_ID3D12DeviceChild<ID3D12PipelineLibrary1>>, ID3D12PipelineLibrary1,
                        ID3D12PipelineLibrary, ID3D12DeviceChild, ID3D12Object> {
 public:
-  explicit PipelineLibrary(Device *device) : ComObject(device) {}
+  PipelineLibrary(Device *device, const void *blob = nullptr, SIZE_T size = 0)
+      : ComObject(device), init_blob_((const uint8_t *)blob, (const uint8_t *)blob + (blob ? size : 0)) {}
   ~PipelineLibrary();
-  HRESULT init() { return S_OK; }
-  static constexpr uint64_t kMagic = 0x3162694c4c4d5844ull; // "DXMLLib1"
+  HRESULT init();
+  static constexpr uint64_t kMagic = 0x3262694c4c4d5844ull; // "DXMLLib2"
   HRESULT STDMETHODCALLTYPE StorePipeline(LPCWSTR pName, ID3D12PipelineState *pPipeline) override;
   HRESULT STDMETHODCALLTYPE LoadGraphicsPipeline(LPCWSTR pName, const D3D12_GRAPHICS_PIPELINE_STATE_DESC *pDesc,
                                                  REFIID riid, void **ppPipelineState) override;
@@ -763,13 +878,18 @@ public:
                                                 REFIID riid, void **ppPipelineState) override;
   HRESULT STDMETHODCALLTYPE LoadPipeline(LPCWSTR pName, const D3D12_PIPELINE_STATE_STREAM_DESC *pDesc, REFIID riid,
                                          void **ppPipelineState) override;
-  SIZE_T STDMETHODCALLTYPE GetSerializedSize() override { return sizeof(kMagic); }
+  SIZE_T STDMETHODCALLTYPE GetSerializedSize() override;
   HRESULT STDMETHODCALLTYPE Serialize(void *pData, SIZE_T DataSizeInBytes) override;
 
 private:
-  HRESULT load(LPCWSTR name, REFIID riid, void **ppv);
+  struct Entry {
+    uint8_t kind = 0; // 1 = graphics/mesh, 2 = compute
+    uint64_t fingerprint = 0;
+    ID3D12PipelineState *pso = nullptr;
+  };
+  std::vector<uint8_t> init_blob_;
   std::mutex lock_;
-  std::unordered_map<std::wstring, ID3D12PipelineState *> pipelines_;
+  std::unordered_map<std::wstring, Entry> entries_;
 };
 
 // Nanoseconds on the CPU clock that GetClockCalibration and timestamp queries share.
@@ -938,14 +1058,33 @@ public:
                                          const D3D12_CPU_DESCRIPTOR_HANDLE *pSrcDescriptorRangeStarts,
                                          const UINT *pSrcDescriptorRangeSizes,
                                          D3D12_DESCRIPTOR_HEAP_TYPE DescriptorHeapsType) override;
-  HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return S_OK; }
+  HRESULT STDMETHODCALLTYPE GetDeviceRemovedReason() override { return removed_reason_.load(std::memory_order_acquire); }
+  void STDMETHODCALLTYPE RemoveDevice() override;
+  uint64_t total_system_memory() const { return total_memory_; }
+  bool experimental_shaders() const { return experimental_shaders_; }
+  void register_fence_core(const std::shared_ptr<FenceCore> &c);
+  void register_swapchain_latency(HANDLE ev, bool add);
+  HRESULT parse_pipeline_stream(const D3D12_PIPELINE_STATE_STREAM_DESC *desc, D3D12_GRAPHICS_PIPELINE_STATE_DESC &g,
+                                D3D12_COMPUTE_PIPELINE_STATE_DESC &c, D3D12_SHADER_BYTECODE &as,
+                                D3D12_SHADER_BYTECODE &ms, bool &compute) const;
+  HRESULT STDMETHODCALLTYPE CreateCommandQueue1(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID CreatorID, REFIID riid,
+                                                void **ppCommandQueue) override;
   void STDMETHODCALLTYPE GetCopyableFootprints(const D3D12_RESOURCE_DESC *pResourceDesc, UINT FirstSubresource,
                                                UINT NumSubresources, UINT64 BaseOffset,
                                                D3D12_PLACED_SUBRESOURCE_FOOTPRINT *pLayouts, UINT *pNumRows,
                                                UINT64 *pRowSizeInBytes, UINT64 *pTotalBytes) override;
+  D3D12_HEAP_PROPERTIES custom_heap_properties(UINT nodeMask, D3D12_HEAP_TYPE heapType) const;
 #if defined(_MSC_VER) || !defined(_WIN32)
+  D3D12_HEAP_PROPERTIES STDMETHODCALLTYPE GetCustomHeapProperties(UINT nodeMask, D3D12_HEAP_TYPE heapType) override {
+    return custom_heap_properties(nodeMask, heapType);
+  }
   LUID STDMETHODCALLTYPE GetAdapterLuid() override { return luid_; }
 #else
+  D3D12_HEAP_PROPERTIES *STDMETHODCALLTYPE GetCustomHeapProperties(D3D12_HEAP_PROPERTIES *RetVal, UINT nodeMask,
+                                                                   D3D12_HEAP_TYPE heapType) override {
+    *RetVal = custom_heap_properties(nodeMask, heapType);
+    return RetVal;
+  }
   LUID *STDMETHODCALLTYPE GetAdapterLuid(LUID *r) override { *r = luid_; return r; }
 #endif
 
@@ -980,6 +1119,9 @@ public:
   D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo1(
       UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC *pResourceDescs,
       D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
+  D3D12_RESOURCE_ALLOCATION_INFO STDMETHODCALLTYPE GetResourceAllocationInfo2(
+      UINT visibleMask, UINT numResourceDescs, const D3D12_RESOURCE_DESC1 *pResourceDescs,
+      D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
 #else
   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo(D3D12_RESOURCE_ALLOCATION_INFO *RetVal,
                                                                               UINT visibleMask, UINT numResourceDescs,
@@ -987,6 +1129,9 @@ public:
   D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo1(
       D3D12_RESOURCE_ALLOCATION_INFO *RetVal, UINT visibleMask, UINT numResourceDescs,
       const D3D12_RESOURCE_DESC *pResourceDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
+  D3D12_RESOURCE_ALLOCATION_INFO *STDMETHODCALLTYPE GetResourceAllocationInfo2(
+      D3D12_RESOURCE_ALLOCATION_INFO *RetVal, UINT visibleMask, UINT numResourceDescs,
+      const D3D12_RESOURCE_DESC1 *pResourceDescs, D3D12_RESOURCE_ALLOCATION_INFO1 *pResourceAllocationInfo1) override;
 #endif
   HRESULT STDMETHODCALLTYPE CreateCommandList1(UINT nodeMask, D3D12_COMMAND_LIST_TYPE type, D3D12_COMMAND_LIST_FLAGS flags,
                                                REFIID riid, void **ppCommandList) override;
@@ -1014,7 +1159,7 @@ public:
   HRESULT STDMETHODCALLTYPE OpenSharedHandle(HANDLE NTHandle, REFIID riid, void **ppvObj) override;
   HRESULT STDMETHODCALLTYPE OpenSharedHandleByName(LPCWSTR Name, DWORD Access, HANDLE *pNTHandle) override;
   D3D12_RESOURCE_ALLOCATION_INFO allocation_info(UINT n, const D3D12_RESOURCE_DESC *descs,
-                                                 D3D12_RESOURCE_ALLOCATION_INFO1 *each);
+                                                 D3D12_RESOURCE_ALLOCATION_INFO1 *each, bool castable = false);
 
 private:
   d3dmtl_handle handle_ = 0;
@@ -1022,6 +1167,13 @@ private:
   LUID luid_ = {};
   uint32_t argument_buffers_tier_ = 0;
   bool caps_sparse_ = false, caps_rt_ = false, caps_denoiser_ = false;
+  bool experimental_shaders_ = false;
+  std::atomic<HRESULT> removed_reason_{S_OK};
+  uint64_t total_memory_ = 64ull << 30;
+  std::mutex fences_lock_;
+  std::vector<std::weak_ptr<FenceCore>> fences_;
+  std::mutex swapchain_lat_lock_;
+  std::vector<HANDLE> swapchain_latency_events_;
 };
 
 // Geometry of a bottom-level build, reduced to the ABI's layout (empty for a top-level input).

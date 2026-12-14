@@ -131,12 +131,13 @@ bool reports_nvidia() { // read at each lookup of the two functions (rare), not 
 LONG WINAPI filtered_kmt_enum2(KmtEnumAdapters2 *e) {
   LONG r = g_real_kmt_enum2 ? g_real_kmt_enum2(e) : (LONG)0xC0000002; // STATUS_NOT_IMPLEMENTED
   if (r >= 0 && e && e->pAdapters && e->NumAdapters) {
+    const LUID our_luid = d3d12mtl::primary_adapter_luid();
     bool have = false;
     for (ULONG i = 0; i < e->NumAdapters; i++)
-      have |= e->pAdapters[i].AdapterLuid.LowPart == kOurLuid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == kOurLuid.HighPart;
-    if (!have) e->pAdapters[0].AdapterLuid = kOurLuid;
+      have |= e->pAdapters[i].AdapterLuid.LowPart == our_luid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == our_luid.HighPart;
+    if (!have) e->pAdapters[0].AdapterLuid = our_luid;
     for (ULONG i = 0; i < e->NumAdapters; i++)
-      if (e->pAdapters[i].AdapterLuid.LowPart == kOurLuid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == kOurLuid.HighPart)
+      if (e->pAdapters[i].AdapterLuid.LowPart == our_luid.LowPart && e->pAdapters[i].AdapterLuid.HighPart == our_luid.HighPart)
         InterlockedExchange(&g_kmt_ours, (LONG)e->pAdapters[i].hAdapter);
     static LONG logged;
     if (!InterlockedExchange(&logged, 1)) ngx_log("d3d12mtl: Streamline: D3DKMT adapter given our LUID (hardware scheduling reported on)");
@@ -260,6 +261,16 @@ inline void ngx_trust_patch(bool all_modules) {
   char v[4];
   if (GetEnvironmentVariableA("D3D12MTL_DLSS", v, sizeof(v)) && v[0] == '0') return;
   if (!GetEnvironmentVariableA("D3D12MTL_NGX_SIGNED_FILE", v, sizeof(v))) return; // only when the Steam tool put our core in (DLSS-only games)
+  // Pin dxgi.dll in memory before installing IAT hooks or LdrRegisterDllNotification:
+  // apps/launchers (e.g. Rockstar Games Launcher) that LoadLibrary+FreeLibrary dxgi.dll
+  // while probing graphics APIs would otherwise unmap our hook targets & callback.
+  static bool pinned = false;
+  if (!pinned) {
+    HMODULE self = nullptr;
+    if (GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                           reinterpret_cast<LPCWSTR>(&ngx_trust_patch), &self))
+      pinned = true;
+  }
   static int n;
   if (!all_modules) {
     n += patch_module(GetModuleHandleW(nullptr));

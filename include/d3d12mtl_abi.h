@@ -65,6 +65,8 @@ enum d3dmtl_call_code {
   D3DMTL_CALL_UPDATE_TILE_MAPPINGS, /* struct d3dmtl_tile_mapping_update + ops: UpdateTileMappings on a placement-sparse resource */
   D3DMTL_CALL_COPY_TILE_MAPPINGS,   /* struct d3dmtl_tile_mapping_copy + ops: CopyTileMappings */
   D3DMTL_CALL_RT_PREBUILD_INFO,     /* struct d3dmtl_rt_prebuild_info: GetRaytracingAccelerationStructurePrebuildInfo */
+  D3DMTL_CALL_TEXTURE_WRITE_SUBRESOURCE, /* struct d3dmtl_texture_subresource_io: WriteToSubresource */
+  D3DMTL_CALL_TEXTURE_READ_SUBRESOURCE,  /* struct d3dmtl_texture_subresource_io: ReadFromSubresource */
   D3DMTL_CALL_COUNT
 };
 
@@ -182,6 +184,18 @@ struct d3dmtl_texture_create {
   uint32_t pad2;
   /* out, sparse textures: tile size in texels for 64 KiB pages, first mip of the tail, tail size in bytes */
   uint32_t sparse_tile_w, sparse_tile_h, sparse_tile_d, first_mip_in_tail, tail_size_bytes, pad3;
+};
+
+/* CPU texture subresource transfer (ID3D12Resource::WriteToSubresource / ReadFromSubresource / Map). */
+struct d3dmtl_texture_subresource_io {
+  d3dmtl_handle device;
+  d3dmtl_handle texture;
+  uint32_t level, slice;
+  uint32_t x, y, z;
+  uint32_t w, h, d;
+  uint32_t row_pitch, depth_pitch;
+  uint32_t block_size, block_bytes; /* 1 or 4 (BCn); bytes per texel or per 4x4 block */
+  uint64_t data_ptr;
 };
 
 /* ---- tiled resources: Metal placement sparse mappings ---- */
@@ -309,7 +323,7 @@ struct d3dmtl_rootsig_create {
 /* ---- pipelines ---- */
 #define D3DMTL_MAX_RTS 8
 #define D3DMTL_MAX_INPUT_ELEMENTS 32
-#define D3DMTL_MAX_VERTEX_BUFFERS 16
+#define D3DMTL_MAX_VERTEX_BUFFERS 32
 
 /* Blend state of one render target, D3D12_BLEND / D3D12_BLEND_OP values. */
 struct d3dmtl_blend_rt {

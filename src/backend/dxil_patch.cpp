@@ -1157,6 +1157,153 @@ static int rewrite_const_div(std::string &ir, std::string &) {
   return n;
 }
 
+// ---- Phase 2 Upgrade 3: Safe single-pass DXIL IR optimizations before MSC ----
+// 1) Bit-exact IEEE-754 power-of-2 float `fdiv` -> `fmul` reciprocal (zero precision loss).
+// 2) `fast` / `arcp` float `fdiv` by finite normal non-zero constant -> `fmul` reciprocal.
+// 3) Bit-exact power-of-2 `udiv` -> `lshr` and `urem` -> `and` on `i32`.
+static bool parse_llvm_float_const(const std::string &tok, float *out) {
+  if (tok.empty()) return false;
+  if (tok[0] == '%' || tok[0] == '@' || tok == "undef" || tok == "poison" || tok == "null") return false;
+  char *end = nullptr;
+  double d = 0.0;
+  if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
+    if (tok.size() != 18) return false; // LLVM double hex literal is always 0x + 16 hex digits
+    uint64_t bits = strtoull(tok.c_str() + 2, &end, 16);
+    if (!end || *end != '\0') return false;
+    memcpy(&d, &bits, 8);
+  } else {
+    d = strtod(tok.c_str(), &end);
+    if (!end || *end != '\0') return false;
+  }
+  if (!std::isfinite(d) || d == 0.0) return false;
+  float f = (float)d;
+  if (!std::isfinite(f) || f == 0.0f) return false;
+  *out = f;
+  return true;
+}
+
+static bool parse_u32_pow2(const std::string &tok, uint32_t *out_val, uint32_t *out_shift) {
+  if (tok.empty() || tok[0] < '1' || tok[0] > '9') return false;
+  char *end = nullptr;
+  unsigned long long v = strtoull(tok.c_str(), &end, 10);
+  if (!end || *end != '\0') return false;
+  if (v < 2ull || v > (1ull << 30)) return false;
+  uint32_t u = (uint32_t)v;
+  if ((u & (u - 1u)) != 0u) return false;
+  *out_val = u;
+  *out_shift = (uint32_t)__builtin_ctz(u);
+  return true;
+}
+
+static int rewrite_dxil_opt(std::string &ir) {
+  int total = 0;
+  std::string out;
+  out.reserve(ir.size() + 256);
+  size_t pos = 0;
+  while (pos < ir.size()) {
+    size_t nl = ir.find('\n', pos);
+    const size_t line_end = (nl == std::string::npos) ? ir.size() : nl;
+    const std::string line = ir.substr(pos, line_end - pos);
+    std::string rewritten;
+    bool changed = false;
+
+    const size_t eq = line.find(" = ");
+    if (eq != std::string::npos && eq > 0 && line[0] == ' ') {
+      const size_t op_start = eq + 3;
+      const size_t semi = line.find(';', op_start);
+      const size_t code_end = (semi == std::string::npos) ? line.size() : semi;
+      const std::string tail_comment = (semi == std::string::npos) ? std::string() : line.substr(semi);
+      std::string code = line.substr(op_start, code_end - op_start);
+      while (!code.empty() && (code.back() == ' ' || code.back() == '\t' || code.back() == '\r')) code.pop_back();
+
+      // Separate trailing LLVM metadata (e.g. `, !dbg !123`)
+      std::string md_suffix;
+      size_t md_pos = code.find(", !");
+      if (md_pos != std::string::npos) {
+        md_suffix = code.substr(md_pos);
+        code.resize(md_pos);
+      }
+
+      if (code.rfind("fdiv ", 0) == 0) {
+        const size_t ty_pos = code.find(" float ", 4);
+        if (ty_pos != std::string::npos) {
+          const std::string flags = (ty_pos > 5) ? code.substr(5, ty_pos - 5) : std::string();
+          const bool fast_ok = (flags.find("fast") != std::string::npos) || (flags.find("arcp") != std::string::npos);
+          const size_t ops_start = ty_pos + 7;
+          const size_t comma = code.find(", ", ops_start);
+          if (comma != std::string::npos && code.find(',', comma + 1) == std::string::npos) {
+            const std::string lhs = code.substr(ops_start, comma - ops_start);
+            const std::string rhs = code.substr(comma + 2);
+            float c = 0.0f;
+            if (parse_llvm_float_const(rhs, &c)) {
+              const float ac = fabsf(c);
+              if (ac >= 1e-30f && ac <= 1e30f) {
+                uint32_t cu = 0;
+                memcpy(&cu, &c, 4);
+                const uint32_t cexp = cu & 0x7F800000u;
+                const bool is_pow2 = ((cu & 0x007FFFFFu) == 0u) && cexp != 0u && cexp != 0x7F800000u;
+                if (is_pow2 || fast_ok) {
+                  const float r = 1.0f / c;
+                  uint32_t ru = 0;
+                  memcpy(&ru, &r, 4);
+                  const uint32_t rexp = ru & 0x7F800000u;
+                  if (std::isfinite(r) && r != 0.0f && rexp != 0u && rexp != 0x7F800000u) {
+                    const double rd = (double)r;
+                    uint64_t rbits = 0;
+                    memcpy(&rbits, &rd, 8);
+                    char hex[24];
+                    snprintf(hex, sizeof(hex), "0x%016llX", (unsigned long long)rbits);
+                    rewritten = line.substr(0, op_start) + "fmul " + code.substr(5, comma + 2 - 5) + hex + md_suffix + tail_comment;
+                    changed = true;
+                  }
+                }
+              }
+            }
+          }
+        }
+      } else if (code.rfind("udiv ", 0) == 0 || code.rfind("urem ", 0) == 0) {
+        const bool is_udiv = (code[1] == 'd');
+        const size_t ty_pos = code.find(" i32 ", 4);
+        if (ty_pos != std::string::npos) {
+          const size_t ops_start = ty_pos + 5;
+          const size_t comma = code.find(", ", ops_start);
+          if (comma != std::string::npos && code.find(',', comma + 1) == std::string::npos) {
+            const std::string rhs = code.substr(comma + 2);
+            uint32_t cval = 0, shift = 0;
+            if (parse_u32_pow2(rhs, &cval, &shift)) {
+              const char *new_op = is_udiv ? "lshr " : "and ";
+              const uint32_t new_imm = is_udiv ? shift : (cval - 1u);
+              rewritten = line.substr(0, op_start) + new_op + code.substr(5, comma + 2 - 5) +
+                          std::to_string(new_imm) + md_suffix + tail_comment;
+              changed = true;
+            }
+          }
+        }
+      }
+    }
+
+    if (changed) {
+      out.append(rewritten);
+      total++;
+    } else {
+      out.append(line);
+    }
+    if (nl != std::string::npos) {
+      out.push_back('\n');
+      pos = nl + 1;
+    } else {
+      break;
+    }
+  }
+  if (total > 0) ir.swap(out);
+  return total;
+}
+
+bool dxil_opt_enabled() {
+  static const bool on = !(getenv("D3D12MTL_DXIL_OPT") && *getenv("D3D12MTL_DXIL_OPT") == '0') && dxc().library;
+  return on;
+}
+
 bool const_div_fix() {
   static const bool on = !(getenv("D3D12MTL_FIX_CONST_DIV") && *getenv("D3D12MTL_FIX_CONST_DIV") == '0') && dxc().library;
   return on;
@@ -1164,6 +1311,46 @@ bool const_div_fix() {
 
 bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
   return transform(code, size, out, replaced, err, rewrite_const_div, "D3D12MTL_DUMP_CDIV_IR");
+}
+
+bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt, bool do_cdiv,
+                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err) {
+  if (opt_replaced) *opt_replaced = 0;
+  if (cdiv_replaced) *cdiv_replaced = 0;
+  if (!do_opt && !do_cdiv) return true;
+  if (!do_opt) {
+    int r = 0;
+    bool ok = dxil_fix_const_div(code, size, out, &r, err);
+    if (cdiv_replaced) *cdiv_replaced = r;
+    return ok;
+  }
+  static thread_local bool tl_do_cdiv = false;
+  static thread_local int tl_opt_n = 0;
+  static thread_local int tl_cdiv_n = 0;
+  tl_do_cdiv = do_cdiv;
+  tl_opt_n = 0;
+  tl_cdiv_n = 0;
+  auto combined = [](std::string &ir, std::string &e) -> int {
+    tl_opt_n = rewrite_dxil_opt(ir);
+    tl_cdiv_n = tl_do_cdiv ? rewrite_const_div(ir, e) : 0;
+    if (tl_cdiv_n < 0) return -1;
+    return tl_opt_n + tl_cdiv_n;
+  };
+  int total = 0;
+  bool ok = transform(code, size, out, &total, err, combined, "D3D12MTL_DUMP_CDIV_IR");
+  if (!ok && do_cdiv) {
+    // Safety fallback: if an unexpected IR pattern fails assembly with opt, retry MUL-03 const-div alone.
+    std::string fallback_err;
+    int r = 0;
+    if (dxil_fix_const_div(code, size, out, &r, fallback_err)) {
+      if (opt_replaced) *opt_replaced = 0;
+      if (cdiv_replaced) *cdiv_replaced = r;
+      return true;
+    }
+  }
+  if (opt_replaced) *opt_replaced = tl_opt_n;
+  if (cdiv_replaced) *cdiv_replaced = tl_cdiv_n;
+  return ok;
 }
 
 // ---- Pass-through triangle geometry shader collapse ----
@@ -3551,6 +3738,11 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
   release(text);
   release(src);
   return ok;
+}
+
+bool dxil_transform_ir(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
+                       int (*rw)(std::string &, std::string &), const char *dump_env) {
+  return transform(code, size, out, replaced, err, rw, dump_env);
 }
 
 // D3D12MTL_ATOMIC64_EMU=1 (default off).

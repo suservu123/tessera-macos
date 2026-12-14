@@ -35,6 +35,8 @@
 #include <unordered_set>
 #include <utility>
 #include <vector>
+#include <sys/sysctl.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace tessera_post_internal {
@@ -1473,6 +1475,199 @@ void tessera_post_hud_tick_simple(const char *api_label, const char *backend_lab
   TesseraPostStats empty{};
   const uint32_t hdr_mode = (cs == TESSERA_CS_HDR10_PQ) ? 2u : (cs == TESSERA_CS_SCRGB_LINEAR) ? 1u : 0u;
   h->update(empty, false, false, false, 0, true, hdr_mode, 1.0f);
+}
+
+static bool tessera_str_contains_ci(const std::string &haystack, const char *needle) {
+  if (!needle || !needle[0]) return false;
+  const size_t nlen = strlen(needle);
+  if (haystack.size() < nlen) return false;
+  for (size_t i = 0; i + nlen <= haystack.size(); i++) {
+    size_t j = 0;
+    for (; j < nlen; j++) {
+      unsigned char a = (unsigned char)haystack[i + j];
+      unsigned char b = (unsigned char)needle[j];
+      if (a >= 'A' && a <= 'Z') a = (unsigned char)(a - 'A' + 'a');
+      if (b >= 'A' && b <= 'Z') b = (unsigned char)(b - 'A' + 'a');
+      if (a != b) break;
+    }
+    if (j == nlen) return true;
+  }
+  return false;
+}
+
+static bool tessera_is_launcher_cmdline(const std::string &cmdline) {
+  static const char *const kHelpers[] = {
+      "socialclubhelper.exe", "rockstarservice.exe", "rockstarsteamhelper.exe",
+      "epicwebhelper.exe",    "epicgameslauncher.exe", "eadesktop.exe",
+      "ealauncher.exe",       "eabackgroundservice.exe", "ubisoftconnect.exe",
+      "upc.exe",              "steamwebhelper.exe",  "cefsubprocess.exe",
+      "qtwebengineprocess.exe", "redlauncher.exe",   "redprelauncher.exe",
+      "battle.net.exe",       "\\launcher.exe",      "/launcher.exe",
+  };
+  for (const char *h : kHelpers) {
+    if (tessera_str_contains_ci(cmdline, h)) return true;
+  }
+  return false;
+}
+
+static bool tessera_is_wine_infra_cmdline(const std::string &cmdline) {
+  static const char *const kInfra[] = {
+      "wineboot.exe",    "services.exe",   "winedevice.exe",         "plugplay.exe",
+      "svchost.exe",     "rpcss.exe",      "explorer.exe",           "conhost.exe",
+      "tabtip.exe",      "steam.exe",      "crashpad_handler.exe",   "rockstarerrorhandler.exe",
+      "playrdr2.exe",    "playgtav.exe",   "launcherpatcher.exe",    "start.exe",
+      "rundll32.exe",    "msiexec.exe",    "reg.exe",                "regedit.exe",
+      "cmd.exe",         "powershell.exe", "wscript.exe",
+  };
+  for (const char *s : kInfra) {
+    if (tessera_str_contains_ci(cmdline, s)) return true;
+  }
+  return false;
+}
+
+static std::string tessera_read_pid_cmdline(pid_t pid) {
+  if (pid <= 0) return {};
+  int mib[3] = {CTL_KERN, KERN_PROCARGS2, pid};
+  size_t sz = 0;
+  if (sysctl(mib, 3, nullptr, &sz, nullptr, 0) != 0 || sz < sizeof(int) + 2) return {};
+  if (sz > 16384) sz = 16384;
+  std::string buf(sz, '\0');
+  if (sysctl(mib, 3, buf.data(), &sz, nullptr, 0) != 0 || sz < sizeof(int) + 2) return {};
+  std::string out;
+  out.reserve(std::min<size_t>(sz, 1024));
+  for (size_t i = sizeof(int); i < sz && out.size() < 1024; i++) {
+    char c = buf[i];
+    out.push_back(c == '\0' ? ' ' : c);
+  }
+  return out;
+}
+
+void tessera_bg_helper_pace(void *ca_metal_layer) {
+  static const double target_fps = [] {
+    const char *e = getenv("TESSERA_BG_HELPER_FPS");
+    if (!e || !e[0]) return 4.0;
+    double v = atof(e);
+    return v > 0.0 ? std::clamp(v, 0.5, 60.0) : 0.0;
+  }();
+  if (target_fps <= 0.0) return;
+
+  static const std::string self_cmdline = [] {
+    std::string s;
+    @autoreleasepool {
+      NSArray<NSString *> *args = [NSProcessInfo processInfo].arguments;
+      for (NSString *a in args) {
+        if (!s.empty()) s.push_back(' ');
+        const char *u = a.UTF8String;
+        if (u) s.append(u);
+      }
+    }
+    return s;
+  }();
+  static const bool is_helper = tessera_is_launcher_cmdline(self_cmdline);
+  if (!is_helper) return;
+
+  static std::atomic<bool> should_throttle{false};
+  static std::atomic<bool> probe_inflight{false};
+  static std::atomic<uint64_t> last_probe_ns{0};
+  static std::atomic<bool> logged_once{false};
+
+  const uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  const uint64_t prev_probe = last_probe_ns.load(std::memory_order_relaxed);
+  if (prev_probe == 0 || now_ns - prev_probe >= 500000000ULL) {
+    if (!probe_inflight.exchange(true, std::memory_order_acq_rel)) {
+      last_probe_ns.store(now_ns, std::memory_order_relaxed);
+      __weak CAMetalLayer *weak_layer = (__bridge CAMetalLayer *)ca_metal_layer;
+      dispatch_async(dispatch_get_main_queue(), ^{
+        bool throttle = false;
+        @autoreleasepool {
+          const pid_t my_pid = getpid();
+          // Only throttle launcher helpers once a real Wine game process is actually running;
+          // throttling during launcher boot/auth (when Steam or another app is frontmost, or
+          // on offscreen CEF surfaces) slows Rockstar/Epic/EA startup handoff by 20-30+ s.
+          bool game_running = false;
+          NSArray<NSRunningApplication *> *apps = [NSWorkspace sharedWorkspace].runningApplications;
+          for (NSRunningApplication *app in apps) {
+            const pid_t pid = app.processIdentifier;
+            if (pid <= 0 || pid == my_pid) continue;
+            NSString *loc = app.localizedName;
+            NSString *exe = app.executableURL.path;
+            const bool is_wine =
+                (loc && [loc caseInsensitiveCompare:@"Wine"] == NSOrderedSame) ||
+                (exe && exe.UTF8String && tessera_str_contains_ci(exe.UTF8String, "wine"));
+            if (!is_wine) continue;
+            std::string cmd = tessera_read_pid_cmdline(pid);
+            if (!cmd.empty() && tessera_str_contains_ci(cmd, ".exe") &&
+                !tessera_is_launcher_cmdline(cmd) && !tessera_is_wine_infra_cmdline(cmd)) {
+              game_running = true;
+              break;
+            }
+          }
+
+          if (game_running) {
+            NSRunningApplication *front = [NSWorkspace sharedWorkspace].frontmostApplication;
+            const pid_t front_pid = front ? front.processIdentifier : 0;
+            bool front_is_launcher = (front_pid == my_pid);
+            if (!front_is_launcher && front_pid > 0) {
+              std::string fcmd = tessera_read_pid_cmdline(front_pid);
+              front_is_launcher = tessera_is_launcher_cmdline(fcmd);
+            }
+
+            bool win_visible = true;
+            CAMetalLayer *layer = weak_layer;
+            if (layer) {
+              CALayer *cur = layer;
+              for (int depth = 0; cur && depth < 16; depth++) {
+                id del = cur.delegate;
+                if ([del isKindOfClass:[NSView class]]) {
+                  NSWindow *win = ((NSView *)del).window;
+                  if (win) {
+                    win_visible = win.isVisible && ((win.occlusionState & NSWindowOcclusionStateVisible) != 0);
+                  }
+                  break;
+                }
+                cur = cur.superlayer;
+              }
+            }
+            throttle = (!win_visible) || (!front_is_launcher);
+          }
+        }
+        should_throttle.store(throttle, std::memory_order_release);
+        if (throttle && !logged_once.exchange(true, std::memory_order_relaxed)) {
+          fprintf(stderr, "[tessera-post] throttling background launcher helper to %.1f FPS (pid=%d)\n",
+                  target_fps, (int)getpid());
+        }
+        probe_inflight.store(false, std::memory_order_release);
+      });
+    }
+  }
+
+  static std::mutex &pace_lock = *new std::mutex;
+  static uint64_t last_present_ns = 0;
+
+  if (!should_throttle.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> g(pace_lock);
+    last_present_ns = 0;
+    return;
+  }
+
+  const uint64_t min_interval_ns = (uint64_t)(1e9 / target_fps);
+  uint64_t sleep_ns = 0;
+  {
+    std::lock_guard<std::mutex> g(pace_lock);
+    if (last_present_ns != 0 && now_ns >= last_present_ns && now_ns - last_present_ns < min_interval_ns) {
+      sleep_ns = min_interval_ns - (now_ns - last_present_ns);
+    } else {
+      last_present_ns = now_ns;
+    }
+  }
+  if (sleep_ns > 0) {
+    struct timespec ts;
+    ts.tv_sec = (time_t)(sleep_ns / 1000000000ULL);
+    ts.tv_nsec = (long)(sleep_ns % 1000000000ULL);
+    nanosleep(&ts, nullptr);
+    std::lock_guard<std::mutex> g(pace_lock);
+    last_present_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+  }
 }
 
 void tessera_post_get_stats(const TesseraPost *P, TesseraPostStats *out_stats) {
