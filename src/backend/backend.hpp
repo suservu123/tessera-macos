@@ -192,6 +192,7 @@ struct Device {
   std::vector<id<MTLAllocation>> residency_adds;
   std::vector<id<MTLAllocation>> residency_removes;
   std::atomic<bool> residency_dirty{false};
+  std::atomic<bool> residency_pinned{false};
   std::atomic<bool> uses_tbo_offset{false};
   struct PreTboView {
     id<MTLBuffer> buf;
@@ -214,6 +215,7 @@ struct Device {
   std::thread heartbeat_thread;
   dispatch_source_t mem_pressure_src = nil;
   void start_residency_heartbeat();
+  void unpin_residency();
   void stop_residency_heartbeat();
   ~Device();
 

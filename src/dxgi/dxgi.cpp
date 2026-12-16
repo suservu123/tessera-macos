@@ -268,8 +268,12 @@ public:
     if (group == DXGI_MEMORY_SEGMENT_GROUP_LOCAL) {
       d3dmtl_device_create now = {};
       auto fn = d3d12_proc<PFN_d3d12mtl_adapter_info>("d3d12mtl_adapter_info");
+      const bool has_now = fn && SUCCEEDED(fn(&now));
+      const uint64_t total_ram = has_now && now.total_memory ? now.total_memory : info_.total_memory;
       const DxgiAdapterIdentity id = query_dxgi_adapter_identity(info_.name);
-      double factor = 0.70;
+      double factor = (total_ram && total_ram <= (17ull << 30)) ? 0.52
+                    : (total_ram && total_ram <= (26ull << 30)) ? 0.62
+                                                               : 0.70;
       char fv[32];
       if (GetEnvironmentVariableA("D3D12MTL_BUDGET_FACTOR", fv, sizeof(fv)) ||
           GetEnvironmentVariableA("MULLION_BUDGET_FACTOR", fv, sizeof(fv))) {
@@ -279,7 +283,7 @@ public:
       uint64_t scaled_ws = (uint64_t)((double)info_.recommended_working_set * factor);
       uint64_t b = std::max<uint64_t>(scaled_ws, budget());
       if (id.max_device_memory_mb) b = std::min<uint64_t>(b, id.max_device_memory_mb << 20);
-      if (fn && SUCCEEDED(fn(&now))) {
+      if (has_now) {
         info->CurrentUsage = now.current_allocated;
         char v[8];
         const uint64_t pct = GetEnvironmentVariableA("D3D12MTL_RAM_PERCENT", v, sizeof(v)) ? strtoull(v, nullptr, 10) : 0;

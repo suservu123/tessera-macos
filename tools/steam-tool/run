@@ -1096,6 +1096,7 @@ with open(sys.argv[1], "rb") as f:
             osascript -e "display alert \"Tessera-macos\" message \"The Steam launcher is missing from $R/steamplay. Run Install Tessera.command again.\"" >/dev/null 2>&1 &
             exit 127
         fi
+        export PROTIUM_NO_BG_PYTHON=${PROTIUM_NO_BG_PYTHON:-1}
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$LAUNCH" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
@@ -1110,14 +1111,15 @@ with open(sys.argv[1], "rb") as f:
         fi
         # Steam's "Stop" kills this script; a game that quits by itself ends up here
         cleanup
-        # M5: asynchronous shader/PSO cache LRU trim after game exit (0 launch overhead).
-        if [ "${D3D12METAL_CACHE_MAX_GB:-4}" != 0 ]; then
-            if [ -x "$TESSERA_TOOLS" ]; then
-                "$TESSERA_TOOLS" cache-gc --max-gb "${D3D12METAL_CACHE_MAX_GB:-4}" --quiet >/dev/null 2>&1 &
-            else
-                gc_script="$SCRIPT_DIR/cache_gc.py"
-                [ -f "$gc_script" ] || gc_script="$HOME/dx12-metal/tools/cache_gc.py"
-                [ -f "$gc_script" ] && "$PY" -I "$gc_script" --max-gb "${D3D12METAL_CACHE_MAX_GB:-4}" --quiet >/dev/null 2>&1 &
+        # M5: asynchronous shader/PSO cache LRU trim after game exit (throttled to once per 24h, native only).
+        if [ "${D3D12METAL_CACHE_MAX_GB:-4}" != 0 ] && [ -x "$TESSERA_TOOLS" ]; then
+            gc_stamp="$HOME/Library/Caches/d3d12mtl/.gc_stamp"
+            gc_now=$(date +%s)
+            gc_prev=$(cat "$gc_stamp" 2>/dev/null || echo 0)
+            if [ $((gc_now - gc_prev)) -ge 86400 ]; then
+                mkdir -p "$HOME/Library/Caches/d3d12mtl" 2>/dev/null
+                echo "$gc_now" > "$gc_stamp" 2>/dev/null || true
+                ("$TESSERA_TOOLS" cache-gc --max-gb "${D3D12METAL_CACHE_MAX_GB:-4}" --quiet </dev/null >/dev/null 2>&1 &)
             fi
         fi
         { echo "=== $(date '+%F %T') game exited ($status); wineserver of $compat/pfx stopped"; } >> "$R/logs/steam-tool.log" 2>/dev/null

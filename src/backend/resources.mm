@@ -194,13 +194,28 @@ void view_pool_release(d3dmtl_handle h) {
 }
 
 static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
+  if (!d || !d->mtl) return false;
   static const int cap_pct = [] {
     if (const char *e = getenv("D3D12MTL_VRAM_CAP_PCT")) return std::clamp(atoi(e), 0, 100);
     if (@available(macOS 27.0, *)) return 0;
     return 95;
   }();
-  if (cap_pct <= 0 || !d || !d->mtl) return false;
-  const uint64_t limit = (uint64_t)d->mtl.recommendedMaxWorkingSetSize * (uint64_t)cap_pct / 100ull;
+  const uint64_t rec = (uint64_t)d->mtl.recommendedMaxWorkingSetSize;
+  const uint64_t cur = (uint64_t)d->mtl.currentAllocatedSize;
+  const bool under_pressure = d->mem_pressure.load(std::memory_order_acquire) >= 1u;
+  if (under_pressure || (rec && cur + add_bytes > (rec * 70ull / 100ull))) {
+    static std::atomic<double> last_trim{0.0};
+    const double now = CACurrentMediaTime();
+    double prev = last_trim.load(std::memory_order_relaxed);
+    if (now - prev >= 0.25 && last_trim.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {
+      if (under_pressure) d->unpin_residency();
+      reap_graves(d);
+      d->trim_zero_buf(true);
+      evict_mem_lib_cache_pressure();
+    }
+  }
+  if (cap_pct <= 0) return false;
+  const uint64_t limit = rec * (uint64_t)cap_pct / 100ull;
   if (!limit) return false;
   if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
 

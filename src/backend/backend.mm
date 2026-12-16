@@ -12263,8 +12263,16 @@ void d3d12mtl::backend::Device::flush_pso_archive(bool force) {
   flush_pso_archive_state(pso_archive_state, force);
 }
 
+void d3d12mtl::backend::Device::unpin_residency() {
+  if (!residency_pinned.exchange(false, std::memory_order_acq_rel)) return;
+  if (!residency) return;
+  @autoreleasepool {
+    std::lock_guard<std::mutex> cg(residency_commit_lock);
+    [residency endResidency];
+  }
+}
+
 void d3d12mtl::backend::Device::start_residency_heartbeat() {
-  if (const char *e = getenv("D3D12MTL_RESIDENCY_HEARTBEAT"); e && e[0] == '0') return;
   last_submit_time.store(CACurrentMediaTime(), std::memory_order_release);
   dispatch_source_t src = dispatch_source_create(
       DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
@@ -12278,6 +12286,8 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
       uint32_t lvl = (f & DISPATCH_MEMORYPRESSURE_CRITICAL) ? 2u : (f & DISPATCH_MEMORYPRESSURE_WARN) ? 1u : 0u;
       self->mem_pressure.store(lvl, std::memory_order_release);
       if (lvl >= 1u) {
+        self->unpin_residency();
+        reap_graves(self);
         self->trim_zero_buf(true);
         {
           std::lock_guard<std::mutex> lg(g_live_queues_lock);
@@ -12288,13 +12298,19 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
           }
         }
         evict_mem_lib_cache_pressure();
-        reclaim_pso_memory(false);
+        reclaim_pso_memory(lvl >= 2u);
       }
     });
     dispatch_resume(src);
   }
+  uint64_t phys_mem = 0;
+  size_t phys_sz = sizeof(phys_mem);
+  if (sysctlbyname("hw.memsize", &phys_mem, &phys_sz, nullptr, 0) != 0 || !phys_mem) phys_mem = 16ull << 30;
+  const char *hb_env = getenv("D3D12MTL_RESIDENCY_HEARTBEAT");
+  const bool pin_allowed = hb_env ? (hb_env[0] != '0') : (phys_mem > (24ull << 30));
+  if (!pin_allowed) return;
   heartbeat_stop.store(false, std::memory_order_release);
-  heartbeat_thread = std::thread([this] {
+  heartbeat_thread = std::thread([this, phys_mem] {
     pthread_setname_np("tessera.residency_hb");
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     std::unique_lock<std::mutex> lk(heartbeat_lock);
@@ -12305,11 +12321,19 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
       lk.unlock();
       const double now = CACurrentMediaTime();
       const double idle = now - last_submit_time.load(std::memory_order_acquire);
-      if (idle >= 1.0 && idle <= 180.0 && mem_pressure.load(std::memory_order_acquire) < 2u && residency) {
-        @autoreleasepool {
-          std::lock_guard<std::mutex> cg(residency_commit_lock);
-          [residency requestResidency];
+      const bool safe = idle >= 1.0 && idle <= 60.0 &&
+                        mem_pressure.load(std::memory_order_acquire) == 0u &&
+                        residency != nil && mtl != nil &&
+                        (uint64_t)mtl.currentAllocatedSize < phys_mem / 3ull;
+      if (safe) {
+        if (!residency_pinned.exchange(true, std::memory_order_acq_rel)) {
+          @autoreleasepool {
+            std::lock_guard<std::mutex> cg(residency_commit_lock);
+            [residency requestResidency];
+          }
         }
+      } else {
+        unpin_residency();
       }
       lk.lock();
     }
@@ -12327,6 +12351,7 @@ void d3d12mtl::backend::Device::stop_residency_heartbeat() {
   }
   heartbeat_cv.notify_all();
   if (heartbeat_thread.joinable()) heartbeat_thread.join();
+  unpin_residency();
 }
 
 void d3d12mtl::backend::demote_pcore_overrides() {

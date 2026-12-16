@@ -114,8 +114,8 @@ configure_ue_engine_ini() {
         fi
     fi
     if [ "${ue_mem:-0}" -le 17179869184 ]; then
-        kvs="$kvs r.Streaming.PoolSize=2500"
-        [ "$ue5" = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=2048"
+        kvs="$kvs r.Streaming.PoolSize=1800"
+        [ "$ue5" = 1 ] && kvs="$kvs r.Shadow.Virtual.MaxPhysicalPages=1024 r.VT.PoolSizeScale=0.5 r.Nanite.Streaming.StreamingPoolSize=256"
     fi
     if [ "$ue5" = 1 ]; then
         if [ "${D3D12METAL_NANITE:-1}" = 1 ]; then
@@ -145,10 +145,10 @@ configure_ue_engine_ini() {
     if [ "${D3D12METAL_FAST_SHADOWS:-0}" != 1 ] && grep -qi '^r\.ShadowQuality=5$' "$ini"; then
         sed -i "" -e "/^[rR]\.ShadowQuality=5$/d" "$ini"
     fi
-    sed -i "" -E -e '/^r\.(VT\.PoolSizeScale=0\.5|Nanite\.Streaming\.StreamingPoolSize=256|Streaming\.PoolSize=1500|Nanite\.MinPixelsPerEdgeHW=100000)$/d' "$ini"
+    sed -i "" -E -e '/^r\.(Streaming\.PoolSize=1500|Nanite\.MinPixelsPerEdgeHW=100000)$/d' "$ini"
     for kv in $kvs; do
         grep -Fxq "$kv" "$ini" && continue
-        case "${kv%%=*}" in r.Nanite|r.Nanite.MaxPixelsPerEdge|r.Nanite.Culling.WPODisableDistance|r.Nanite.AllowProgrammableDistances|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.Shadow.Virtual.Cache.StaticSeparate|r.Shadow.Virtual.Clipmap.WPODisableDistance|r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
+        case "${kv%%=*}" in r.Nanite|r.Nanite.MaxPixelsPerEdge|r.Nanite.Culling.WPODisableDistance|r.Nanite.AllowProgrammableDistances|r.Shadow.Virtual.Enable|r.Shadow.Virtual.SMRT.*|r.Shadow.Virtual.Cache.StaticSeparate|r.Shadow.Virtual.Clipmap.WPODisableDistance|r.Shadow.Virtual.Clipmap.WPODisableDistance.LodBias|r.Shadow.Virtual.MaxPhysicalPages|r.ShadowQuality|r.MipMapLODBias|r.Nanite.Streaming.StreamingPoolSize|r.Streaming.PoolSize|r.VT.PoolSizeScale|r.DynamicGlobalIlluminationMethod|r.Lumen.*|r.SkinCache.Mode|r.Tonemapper.Sharpen|grass.DensityScale|foliage.DensityScale)
             if grep -qi "^${kv%%=*}=" "$ini"; then
                 key=$(printf '%s' "${kv%%=*}" | sed 's/\./\\./g')
                 sed -i "" -e "s/^$key=.*/$kv/" "$ini"; continue

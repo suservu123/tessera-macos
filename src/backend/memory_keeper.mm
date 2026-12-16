@@ -69,7 +69,7 @@ void memory_keeper_init_device(Device *d) {
     st.budget_bytes = budget;
     st.locked_bytes = 0;
   }
-  if (d->residency) {
+  if (d->residency && !d->residency_pinned.exchange(true, std::memory_order_acq_rel)) {
     std::lock_guard<std::mutex> g(d->residency_commit_lock);
     [d->residency requestResidency];
   }
@@ -78,6 +78,7 @@ void memory_keeper_init_device(Device *d) {
 
 void memory_keeper_destroy_device(Device *d) {
   if (!d) return;
+  d->unpin_residency();
   std::unordered_map<uintptr_t, LockedRange> to_unlock;
   {
     std::lock_guard<std::mutex> g(keeper_lock());
