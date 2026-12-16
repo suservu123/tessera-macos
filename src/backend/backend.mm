@@ -9676,6 +9676,7 @@ uint32_t device_create(d3dmtl_device_create *a) {
   d->residency = rs;
   d->compiler = box->compiler;
   d->pso_archive_state = box->archive_state;
+  d->uses_tbo_offset.store(typed_offset_fix() && live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) <= 0.0, std::memory_order_release);
   {
     uint32_t ctb = a->coherent_threads_budget;
     if (!ctb) {

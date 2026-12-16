@@ -1945,7 +1945,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     head += "|";
   }
   const bool use_tbo = typed_offset_fix() && (g_tbo_override >= 0 ? (g_tbo_override != 0) : d->uses_tbo_offset.load(std::memory_order_acquire));
-  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) head += conf_sc ? "tbo 8|" : "tbo 6|";
+  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) head += "tbo 8|";
   const bool cull_dist = cull_distance_fix() && dxil_uses_cull_distance(dxil, size);
   if (cull_dist) head += conf_sc ? "cull2clip 2|" : "cull2clip 1|";
 
@@ -3568,7 +3568,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     a->pso = (d3dmtl_handle)(uintptr_t)P;
     return D3DMTL_OK;
   }
-  const bool gfx_tbo_snap = !conformance_sidecar_enabled() || d->uses_tbo_offset.load(std::memory_order_acquire);
+  const bool gfx_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
   struct TboOvGuard {
     int prev;
     explicit TboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }
@@ -5447,7 +5447,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   Device *d = dev(a->device);
   auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
   std::string error;
-  const bool cs_tbo_snap = !conformance_sidecar_enabled() || d->uses_tbo_offset.load(std::memory_order_acquire);
+  const bool cs_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
   struct CsTboOvGuard {
     int prev;
     explicit CsTboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }

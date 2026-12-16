@@ -182,7 +182,9 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     }
   }
   uint32_t swizzle = 0;
-  const bool clamped_empty = nlvl > 0 && min_lod > (float)(nlvl - 1);
+  const char *conf_env = getenv_any("D3D12MTL_CONFORMANCE_SIDECAR");
+  const bool conf_sc = !conf_env || conf_env[0] != '0';
+  const bool clamped_empty = conf_sc && nlvl > 0 && min_lod > (float)(nlvl - 1);
   const bool force_x_alpha = resolved_srv_fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
                              resolved_srv_fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
                              resolved_srv_fmt == DXGI_FORMAT_R32G32B32_FLOAT ||
@@ -205,7 +207,7 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     swizzle = packed | 0x1000u;
   }
   uint32_t zero_mips = 0;
-  if (!clamped_empty && nlvl >= 2 && min_lod >= 1.0f) {
+  if (conf_sc && !clamped_empty && nlvl >= 2 && min_lod >= 1.0f) {
     zero_mips = std::min<uint32_t>(nlvl - 1u, (uint32_t)std::floor(min_lod));
   }
   type = array_view_type(type);
