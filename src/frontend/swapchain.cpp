@@ -194,22 +194,21 @@ public:
       if (latency_sem_) {
         ID3D12Fence *qf = nullptr;
         UINT64 qseq = 0, dseq = 0;
-        if (!ensure_queue_fence(active_q, &qf, &qseq, &dseq)) return DXGI_ERROR_DEVICE_REMOVED;
-        active_q->Signal(qf, qseq);
-        active_q->Wait(gdi_done_fence_, dseq);
-        GdiPresentJob job;
-        job.skip_gdi = true;
-        job.latency_sem = latency_sem_;
-        job.fence = qf;
-        job.fence->AddRef();
-        job.fence_val = qseq;
-        job.done_fence = gdi_done_fence_;
-        job.done_fence->AddRef();
-        job.done_val = dseq;
-        job.owner = static_cast<IDXGISwapChain4 *>(this);
-        job.owner->AddRef();
-        job.tag = this;
-        gdi_present_enqueue(std::move(job));
+        if (ensure_queue_fence(active_q, &qf, &qseq, &dseq)) {
+          active_q->Signal(qf, qseq);
+          GdiPresentJob job;
+          job.skip_gdi = true;
+          job.latency_sem = latency_sem_;
+          job.fence = qf;
+          job.fence->AddRef();
+          job.fence_val = qseq;
+          job.owner = static_cast<IDXGISwapChain4 *>(this);
+          job.owner->AddRef();
+          job.tag = this;
+          gdi_present_enqueue(std::move(job));
+        } else {
+          ReleaseSemaphore(latency_sem_, 1, nullptr);
+        }
       }
       index_ = (index_ + 1) % desc_.BufferCount;
       present_count_++;
@@ -292,16 +291,12 @@ public:
       UINT64 qseq = 0, dseq = 0;
       if (ensure_queue_fence(active_q, &qf, &qseq, &dseq)) {
         active_q->Signal(qf, qseq);
-        active_q->Wait(gdi_done_fence_, dseq);
         GdiPresentJob job;
         job.skip_gdi = true;
         job.latency_sem = latency_sem_;
         job.fence = qf;
         job.fence->AddRef();
         job.fence_val = qseq;
-        job.done_fence = gdi_done_fence_;
-        job.done_fence->AddRef();
-        job.done_val = dseq;
         job.owner = static_cast<IDXGISwapChain4 *>(this);
         job.owner->AddRef();
         job.tag = this;

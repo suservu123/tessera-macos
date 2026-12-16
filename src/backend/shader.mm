@@ -2047,6 +2047,8 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     dxil = converted.data();
     size = converted.size();
   }
+  const void *orig_dxil = dxil;
+  const size_t orig_size = size;
   std::vector<uint8_t> d24_buf;
   if (want == IRShaderStageFragment && (msaa_flags & 8u) != 0u) {
     int d24_rep = 0;
@@ -2306,17 +2308,49 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = dp_buf.size();
     }
   }
-  IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
-  if (!in) { error = "not a DXIL container"; return false; }
-  if (use_dsb) m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceEnabled);
+  auto compile_msc = [&](const void *bytes, size_t len, IRObject **out_obj, IRError **out_err,
+                         std::string &guard_err) -> bool {
+    *out_obj = nullptr;
+    *out_err = nullptr;
+    return run_compiler_guarded([&]() {
+      IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)bytes, len, IRBytecodeOwnershipNone);
+      if (!in) { guard_err = "not a DXIL container"; return false; }
+      if (use_dsb) m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceEnabled);
+      IRError *e = nullptr;
+      IRObject *o = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &e);
+      if (!o && use_dsb) {
+        if (e) { m.IRErrorDestroy(e); e = nullptr; }
+        m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceDisabled);
+        o = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &e);
+      }
+      m.IRObjectDestroy(in);
+      *out_obj = o;
+      *out_err = e;
+      return o != nullptr;
+    }, guard_err, "MSC shader convert");
+  };
   IRError *err = nullptr;
-  IRObject *out = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
-  if (!out && use_dsb) {
+  IRObject *out = nullptr;
+  std::string msc_guard_err;
+  compile_msc(dxil, size, &out, &err, msc_guard_err);
+  if (!out && dxil != orig_dxil) {
     if (err) { m.IRErrorDestroy(err); err = nullptr; }
-    m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceDisabled);
-    out = m.IRCompilerAllocCompileAndLink(c.get(), nullptr, in, &err);
+    std::string retry_err;
+    if (compile_msc(orig_dxil, orig_size, &out, &err, retry_err)) {
+      BLOG("MSC rewrite fallback succeeded on original %zu-byte DXIL (rewritten failed: %s)",
+           orig_size, msc_guard_err.empty() ? "compile error" : msc_guard_err.c_str());
+      dxil = orig_dxil;
+      size = orig_size;
+      msc_guard_err.clear();
+    } else if (!retry_err.empty()) {
+      msc_guard_err = retry_err;
+    }
   }
-  m.IRObjectDestroy(in);
+  if (!out && !msc_guard_err.empty()) {
+    if (err) m.IRErrorDestroy(err);
+    error = msc_guard_err;
+    return false;
+  }
   if (!out) {
 
     std::string parts;
@@ -4306,7 +4340,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   } else if (!collapsed_gs && !convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
                                        &inputs, nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0,
                                        &vs_cache_key, ~0u, 1, nullptr, nullptr, false, vs_itop)) {
-    if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
+    if (unsupported_feature(error) || a->skipped_stages || error.find("faulted with signal") != std::string::npos)
+      return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
@@ -4569,7 +4604,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
                ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key, eff_sample_mask,
                ps_rt_sc, any_fzsub ? float_zsub : nullptr, ps_rt_kinds, ps_a2c_g,
                IRInputTopologyUndefined, ps_msaa_flags)) {
-    if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
+    if (unsupported_feature(error) || a->skipped_stages || error.find("faulted with signal") != std::string::npos)
+      return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }

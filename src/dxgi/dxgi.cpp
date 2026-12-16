@@ -162,7 +162,11 @@ public:
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void **ppv) override {
     HRESULT hr = ComObject::QueryInterface(riid, ppv);
     if (hr == E_NOINTERFACE && ppv) {
-      if (auto *da = ensure_dxmt_adapter()) return da->QueryInterface(riid, ppv);
+      static constexpr GUID kIID_IMTLDXGIAdapter = {
+          0xacdf3ef1, 0xb33a, 0x4cb6, {0x97, 0xbd, 0x1c, 0x19, 0x74, 0x82, 0x7e, 0x6d}};
+      if (riid == kIID_IMTLDXGIAdapter || dxmt_adapter_) {
+        if (auto *da = ensure_dxmt_adapter()) return da->QueryInterface(riid, ppv);
+      }
     }
     return hr;
   }
@@ -372,8 +376,8 @@ public:
       return E_NOINTERFACE;
     }
     HRESULT hr = ComObject::QueryInterface(riid, ppv);
-    if (hr == E_NOINTERFACE && ppv) {
-      if (auto *df = ensure_dxmt_factory()) return df->QueryInterface(riid, ppv);
+    if (hr == E_NOINTERFACE && ppv && dxmt_factory_) {
+      return dxmt_factory_->QueryInterface(riid, ppv);
     }
     return hr;
   }

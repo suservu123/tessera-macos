@@ -91,7 +91,11 @@ if [ -n "$GAME_BIN_DIR" ] && [ -d "$GAME_BIN_DIR" ] && [ "$GAME_BIN_DIR" != "$GA
 fi
 
 is_ours_fsr() {
-    [ -f "$1" ] && LC_ALL=C grep -q -a "fsr-metalfx" "$1" 2>/dev/null
+    [ -f "$1" ] && LC_ALL=C grep -q -a -E "fsr-metalfx|ffx-metalfx" "$1" 2>/dev/null
+}
+
+is_legacy_ffx() {
+    [ -f "$1" ] && LC_ALL=C grep -q -a "ffx-metalfx" "$1" 2>/dev/null
 }
 
 is_ours_ngx() {
@@ -126,12 +130,13 @@ restore_fsr_dlls() {
                 mv -f "$dll.orig" "$dll"
             fi
             restored=$((restored + 1))
-        elif is_ours_fsr "$dll"; then
+        elif is_ours_fsr "$dll" && [ -n "$FSR_OURS" ]; then
             if [ "$DRY_RUN" = 1 ]; then
-                [ "$ACTION" != "env" ] && echo "[dry-run] remove hook-only $dll"
+                [ "$ACTION" != "env" ] && echo "[dry-run] keep/upgrade orphaned hook $dll <- $FSR_OURS"
             else
-                rm -f "$dll"
+                cmp -s "$FSR_OURS" "$dll" 2>/dev/null || cp "$FSR_OURS" "$dll"
             fi
+            ORPHAN_UPGRADED=1
             restored=$((restored + 1))
         fi
     done
@@ -155,6 +160,7 @@ restore_fsr_dlls() {
 
 RESTORED_COUNT=0
 HOOKED_COUNT=0
+ORPHAN_UPGRADED=0
 
 if [ "$ACTION" = "restore" ]; then
     restore_fsr_dlls
@@ -257,6 +263,10 @@ if [ "$ACTION" != "status" ]; then
         fi
     else
         restore_fsr_dlls
+        if [ "$ORPHAN_UPGRADED" = 1 ]; then
+            FSR_HOOK_UPSCALER=1
+            FSR_HOOK_FG=1
+        fi
     fi
 fi
 
