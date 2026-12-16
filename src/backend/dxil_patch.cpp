@@ -1249,7 +1249,8 @@ bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out
 }
 
 bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt, bool do_cdiv,
-                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err) {
+                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err,
+                                     bool do_conf) {
   if (opt_replaced) *opt_replaced = 0;
   if (cdiv_replaced) *cdiv_replaced = 0;
   if (!do_opt && !do_cdiv) return true;
@@ -1260,17 +1261,21 @@ bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt,
     return ok;
   }
   static thread_local bool tl_do_cdiv = false;
+  static thread_local bool tl_do_conf = true;
   static thread_local int tl_opt_n = 0;
   static thread_local int tl_cdiv_n = 0;
   tl_do_cdiv = do_cdiv;
+  tl_do_conf = do_conf;
   tl_opt_n = 0;
   tl_cdiv_n = 0;
   auto combined = [](std::string &ir, std::string &e) -> int {
     tl_opt_n = rewrite_dxil_opt(ir);
     tl_cdiv_n = tl_do_cdiv ? rewrite_const_div(ir, e) : 0;
     if (tl_cdiv_n < 0) return -1;
-    const int conf_n = rewrite_dxil_conformance(ir);
-    tl_opt_n += conf_n;
+    if (tl_do_conf) {
+      const int conf_n = rewrite_dxil_conformance(ir);
+      tl_opt_n += conf_n;
+    }
     return tl_opt_n + tl_cdiv_n;
   };
   int total = 0;

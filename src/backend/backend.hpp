@@ -926,7 +926,8 @@ bool const_div_fix();
 bool dxil_opt_enabled();
 bool dxil_fix_const_div(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err);
 bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt, bool do_cdiv,
-                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err);
+                                     std::vector<uint8_t> *out, int *opt_replaced, int *cdiv_replaced, std::string &err,
+                                     bool do_conf = true);
 bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool allow_hsr, bool allow_fbf,
                               std::vector<uint8_t> *out, int *replaced, bool *hsr_enabled, bool *fbf_enabled,
                               uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err);

@@ -1891,8 +1891,9 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   static const bool fp64_emu = getenv("D3D12MTL_FP64_EMU") && getenv("D3D12MTL_FP64_EMU")[0] == '1';
   static const bool dxbc_minprec = getenv("D3D12MTL_DXBC_MINPREC") && getenv("D3D12MTL_DXBC_MINPREC")[0] != '0';
   static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
+  const bool conf_sc = conformance_sidecar_enabled();
   bool has_cmp_static_sampler = false;
-  if (rs) {
+  if (conf_sc && rs) {
     for (const auto &ss : rs->raw_samplers) {
       if (ss.comparison >= 1 && ss.comparison <= 8) { has_cmp_static_sampler = true; break; }
     }
@@ -1905,19 +1906,19 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                      (fp64_emu ? "|fp64" : "") +
                      (int_rt_mask ? "|intrt " + std::to_string(int_rt_mask) : "") +
                      (want == IRShaderStageFragment && sample_mask != ~0u ? "|smask " + std::to_string(sample_mask) : "") +
-                     (want == IRShaderStageFragment && rt_sample_count > 1 ? "|rtsc " + std::to_string(rt_sample_count) : "") +
-                     (want == IRShaderStageFragment && msaa_flags ? "|mf " + std::to_string(msaa_flags) : "") +
+                     (conf_sc && want == IRShaderStageFragment && rt_sample_count > 1 ? "|rtsc " + std::to_string(rt_sample_count) : "") +
+                     (conf_sc && want == IRShaderStageFragment && msaa_flags ? "|mf " + std::to_string(msaa_flags) : "") +
                      (const_div_fix() ? "|cdiv1" : "") +
-                     (dxil_opt_enabled() ? "|dopt8" : "") +
-                     "|msclow81" +
-                     (want == IRShaderStageVertex && input_topology == IRInputTopologyPoint ? "|itop 1" : "") +
-                     (want == IRShaderStageFragment && rt_out_kinds
+                     (dxil_opt_enabled() ? (conf_sc ? "|dopt8" : "|dopt1") : "") +
+                     (conf_sc ? "|msclow81" : "|msclow1") +
+                     (conf_sc && want == IRShaderStageVertex && input_topology == IRInputTopologyPoint ? "|itop 1" : "") +
+                     (conf_sc && want == IRShaderStageFragment && rt_out_kinds
                           ? "|rtk " + std::to_string((uint32_t)rt_out_kinds[0] | ((uint32_t)rt_out_kinds[1] << 2) |
                                                      ((uint32_t)rt_out_kinds[2] << 4) | ((uint32_t)rt_out_kinds[3] << 6) |
                                                      ((uint32_t)rt_out_kinds[4] << 8) | ((uint32_t)rt_out_kinds[5] << 10) |
                                                      ((uint32_t)rt_out_kinds[6] << 12) | ((uint32_t)rt_out_kinds[7] << 14))
                           : "") +
-                     (want == IRShaderStageFragment && a2c_guard ? "|a2cg1" : "") +
+                     (conf_sc && want == IRShaderStageFragment && a2c_guard ? "|a2cg1" : "") +
                      (has_cmp_static_sampler ? "|cmpsmp " + rs->sampler_text : "") +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
@@ -1942,9 +1943,9 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     head += "|";
   }
   const bool use_tbo = typed_offset_fix() && (g_tbo_override >= 0 ? (g_tbo_override != 0) : d->uses_tbo_offset.load(std::memory_order_acquire));
-  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) head += "tbo 8|";
+  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) head += conf_sc ? "tbo 8|" : "tbo 6|";
   const bool cull_dist = cull_distance_fix() && dxil_uses_cull_distance(dxil, size);
-  if (cull_dist) head += "cull2clip 2|";
+  if (cull_dist) head += conf_sc ? "cull2clip 2|" : "cull2clip 1|";
 
   std::string lop_tag;
   if (logic_ops && logic_op_emulation())
@@ -2051,7 +2052,6 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     dxil = converted.data();
     size = converted.size();
   }
-  const bool conf_sc = conformance_sidecar_enabled();
   const void *orig_dxil = dxil;
   const size_t orig_size = size;
   std::vector<uint8_t> d24_buf;
@@ -2084,7 +2084,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   std::vector<uint8_t> msaa_q;
   bool msaa_fbf_cov = false;
   const uint32_t hw_sc_here = (uint32_t)metal_sample_count(d->mtl, rt_sample_count);
-  if (want == IRShaderStageFragment && (rt_sample_count > 1 || (msaa_flags & 7u) != 0u || dxil_uses_rt_sample_query(dxil, size))) {
+  if (conf_sc && want == IRShaderStageFragment && (rt_sample_count > 1 || (msaa_flags & 7u) != 0u || dxil_uses_rt_sample_query(dxil, size))) {
     int replaced = 0;
     std::string why;
     if (dxil_emulate_rt_sample_query(dxil, size, rt_sample_count, &msaa_q, &replaced, why, hw_sc_here, msaa_flags,
@@ -2099,7 +2099,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     m.IRCompilerSetSampleMask(c.get(), sample_mask);
   }
   std::vector<uint8_t> ps_msaa_uav;
-  if (want == IRShaderStageFragment && rt_sample_count > 1 && dxil_ps_has_uav_writes(dxil, size)) {
+  if (conf_sc && want == IRShaderStageFragment && rt_sample_count > 1 && dxil_ps_has_uav_writes(dxil, size)) {
     int replaced = 0;
     std::string why;
     if (dxil_ps_msaa_gate_uav_writes(dxil, size, &ps_msaa_uav, &replaced, why) && replaced > 0) {
@@ -2250,7 +2250,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   if (dxil_opt_enabled() || const_div_fix()) {
     int opt_n = 0, cdiv_n = 0;
     std::string why;
-    if (!dxil_optimize_and_fix_const_div(dxil, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why)) {
+    if (!dxil_optimize_and_fix_const_div(dxil, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why, conf_sc)) {
       static std::atomic<int> logged{0};
       if (logged++ < 20) BERR("dxil opt/const-div pass: %s", why.c_str());
     } else if (opt_n || cdiv_n) {
@@ -2261,7 +2261,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   std::vector<uint8_t> msc_low;
-  if (dxil_needs_msc_lowering(dxil, size)) {
+  if (conf_sc && dxil_needs_msc_lowering(dxil, size)) {
     int low_n = 0;
     std::string why;
     if (dxil_lower_for_msc(dxil, size, &msc_low, &low_n, why) && low_n > 0) {
@@ -2846,7 +2846,8 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       if (!dxil_fix_typed_offsets(code, size, &tbo, &replaced, why)) BERR("typed buffer offsets: %s", why.c_str());
       else if (replaced) { code = tbo.data(); size = tbo.size(); }
     }
-    const bool orig_has_clip = dxil_uses_clip_distance(code, size);
+    const bool conf_sc_gs = conformance_sidecar_enabled();
+    const bool orig_has_clip = conf_sc_gs && dxil_uses_clip_distance(code, size);
     const bool orig_has_cull = dxil_uses_cull_distance(code, size);
     std::vector<uint8_t> io_cc_in, io_cc_out;
     const bool feeds_next_geom =
@@ -2854,7 +2855,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
         (want == IRShaderStageDomain && (a->gs != 0 || override_gs != nullptr));
     const bool reads_prev_geom =
         (want == IRShaderStageGeometry) || (want == IRShaderStageHull) || (want == IRShaderStageDomain);
-    if (reads_prev_geom && (orig_has_clip || orig_has_cull)) {
+    if (conf_sc_gs && reads_prev_geom && (orig_has_clip || orig_has_cull)) {
       int cc_r = 0;
       why.clear();
       if (dxil_rename_stage_io_clip_cull(code, size, false, &io_cc_in, &cc_r, why) && cc_r > 0) {
@@ -2862,7 +2863,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
         size = io_cc_in.size();
       }
     }
-    if (feeds_next_geom && (orig_has_clip || orig_has_cull)) {
+    if (conf_sc_gs && feeds_next_geom && (orig_has_clip || orig_has_cull)) {
       int cc_r = 0;
       why.clear();
       if (dxil_rename_stage_io_clip_cull(code, size, true, &io_cc_out, &cc_r, why) && cc_r > 0) {
@@ -2875,12 +2876,12 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     if (!feeds_next_geom && orig_has_cull) {
       replaced = 0;
       why.clear();
-      if (want == IRShaderStageGeometry && dxil_gs_cull_prim(code, size, &c2c, &replaced, why) && replaced > 0) {
+      if (conf_sc_gs && want == IRShaderStageGeometry && dxil_gs_cull_prim(code, size, &c2c, &replaced, why) && replaced > 0) {
         code = c2c.data();
         size = c2c.size();
         did_gs_cull = true;
       } else {
-        if (want == IRShaderStageGeometry && !why.empty()) BERR("gs cull prim: %s", why.c_str());
+        if (conf_sc_gs && want == IRShaderStageGeometry && !why.empty()) BERR("gs cull prim: %s", why.c_str());
         if (cull_distance_fix()) {
           replaced = 0;
           why.clear();
@@ -2890,7 +2891,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       }
     }
     std::vector<uint8_t> gs_sc_clip;
-    if (want == IRShaderStageGeometry && orig_has_clip &&
+    if (conf_sc_gs && want == IRShaderStageGeometry && orig_has_clip &&
         !(a->ps && dxil_uses_clip_distance((const void *)(uintptr_t)a->ps, a->ps_size))) {
       int sc_r = 0;
       why.clear();
@@ -2903,12 +2904,12 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     if (dxil_opt_enabled() || const_div_fix()) {
       int opt_n = 0, cdiv_n = 0;
       why.clear();
-      if (!dxil_optimize_and_fix_const_div(code, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why))
+      if (!dxil_optimize_and_fix_const_div(code, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why, conf_sc_gs))
         BERR("dxil opt/const-div pass: %s", why.c_str());
       else if (opt_n || cdiv_n) { code = cdiv.data(); size = cdiv.size(); }
     }
     std::vector<uint8_t> gs_lim;
-    if (want == IRShaderStageGeometry && !did_gs_cull && !override_gs) {
+    if (conf_sc_gs && want == IRShaderStageGeometry && !did_gs_cull && !override_gs) {
       int gl_n = 0;
       why.clear();
       if (dxil_patch_gs_limit(code, size, &gs_lim, &gl_n, why) && gl_n > 0) {
@@ -2917,7 +2918,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       }
     }
     std::vector<uint8_t> gs_pe;
-    if (want == IRShaderStageGeometry && !did_gs_cull && !override_gs && a->num_so_entries == 0) {
+    if (conf_sc_gs && want == IRShaderStageGeometry && !did_gs_cull && !override_gs && a->num_so_entries == 0) {
       int gpe_n = 0;
       why.clear();
       if (dxil_patch_gs_point_emit(code, size, &gs_pe, &gpe_n, why) && gpe_n > 0) {
@@ -2926,7 +2927,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       }
     }
     std::vector<uint8_t> msc_low;
-    if (dxil_needs_msc_lowering(code, size)) {
+    if (conf_sc_gs && dxil_needs_msc_lowering(code, size)) {
       int low_n = 0;
       why.clear();
       if (dxil_lower_for_msc(code, size, &msc_low, &low_n, why) && low_n > 0) {
@@ -3014,7 +3015,7 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       uint64_t ds_sz = override_ds ? override_ds_size : a->ds_size;
       std::vector<uint8_t> ds_cull_dxil, ds_cull_ds, ds_cull_gs;
       bool use_ds_cull_gs = false;
-      if (!a->gs && !override_gs && ds_ptr && ds_sz &&
+      if (conformance_sidecar_enabled() && !a->gs && !override_gs && ds_ptr && ds_sz &&
           dxil_uses_cull_distance((const void *)(uintptr_t)ds_ptr, ds_sz)) {
         const void *dp = (const void *)(uintptr_t)ds_ptr;
         size_t dn = (size_t)ds_sz;
@@ -3276,12 +3277,12 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   std::vector<uint8_t> ms_cp, ps_cp;
   const void *ps_code = (const void *)(uintptr_t)a->ps;
   size_t ps_sz = a->ps_size;
-  const bool ps_reads_clip = ps_code && dxil_uses_clip_distance(ps_code, ps_sz);
-  const bool ms_has_cull = dxil_uses_cull_distance(ms_code, ms_sz);
-  const bool ms_has_cull_prim = dxil_uses_cull_primitive(ms_code, ms_sz);
-  const bool ms_has_clip = dxil_uses_clip_distance(ms_code, ms_sz);
+  const bool ps_reads_clip = conf_sc_mesh && ps_code && dxil_uses_clip_distance(ps_code, ps_sz);
+  const bool ms_has_cull = conf_sc_mesh && dxil_uses_cull_distance(ms_code, ms_sz);
+  const bool ms_has_cull_prim = conf_sc_mesh && dxil_uses_cull_primitive(ms_code, ms_sz);
+  const bool ms_has_clip = conf_sc_mesh && dxil_uses_clip_distance(ms_code, ms_sz);
   bool ms_did_cp = false;
-  if (ms_has_cull || ms_has_cull_prim || (ms_has_clip && ps_reads_clip)) {
+  if (conf_sc_mesh && (ms_has_cull || ms_has_cull_prim || (ms_has_clip && ps_reads_clip))) {
     int rep = 0;
     std::string cp_err;
     if (dxil_ms_cull_and_clip(ms_code, ms_sz, ps_reads_clip, &ms_cp, &rep, cp_err) && rep > 0) {
@@ -3360,11 +3361,12 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   compute_rt_out_kinds(a, mesh_rt_kinds);
   const uint32_t mesh_rt_sc = a->sample_count ? a->sample_count : 1u;
   const bool mesh_a2c_g = a->alpha_to_coverage != 0;
-  const uint32_t mesh_msaa_flags = ((a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) && mds.depth_enable) ? 8u : 0u;
+  const uint32_t mesh_msaa_flags = (conf_sc_mesh && (a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) && mds.depth_enable) ? 8u : 0u;
   if (a->ps && !convert(d, mesh_rs, ps_code, ps_sz, IRShaderStageFragment, &psLib, &psName, error,
                         nullptr, nullptr, nullptr, mesh_writes_none, uses_single_target_dual_source(a), &mesh_a64_hsr,
                         mesh_allow_fbf, &mesh_a64_fbf, &mesh_fbf_space, &mesh_fbf_reg, mesh_int_rt, nullptr, a->sample_mask,
-                        mesh_rt_sc, nullptr, mesh_rt_kinds, mesh_a2c_g, IRInputTopologyUndefined, mesh_msaa_flags))
+                        mesh_rt_sc, nullptr, conf_sc_mesh ? mesh_rt_kinds : nullptr, conf_sc_mesh && mesh_a2c_g,
+                        IRInputTopologyUndefined, mesh_msaa_flags))
     return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
   if (mesh_a64_fbf) {
     if (!mesh_allow_fbf || !find_fbf_uav_bind(rs, mesh_fbf_space, mesh_fbf_reg, &mesh_fbf_top, &mesh_fbf_idx))
@@ -3603,7 +3605,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       return D3DMTL_OK;
     }
   }
-  if (a->hs && a->hs_size && a->ds && a->ds_size && a->vs && a->vs_size && rs &&
+  const bool conf_sc = conformance_sidecar_enabled();
+  if (conf_sc && a->hs && a->hs_size && a->ds && a->ds_size && a->vs && a->vs_size && rs &&
       (a->num_elements == 0 || a->num_so_entries > 0) &&
       (!getenv("D3D12MTL_TESS_REF") || atoi(getenv("D3D12MTL_TESS_REF")) != 0)) {
     const void *vs_p = (const void *)(uintptr_t)a->vs;
@@ -3785,8 +3788,8 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   uint64_t use_vs_size = a->vs_size;
   std::vector<uint8_t> vrs_vs_buf, vrs_gs_buf;
   int vrs_prim_row = -1, vrs_prim_col = -1;
-  const bool gs_has_sr = a->gs && a->gs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->gs, a->gs_size);
-  const bool vs_has_sr = a->vs && a->vs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->vs, a->vs_size);
+  const bool gs_has_sr = conf_sc && a->gs && a->gs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->gs, a->gs_size);
+  const bool vs_has_sr = conf_sc && a->vs && a->vs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->vs, a->vs_size);
   if (vs_has_sr) {
     std::string sr_err;
     int vr = -1, vc = -1;
@@ -3808,7 +3811,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   bool collapsed_gs = false;
   RootSignature *vs_rs = rs;
   uint32_t collapsed_inst_mult = 1;
-  const bool want_cr_gfx = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u &&
+  const bool want_cr_gfx = conf_sc && (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u &&
                            !a->ms && !a->num_so_entries && rs != nullptr &&
                            (a->topology_class == MTLPrimitiveTopologyClassTriangle || a->hs != 0 || a->gs != 0);
   const bool rl_want_line = (a->topology_class == MTLPrimitiveTopologyClassLine);
@@ -3962,7 +3965,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   std::vector<VtxNormSpec> vtx_norm_specs;
   std::vector<uint8_t> vtx_norm_vs_dxil, vtx_norm_vs_buf;
   bool vtx_norm_applied = false;
-  if (!collapsed_gs && !use_gs_emu && a->num_elements && a->elements && use_vs && use_vs_size) {
+  if (conf_sc && !collapsed_gs && !use_gs_emu && a->num_elements && a->elements && use_vs && use_vs_size) {
     auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
     for (uint32_t k = 0; k < a->num_elements; k++) {
       uint8_t nk = 0, nc = 0;
@@ -4233,7 +4236,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   bool use_vs_cull_gs = false;
   bool vs_cull_has_flat = false;
   int vs_cull_pid_row = -1;
-  if (!use_gs_emu && !collapsed_gs && !use_stream_out && !a->hs && !a->ds && !a->gs &&
+  if (conf_sc && !use_gs_emu && !collapsed_gs && !use_stream_out && !a->hs && !a->ds && !a->gs &&
       a->topology_class >= 1u && a->topology_class <= 3u && use_vs && use_vs_size &&
       dxil_uses_cull_distance(use_vs, use_vs_size)) {
     const void *vp = use_vs;
@@ -4254,14 +4257,14 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       BERR("vs cull gs synth: %s", vc_err.c_str());
     }
   }
-  const bool ps_need_cull_ren = use_ps && use_ps_size &&
+  const bool ps_need_cull_ren = conf_sc && use_ps && use_ps_size &&
       (use_vs_cull_gs || (a->gs && dxil_uses_cull_distance((const void *)(uintptr_t)a->gs, a->gs_size)) ||
        (!a->gs && a->ds && dxil_uses_cull_distance((const void *)(uintptr_t)a->ds, a->ds_size))) &&
       dxil_uses_cull_distance(use_ps, use_ps_size);
-  const bool ps_need_clip_ren = use_ps && use_ps_size &&
+  const bool ps_need_clip_ren = conf_sc && use_ps && use_ps_size &&
       (use_vs_cull_gs || (!a->gs && a->ds && dxil_uses_cull_distance((const void *)(uintptr_t)a->ds, a->ds_size))) &&
       dxil_uses_clip_distance(use_ps, use_ps_size);
-  const bool ps_need_pid_ren = use_ps && use_ps_size && use_vs_cull_gs && vs_cull_pid_row >= 0;
+  const bool ps_need_pid_ren = conf_sc && use_ps && use_ps_size && use_vs_cull_gs && vs_cull_pid_row >= 0;
   if (ps_need_cull_ren || ps_need_clip_ren || ps_need_pid_ren) {
     const void *pp = use_ps;
     size_t pn = use_ps_size;
@@ -4278,11 +4281,11 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       use_ps_size = ps_cull_buf.size();
     }
   }
-  const bool producer_has_vpi =
-      (a->gs && bytecode_mentions_vpi((const void *)(uintptr_t)a->gs, a->gs_size)) ||
-      (!a->gs && a->ds && bytecode_mentions_vpi((const void *)(uintptr_t)a->ds, a->ds_size)) ||
-      (!a->gs && !a->ds && a->vs && bytecode_mentions_vpi((const void *)(uintptr_t)a->vs, a->vs_size));
-  if (a->ps && is_dxbc_sm5(use_ps, use_ps_size) &&
+  const bool producer_has_vpi = conf_sc &&
+      ((a->gs && bytecode_mentions_vpi((const void *)(uintptr_t)a->gs, a->gs_size)) ||
+       (!a->gs && a->ds && bytecode_mentions_vpi((const void *)(uintptr_t)a->ds, a->ds_size)) ||
+       (!a->gs && !a->ds && a->vs && bytecode_mentions_vpi((const void *)(uintptr_t)a->vs, a->vs_size)));
+  if (conf_sc && a->ps && is_dxbc_sm5(use_ps, use_ps_size) &&
       (a->depth_stencil.depth_enable != 0 || producer_has_vpi || (use_gs_emu && a->hs && a->ds && !a->gs))) {
     std::string conv_err;
     if (dxbc_to_dxil(use_ps, use_ps_size, &ps_dxil_conv, conv_err)) {
@@ -4291,7 +4294,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     }
   }
   bool tess_patch_id_fwd = false;
-  if (!use_conservative && use_gs_emu && a->hs && a->ds && !a->gs && a->ps &&
+  if (conf_sc && !use_conservative && use_gs_emu && a->hs && a->ds && !a->gs && a->ps &&
       bytecode_mentions_prim_id(use_ps, use_ps_size)) {
     const void *ds_p = (const void *)(uintptr_t)a->ds;
     size_t ds_n = a->ds_size;
@@ -4305,7 +4308,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   std::vector<uint8_t> gs_pid_conv, gs_pid_buf, ps_gspid_conv, ps_gspid_buf;
   int gs_pid_row = -1, gs_pid_col = 0;
-  if (!use_conservative && use_gs_emu && a->gs && a->gs_size && !use_stream_out && !use_vs_cull_gs &&
+  if (conf_sc && !use_conservative && use_gs_emu && a->gs && a->gs_size && !use_stream_out && !use_vs_cull_gs &&
       use_ps && use_ps_size &&
       bytecode_mentions_prim_id((const void *)(uintptr_t)a->gs, a->gs_size) &&
       bytecode_mentions_prim_id(use_ps, use_ps_size)) {
@@ -4385,7 +4388,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     if (lo) lo |= (logic_fmt_tag(a->rt_format[i]) << 16);
     any_lop |= (logic_ops[i] = lo) != 0;
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (!lo && b.enable && a->sample_count <= 1 && is_float_rt_fmt(a->rt_format[i])) {
+    if (conf_sc && !lo && b.enable && a->sample_count <= 1 && is_float_rt_fmt(a->rt_format[i])) {
       const bool rgb_arith = (b.op >= 1 && b.op <= 3);
       const bool a_arith = (b.op_alpha >= 1 && b.op_alpha <= 3);
       if (rgb_arith || a_arith) {
@@ -4417,7 +4420,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   RootSignature::VpDepthRootSig *vpd_rs_info = nullptr;
   std::vector<uint8_t> vpd_ps_buf, pid_ps_buf, ed_ps_dxil, ed_ps_buf;
   bool stripped_early_depth = false;
-  if (use_ps && use_ps_size && bytecode_mentions_depth_out(use_ps, use_ps_size)) {
+  if (conf_sc && use_ps && use_ps_size && bytecode_mentions_depth_out(use_ps, use_ps_size)) {
     const void *ep = use_ps;
     size_t en = use_ps_size;
     std::string ed_err;
@@ -4433,14 +4436,14 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       stripped_early_depth = true;
     }
   }
-  if (a->ps && tess_patch_id_fwd) {
+  if (conf_sc && a->ps && tess_patch_id_fwd) {
     std::string pid_err;
     if (dxil_patch_ps_read_patch_id(use_ps, use_ps_size, &pid_ps_buf, pid_err)) {
       use_ps = pid_ps_buf.data();
       use_ps_size = pid_ps_buf.size();
     }
   }
-  if (a->ps && rs &&
+  if (conf_sc && a->ps && rs &&
       ((producer_has_vpi && (bytecode_mentions_vpi(use_ps, use_ps_size) ||
                              bytecode_mentions_vpi((const void *)(uintptr_t)a->ps, a->ps_size))) ||
        (!stripped_early_depth && !cr_did_depth_clamp &&
@@ -4464,16 +4467,15 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   RootSignature::SidecarRootSig *sc_rs_info = nullptr;
   std::vector<uint8_t> sc_ps_dxil, sc_ps_buf, sc_ps_buf2, sc_ps_fb, sc_ps_vrs;
-  const bool ps_outputs_depth = a->ps && !stripped_early_depth &&
+  const bool ps_outputs_depth = conf_sc && a->ps && !stripped_early_depth &&
                                 (bytecode_mentions_depth_out(use_ps, use_ps_size) ||
                                  dxil_ps_outputs_depth(use_ps, use_ps_size));
-  const bool ps_has_sr = a->ps && dxil_has_shading_rate_sig(use_ps, use_ps_size);
+  const bool ps_has_sr = conf_sc && a->ps && dxil_has_shading_rate_sig(use_ps, use_ps_size);
   bool vrs_baked = false;
-  if (a->ps && rs && !use_stream_out) {
-    const bool conf_sc_ps = conformance_sidecar_enabled();
-    const bool want_dsc = conf_sc_ps && dxil_needs_desc_sidecar(use_ps, use_ps_size);
-    const bool want_smp = conf_sc_ps && dxil_needs_sampler_sidecar(use_ps, use_ps_size);
-    const bool want_fb = conf_sc_ps && dxil_may_use_feedback(use_ps, use_ps_size);
+  if (conf_sc && a->ps && rs && !use_stream_out) {
+    const bool want_dsc = dxil_needs_desc_sidecar(use_ps, use_ps_size);
+    const bool want_smp = dxil_needs_sampler_sidecar(use_ps, use_ps_size);
+    const bool want_fb = dxil_may_use_feedback(use_ps, use_ps_size);
     const bool want_vrs_now = !ps_outputs_depth && (ps_has_sr || vrs_prim_row >= 0);
     if (want_dsc || want_smp || want_fb || want_vrs_now) {
       const void *sp = use_ps;
@@ -4590,7 +4592,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   std::vector<uint8_t> ps_dxil_chk;
   const void *ps_chk_p = use_ps;
   size_t ps_chk_n = use_ps_size;
-  if (a->ps && use_ps && use_ps_size && is_dxbc_sm5(use_ps, use_ps_size) &&
+  if (conf_sc && a->ps && use_ps && use_ps_size && is_dxbc_sm5(use_ps, use_ps_size) &&
       (forced_sc == 8u || (ps_rt_sc == 8u && ps_hw_sc == 4u))) {
     std::string chk_err;
     if (dxbc_to_dxil(use_ps, use_ps_size, &ps_dxil_chk, chk_err) && !ps_dxil_chk.empty()) {
@@ -4598,18 +4600,18 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       ps_chk_n = ps_dxil_chk.size();
     }
   }
-  const bool ps_has_uav_w = a->ps && dxil_ps_has_uav_writes(ps_chk_p, ps_chk_n);
-  const bool ps_fbf_cov_ok = (ps_rt_sc > 1u && ps_hw_sc == ps_rt_sc && a->num_rts > 0u &&
+  const bool ps_has_uav_w = conf_sc && a->ps && dxil_ps_has_uav_writes(ps_chk_p, ps_chk_n);
+  const bool ps_fbf_cov_ok = (conf_sc && ps_rt_sc > 1u && ps_hw_sc == ps_rt_sc && a->num_rts > 0u &&
                               !a->depth_stencil.depth_enable && !a->depth_stencil.stencil_enable &&
                               !ps_a2c_g && !any_lop && !any_fzsub && !any_blend && !ps_has_uav_w &&
                               !dual_src && !writes_none && ps_int_rt == 0u);
-  const bool ps_d24_q = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) != 0u && a->depth_stencil.depth_enable && !ps_has_uav_w;
-  const uint32_t ps_msaa_flags = (centered_msaa ? 1u : 0u) | (forced_msaa_1x ? 2u : 0u) | (ps_fbf_cov_ok ? 4u : 0u) | (ps_d24_q ? 8u : 0u);
+  const bool ps_d24_q = conf_sc && (a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) != 0u && a->depth_stencil.depth_enable && !ps_has_uav_w;
+  const uint32_t ps_msaa_flags = conf_sc ? ((centered_msaa ? 1u : 0u) | (forced_msaa_1x ? 2u : 0u) | (ps_fbf_cov_ok ? 4u : 0u) | (ps_d24_q ? 8u : 0u)) : 0u;
   if (a->ps && !sample_mask_kills_all &&
       !convert(d, ps_rs, use_ps, use_ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
                nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
                ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key, eff_sample_mask,
-               ps_rt_sc, any_fzsub ? float_zsub : nullptr, ps_rt_kinds, ps_a2c_g,
+               ps_rt_sc, any_fzsub ? float_zsub : nullptr, conf_sc ? ps_rt_kinds : nullptr, conf_sc && ps_a2c_g,
                IRInputTopologyUndefined, ps_msaa_flags)) {
     if (unsupported_feature(error) || a->skipped_stages || error.find("faulted with signal") != std::string::npos)
       return placeholder_pso(&a->pso, error, "graphics");
@@ -4762,7 +4764,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     P->centered_msaa = centered_msaa;
     P->forced_sample_count = (uint8_t)forced_sc;
     P->storage_sample_count = (uint8_t)storage_sc;
-    if (!sample_mask_kills_all && !use_stream_out && !(use_raster_line && rl_want_wire) && a->ps && rs) {
+    if (conf_sc && !sample_mask_kills_all && !use_stream_out && !(use_raster_line && rl_want_wire) && a->ps && rs) {
       const bool ps_sidx = dxil_ps_uses_sample_index(ps_chk_p, ps_chk_n);
       const bool want_cov_tir = (forced_sc >= 4u && storage_sc == 1u && dxil_ps_uses_coverage_input(use_ps, use_ps_size));
       const bool want_msaa8_uav_pix =
@@ -4812,7 +4814,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     P->vrs_outputs_depth = ps_outputs_depth;
     P->vrs_baked = vrs_baked;
     P->vrs_prim_row = vrs_prim_row;
-    if (a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
+    if (conf_sc && a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
       auto vs = std::make_shared<VrsLazyState>();
       vs->is_mesh_pipe = true;
       vs->also_vpd = (vpd_rs_info != nullptr);
@@ -4828,7 +4830,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       vs->mpd = [mpd copy];
       P->vrs_state = std::move(vs);
     }
-    if (gs_null_ps && gs_eff_mask == gs_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
+    if (conf_sc && gs_null_ps && gs_eff_mask == gs_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
       const uint32_t fvp = a->view_instance_count > 0u ? (uint32_t)a->view_vp[0] : 0u;
       P->db_emu_state = depth_bias_make_mesh_state(mpd, fvp);
     }
@@ -5181,7 +5183,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   P->vrs_outputs_depth = ps_outputs_depth;
   P->vrs_baked = vrs_baked;
   P->vrs_prim_row = vrs_prim_row;
-  if (a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
+  if (conf_sc && a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
     auto vs = std::make_shared<VrsLazyState>();
     vs->is_mesh_pipe = false;
     vs->also_vpd = (vpd_rs_info != nullptr);
@@ -5197,17 +5199,17 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     vs->rpd = [rpd copy];
     P->vrs_state = std::move(vs);
   }
-  if (gfx_null_ps && gfx_eff_mask == gfx_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
+  if (conf_sc && gfx_null_ps && gfx_eff_mask == gfx_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
     const uint32_t fvp = a->view_instance_count > 0u ? (uint32_t)a->view_vp[0] : 0u;
     P->db_emu_state = depth_bias_make_state(rpd, fvp);
   }
-  if (!use_gs_emu && !a->ms && !use_stream_out && !collapsed_gs && use_vs && use_vs_size && vs_rs && a->topology_class == 3u) {
+  if (conf_sc && !use_gs_emu && !a->ms && !use_stream_out && !collapsed_gs && use_vs && use_vs_size && vs_rs && a->topology_class == 3u) {
     P->vp_reach_state = viewport_reach_make_state(rpd, vs_rs, use_vs, use_vs_size, a->topology_class);
   }
   P->centered_msaa = centered_msaa;
   P->forced_sample_count = (uint8_t)forced_sc;
   P->storage_sample_count = (uint8_t)storage_sc;
-  if (!sample_mask_kills_all && !use_stream_out && a->ps && rs) {
+  if (conf_sc && !sample_mask_kills_all && !use_stream_out && a->ps && rs) {
     const bool ps_sidx = dxil_ps_uses_sample_index(ps_chk_p, ps_chk_n);
     const bool want_cov_tir = (forced_sc >= 4u && storage_sc == 1u && dxil_ps_uses_coverage_input(use_ps, use_ps_size));
     const bool want_msaa8_uav_pix =
