@@ -275,6 +275,8 @@ for a in "$@"; do
         -dxm-mtld3d-metal4) export TESSERA_MTLD3D_METAL4=1 ;;
         -dxm-rt) export D3D12MTL_RAYTRACING=1 ;;
         -dxm-no-rt) export D3D12MTL_RAYTRACING=0 ;;
+        -dxm-conformance) export D3D12MTL_CONFORMANCE_SIDECAR=1 ;;
+        -dxm-no-conformance) export D3D12MTL_CONFORMANCE_SIDECAR=0 ;;
         -dxm-no-mods) D3D12METAL_AUTO_MODS=0 ;;
         -dxm-redlauncher) D3D12METAL_SKIP_REDLAUNCHER=0 ;;
         -dxm-control-launcher) D3D12METAL_CONTROL_LAUNCHER=1 ;;
@@ -879,6 +881,8 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         export D3D12MTL_ATOMIC64=${D3D12MTL_ATOMIC64:-1}
         # Keep DXR/12_2 opt-in (-dxm-rt) for real games on Apple7/8 without HW ray tracing.
         [ "$mode" = dx12 ] && export D3D12MTL_RAYTRACING=${D3D12MTL_RAYTRACING:-0}
+        # Skip heavy Mullion conformance DXIL sidecar IR rewriters in real Steam games (opt-in via -dxm-conformance).
+        [ "$mode" = dx12 ] && export D3D12MTL_CONFORMANCE_SIDECAR=${D3D12MTL_CONFORMANCE_SIDECAR:-0}
         # FEX reduced x87 precision (64-bit hardware Neon FP instead of software 80-bit float emulation):
         # major speedup for 32-bit, D3D8, and D3D9 titles (opt-out: -dxm-no-fast-x87).
         if [ -z "${FEX_X87REDUCEDPRECISION+x}" ] && [ "${D3D12METAL_FAST_X87:-auto}" != 0 ]; then

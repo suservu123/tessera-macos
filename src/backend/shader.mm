@@ -1845,6 +1845,10 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                    const uint8_t *rt_out_kinds = nullptr, bool a2c_guard = false,
                    IRInputTopology input_topology = IRInputTopologyUndefined, uint32_t msaa_flags = 0);
 
+bool conformance_sidecar_enabled() {
+  return live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0;
+}
+
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
@@ -2047,10 +2051,11 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     dxil = converted.data();
     size = converted.size();
   }
+  const bool conf_sc = conformance_sidecar_enabled();
   const void *orig_dxil = dxil;
   const size_t orig_size = size;
   std::vector<uint8_t> d24_buf;
-  if (want == IRShaderStageFragment && (msaa_flags & 8u) != 0u) {
+  if (conf_sc && want == IRShaderStageFragment && (msaa_flags & 8u) != 0u) {
     int d24_rep = 0;
     std::string d24_err;
     if (dxil_ps_quantize_d24_depth(dxil, size, &d24_buf, &d24_rep, d24_err) && d24_rep > 0) {
@@ -2060,7 +2065,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   }
   std::vector<uint8_t> psout_buf;
   uint8_t eff_int_rt = int_rt_mask;
-  if (want == IRShaderStageFragment && (rt_out_kinds != nullptr || a2c_guard)) {
+  if (conf_sc && want == IRShaderStageFragment && (rt_out_kinds != nullptr || a2c_guard)) {
     uint8_t rk_zero[8] = {};
     int poc_rep = 0;
     std::string poc_err;
@@ -2230,7 +2235,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   }
 
   std::vector<uint8_t> cmp_smp;
-  if (rs && !rs->raw_samplers.empty() &&
+  if (conf_sc && rs && !rs->raw_samplers.empty() &&
       dxil_needs_cmp_sample_lowering(dxil, size, rs->raw_samplers.data(), rs->raw_samplers.size())) {
     int cs_n = 0;
     std::string why;
@@ -2265,7 +2270,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   std::vector<uint8_t> nug_buf;
-  if (dxil_needs_null_uav_guard(dxil, size)) {
+  if (conf_sc && dxil_needs_null_uav_guard(dxil, size)) {
     int nug_n = 0;
     std::string why;
     if (!dxil_guard_null_heap_uav(dxil, size, &nug_buf, &nug_n, why)) {
@@ -2276,7 +2281,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   std::vector<uint8_t> wh_buf;
-  if (want == IRShaderStageFragment) {
+  if (conf_sc && want == IRShaderStageFragment) {
     int wh_n = 0;
     std::string why;
     if (!dxil_patch_wave_helpers(dxil, size, &wh_buf, &wh_n, why)) {
@@ -2287,7 +2292,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   std::vector<uint8_t> sm67_buf;
-  {
+  if (conf_sc) {
     int s67_n = 0;
     std::string why;
     if (!dxil_patch_sm67(dxil, size, &sm67_buf, &s67_n, why)) {
@@ -2298,7 +2303,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   std::vector<uint8_t> dp_buf;
-  {
+  if (conf_sc) {
     int dp_n = 0;
     std::string why;
     if (!dxil_patch_denorm_preserve(dxil, size, &dp_buf, &dp_n, why)) {
@@ -3246,8 +3251,9 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   RootSignature *mesh_rs = rs;
   RootSignature::MeshGridRootSig *mg_rs_info = nullptr;
   RootSignature::SidecarRootSig *cr_sc_rs = nullptr;
-  const bool want_cr_mesh = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u && rs != nullptr;
-  if (!want_cr_mesh && a->as) {
+  const bool conf_sc_mesh = conformance_sidecar_enabled();
+  const bool want_cr_mesh = conf_sc_mesh && (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u && rs != nullptr;
+  if (conf_sc_mesh && !want_cr_mesh && a->as) {
     int rep = 0;
     std::string mg_err;
     if (!dxil_patch_mesh_grid(as_code, as_sz, true, &as_mg, &as_uses_mg, &rep, mg_err)) {
@@ -3257,7 +3263,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
       as_sz = as_mg.size();
     }
   }
-  if (!want_cr_mesh) {
+  if (conf_sc_mesh && !want_cr_mesh) {
     int rep = 0;
     std::string mg_err;
     if (!dxil_patch_mesh_grid(ms_code, ms_sz, !a->as, &ms_mg, &ms_uses_mg, &rep, mg_err)) {
@@ -4065,7 +4071,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   RootSignature::SidecarRootSig *rl_sc_rs = nullptr;
   const void *use_ps = (const void *)(uintptr_t)a->ps;
   size_t use_ps_size = a->ps_size;
-  if (rl_cand && (!use_gs_emu || collapsed_gs) && !use_stream_out && use_vs && use_vs_size &&
+  if (conformance_sidecar_enabled() && rl_cand && (!use_gs_emu || collapsed_gs) && !use_stream_out && use_vs && use_vs_size &&
       !bytecode_mentions_prim_id(use_ps, use_ps_size) &&
       !dxil_uses_clip_distance(use_ps, use_ps_size) &&
       !dxil_uses_cull_distance(use_ps, use_ps_size)) {
@@ -4464,9 +4470,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   const bool ps_has_sr = a->ps && dxil_has_shading_rate_sig(use_ps, use_ps_size);
   bool vrs_baked = false;
   if (a->ps && rs && !use_stream_out) {
-    const bool want_dsc = dxil_needs_desc_sidecar(use_ps, use_ps_size);
-    const bool want_smp = dxil_needs_sampler_sidecar(use_ps, use_ps_size);
-    const bool want_fb = dxil_may_use_feedback(use_ps, use_ps_size);
+    const bool conf_sc_ps = conformance_sidecar_enabled();
+    const bool want_dsc = conf_sc_ps && dxil_needs_desc_sidecar(use_ps, use_ps_size);
+    const bool want_smp = conf_sc_ps && dxil_needs_sampler_sidecar(use_ps, use_ps_size);
+    const bool want_fb = conf_sc_ps && dxil_may_use_feedback(use_ps, use_ps_size);
     const bool want_vrs_now = !ps_outputs_depth && (ps_has_sr || vrs_prim_row >= 0);
     if (want_dsc || want_smp || want_fb || want_vrs_now) {
       const void *sp = use_ps;
@@ -5452,7 +5459,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   RootSignature::SidecarRootSig *cs_sc_info = nullptr;
   std::vector<uint8_t> sc_cs_dxil, sc_cs_buf, sc_cs_buf2, sc_cs_fb, a64_cs_buf, cl_cs_buf;
   bool cs_has_coherent_loop = false;
-  if (use_cs && use_cs_size && rs) {
+  if (use_cs && use_cs_size && rs && conformance_sidecar_enabled()) {
     const bool want_dsc = dxil_needs_desc_sidecar(use_cs, use_cs_size);
     const bool want_smp = dxil_needs_sampler_sidecar(use_cs, use_cs_size);
     const bool want_fb = dxil_may_use_feedback(use_cs, use_cs_size);
