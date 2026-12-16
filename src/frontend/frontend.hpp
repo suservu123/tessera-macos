@@ -350,6 +350,8 @@ public:
 
   bool is_buffer() const { return desc_.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER; }
   bool is_nv12() const { return desc_.Format == DXGI_FORMAT_NV12; }
+  void mark_bc_cast_view() { has_bc_cast_view_.store(true, std::memory_order_release); }
+  bool has_bc_cast_view() const { return has_bc_cast_view_.load(std::memory_order_acquire); }
   const uint8_t *cpu_data() const { return cpu_; }
   d3dmtl_handle handle() const { return handle_; }
   d3dmtl_handle plane_handle(uint32_t plane) const { return (plane == 1u && plane1_handle_) ? plane1_handle_ : handle_; }
@@ -393,6 +395,7 @@ private:
   uint32_t mtl_format_ = 0;
   uint32_t plane1_mtl_format_ = 0;
   D3D12_MIP_REGION feedback_region_ = {};
+  std::atomic<bool> has_bc_cast_view_{false};
   uint64_t feedback_buf_size_ = 0;
   uint64_t resource_id_ = 0;
   uint64_t plane1_resource_id_ = 0;

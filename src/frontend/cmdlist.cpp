@@ -1477,6 +1477,9 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
           static_cast<Resource *>(b[i].Transition.pResource)->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         flags |= D3DMTL_BARRIER_BUFFER;
       const d3dmtl_handle rh = b[i].Transition.pResource ? static_cast<Resource *>(b[i].Transition.pResource)->handle() : 0;
+      if (b[i].Transition.pResource && static_cast<Resource *>(b[i].Transition.pResource)->has_bc_cast_view() &&
+          ((sb | sa) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+        flags |= D3DMTL_BARRIER_BC_UAV;
       if (is_cleared_tex(rh)) flags |= D3DMTL_BARRIER_CLEARED_TEX;
       const bool out_rt = rh && sb && !(sb & ~kRtBound) && !(sa & kRtBound) && targets_known_ && is_bound;
       const bool in_rt = rh && sa && !(sa & ~kRtBound) && !(sb & kRtBound);
@@ -1497,6 +1500,8 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       if (!b[i].UAV.pResource ||
           static_cast<Resource *>(b[i].UAV.pResource)->desc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER)
         flags |= D3DMTL_BARRIER_BUFFER;
+      if (b[i].UAV.pResource && static_cast<Resource *>(b[i].UAV.pResource)->has_bc_cast_view())
+        flags |= D3DMTL_BARRIER_BC_UAV;
       all_end_rt = all_begin_rt = false;
       break;
     case D3D12_RESOURCE_BARRIER_TYPE_ALIASING:
@@ -1506,6 +1511,9 @@ void STDMETHODCALLTYPE CommandList::ResourceBarrier(UINT n, const D3D12_RESOURCE
       flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_VS_TRANS | D3DMTL_BARRIER_BUFFER;
       if (!b[i].Aliasing.pResourceBefore && !b[i].Aliasing.pResourceAfter)
         flags |= D3DMTL_BARRIER_UNNAMED_ALIAS;
+      if ((b[i].Aliasing.pResourceBefore && static_cast<Resource *>(b[i].Aliasing.pResourceBefore)->has_bc_cast_view()) ||
+          (b[i].Aliasing.pResourceAfter && static_cast<Resource *>(b[i].Aliasing.pResourceAfter)->has_bc_cast_view()))
+        flags |= D3DMTL_BARRIER_BC_UAV;
       if (num_cleared_tex_ || cleared_tex_overflow_) flags |= D3DMTL_BARRIER_CLEARED_TEX;
       all_end_rt = all_begin_rt = false;
       break;
@@ -1615,6 +1623,9 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
              alias_no_access))
           flags |= D3DMTL_BARRIER_VS_TRANS;
         const d3dmtl_handle rh = b.pResource ? static_cast<Resource *>(b.pResource)->handle() : 0;
+        if (b.pResource && static_cast<Resource *>(b.pResource)->has_bc_cast_view() &&
+            ((b.AccessBefore | b.AccessAfter) & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS))
+          flags |= D3DMTL_BARRIER_BC_UAV;
         if (is_cleared_tex(rh)) flags |= D3DMTL_BARRIER_CLEARED_TEX;
         if (discard || alias_no_access || bound(b.pResource, b.Subresources)) flags |= D3DMTL_BARRIER_PASS;
         any_barrier = true;

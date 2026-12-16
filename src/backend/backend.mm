@@ -1101,8 +1101,9 @@ private:
     switch (h->op) {
     case D3DMTL_CMD_BARRIER: {
       pred_cache_valid_ = false;
-      sync_bc_cast_shadows_out(nil);
       auto *c = reinterpret_cast<const d3dmtl_cmd_barrier *>(h);
+      if ((c->flags & D3DMTL_BARRIER_BC_UAV) || live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0)
+        sync_bc_cast_shadows_out(nil);
       if (smart_clear_flush_ && !pclears_.empty() &&
           (pclears_from_prev_list_ || (c->flags & D3DMTL_BARRIER_CLEARED_TEX))) {
         flush_clears(D3DMTL_CMD_BARRIER);

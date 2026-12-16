@@ -687,6 +687,7 @@ struct d3dmtl_cmd_barrier {
 
 #define D3DMTL_BARRIER_CLEARED_TEX 32u
 #define D3DMTL_BARRIER_UNNAMED_ALIAS 64u
+#define D3DMTL_BARRIER_BC_UAV 128u
 
 struct d3dmtl_cmd_discard {
   struct d3dmtl_cmd_header h;

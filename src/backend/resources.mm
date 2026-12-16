@@ -1116,8 +1116,8 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
       return D3DMTL_OK;
     }
   }
-  if (conf_sc && bc_cast_shadow_create(d, t, (MTLPixelFormat)a->pixel_format, eff_type, a->level_start, a->level_count,
-                                       a->slice_start, a->slice_count, use_swizzle, sw_ch, &a->view, &a->resource_id)) {
+  if (bc_cast_shadow_create(d, t, (MTLPixelFormat)a->pixel_format, eff_type, a->level_start, a->level_count,
+                            a->slice_start, a->slice_count, use_swizzle, sw_ch, &a->view, &a->resource_id)) {
     g_views_made.fetch_add(1, std::memory_order_relaxed);
     g_views_object.fetch_add(1, std::memory_order_relaxed);
     return D3DMTL_OK;

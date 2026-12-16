@@ -124,16 +124,11 @@ bool bc_cast_shadow_any_dirty_out(Device *d, id<MTLTexture> src_filter) {
 }
 
 bool bc_cast_shadow_needed(id<MTLTexture> src, MTLPixelFormat view_fmt, uint32_t level_start, uint32_t level_count) {
+  (void)level_start;
   if (!src || level_count == 0) return false;
   const uint32_t bb = bc_block_bytes(src.pixelFormat);
   if (!bb) return false;
-  if (uncomp_texel_bytes(view_fmt) != bb) return false;
-  for (uint32_t m = 0; m < level_count; m++) {
-    const NSUInteger mw = std::max<NSUInteger>(1, src.width >> (level_start + m));
-    const NSUInteger mh = std::max<NSUInteger>(1, src.height >> (level_start + m));
-    if ((mw & 3u) != 0 || (mh & 3u) != 0) return true;
-  }
-  return false;
+  return uncomp_texel_bytes(view_fmt) == bb;
 }
 
 bool bc_cast_shadow_create(Device *d, id<MTLTexture> src, MTLPixelFormat view_fmt, MTLTextureType eff_type,

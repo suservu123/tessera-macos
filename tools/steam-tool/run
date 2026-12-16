@@ -968,7 +968,7 @@ with open(sys.argv[1], "rb") as f:
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} emu=$resolved_emu($want_emu_dll) dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
-                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-1}" \
+                   "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-0}" \
                    "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX|CROSSARCH|XTAJIT)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
@@ -1017,7 +1017,7 @@ with open(sys.argv[1], "rb") as f:
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\Software\Microsoft\Wow64\amd64' /ve /t REG_SZ /d "$want_emu_dll" /f >/dev/null 2>&1
             fi
-            cap=$([ "${D3D12METAL_CAPTURE:-1}" = 1 ] && echo y || echo n)
+            cap=$([ "${D3D12METAL_CAPTURE:-0}" = 1 ] && echo y || echo n)
             # Only boot wine reg add when user.reg doesn't already have the desired value (saves 1-4 s per launch).
             need_reg=1
             if [ -f "$compat/pfx/user.reg" ] && awk -v want="\"CaptureDisplaysForFullscreen\"=\"$cap\"" '
@@ -1090,7 +1090,7 @@ with open(sys.argv[1], "rb") as f:
         configure_dualsense_pad "${1:-}"
         # Wine releases the capture at Cmd+Tab and, back in the game, looks for a full-screen window before
         # Unreal has restored its minimized one: d3d12.so asks it to look again (present.mm, capture_guard).
-        [ "${D3D12METAL_CAPTURE:-1}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
+        [ "${D3D12METAL_CAPTURE:-0}" = 1 ] && export D3D12MTL_CAPTURE_GUARD=${D3D12MTL_CAPTURE_GUARD:-1}
         if [ ! -x "$LAUNCH" ]; then
             { echo "=== $(date '+%F %T') ERROR: no launcher in $R/steamplay (run tools/install.sh again); the game cannot start"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             osascript -e "display alert \"Tessera-macos\" message \"The Steam launcher is missing from $R/steamplay. Run Install Tessera.command again.\"" >/dev/null 2>&1 &

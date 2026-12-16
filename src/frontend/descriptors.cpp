@@ -211,6 +211,11 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     zero_mips = std::min<uint32_t>(nlvl - 1u, (uint32_t)std::floor(min_lod));
   }
   type = array_view_type(type);
+  const auto is_bc_dxgi = [](DXGI_FORMAT f) {
+    const uint32_t u = (uint32_t)f;
+    return (u >= 70u && u <= 84u) || (u >= 94u && u <= 99u);
+  };
+  if (is_bc_dxgi(rd.Format) && !is_bc_dxgi(resolved_srv_fmt)) r->mark_bc_cast_view();
   const bool need_obj_view = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
   if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl, need_obj_view, swizzle, zero_mips, plane)) {
     write_texture(d, id, min_lod);
@@ -304,6 +309,11 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     }
   }
   type = array_view_type(type);
+  const auto is_bc_dxgi = [](DXGI_FORMAT f) {
+    const uint32_t u = (uint32_t)f;
+    return (u >= 70u && u <= 84u) || (u >= 94u && u <= 99u);
+  };
+  if (is_bc_dxgi(r->desc().Format) && !is_bc_dxgi(resolved_uav_fmt)) r->mark_bc_cast_view();
   const bool need_obj_uav = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
   const uint32_t view_sl0 = type == mtltex::Type3D ? 0u : sl0;
   const uint32_t view_nsl = type == mtltex::Type3D ? 1u : nsl;
