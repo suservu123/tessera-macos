@@ -815,10 +815,16 @@ static void stall_dump(SwapChain *S, double idle) {
   if (Device *d = S->device) {
     if (d->zero_event)
       BERR("STALL: zero_event %llu of zero_serial %llu", (unsigned long long)d->zero_event.signaledValue, (unsigned long long)d->zero_serial);
+    if (d->mfx_m3_event)
+      BERR("STALL: mfx_m3_event %llu of %llu", (unsigned long long)d->mfx_m3_event.signaledValue, (unsigned long long)d->mfx_m3_seq);
+    if (d->rt_m3_event)
+      BERR("STALL: rt_m3_event %llu of %llu", (unsigned long long)d->rt_m3_event.signaledValue, (unsigned long long)d->rt_m3_seq);
     for (Queue *q : d->queues)
-      BERR("STALL: queue %p: submits %llu, timeline %llu, commits issued %llu done %llu, waited since commit %d", (void *)q,
-           (unsigned long long)q->submits, (unsigned long long)(q->timeline ? q->timeline.signaledValue : 0),
-           (unsigned long long)q->commits_issued.load(), (unsigned long long)q->commits_done.load(), (int)q->waited_since_commit.load());
+      BERR("STALL: queue %p: submits %llu, timeline %llu, commits issued %llu done %llu, waited since commit %d, def %zu, pwait %zu, bcb %zu, ob %d, bsig %zu",
+           (void *)q, (unsigned long long)q->submits, (unsigned long long)(q->timeline ? q->timeline.signaledValue : 0),
+           (unsigned long long)q->commits_issued.load(), (unsigned long long)q->commits_done.load(), (int)q->waited_since_commit.load(),
+           q->deferred.size(), q->pending_waits.size(), q->batched_cbs.size(), q->open_batch ? 1 : 0, q->batched_signals.size());
+    dump_sync_state(0);
   }
   thread_act_array_t th; mach_msg_type_number_t n = 0;
   if (task_threads(mach_task_self(), &th, &n) != KERN_SUCCESS) return;

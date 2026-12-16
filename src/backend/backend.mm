@@ -198,6 +198,11 @@ private:
   std::vector<id<MTLBuffer>> used_;
 };
 
+inline bool conformance_mode_on() {
+  static const bool on = live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0;
+  return on;
+}
+
 std::atomic<uint32_t> g_enc_start[6];
 std::atomic<uint32_t> g_late_passes;
 std::atomic<uint32_t> g_late_vs_barriers;
@@ -3808,7 +3813,7 @@ private:
     for (uint32_t i = 0; i < gfx_.rts.num_rts && i < D3DMTL_MAX_RTS; i++)
       if (gfx_.rts.rt[i].texture) pass_layers = std::max<uint32_t>(pass_layers, gfx_.rts.rt[i].layers);
     if (gfx_.rts.dsv.texture) pass_layers = std::max<uint32_t>(pass_layers, gfx_.rts.dsv.layers);
-    const uint8_t pso_rt_mask = gfx_.pso ? gfx_.pso->rt_mask : 0xffu;
+    const uint8_t pso_rt_mask = (conformance_mode_on() && gfx_.pso) ? gfx_.pso->rt_mask : 0xffu;
     const PendingClear *rt_clear[D3DMTL_MAX_RTS] = {};
     const PendingClear *ds_clear = nullptr;
     std::vector<PendingClear> taken;
@@ -4350,14 +4355,15 @@ private:
          (gfx_.pso->forced_sample_count == 1u && gfx_.pso->storage_sample_count > 1u))
             ? MsaaPosMode::Centered
             : MsaaPosMode::Standard;
+    const bool conf_sc_pass = conformance_mode_on();
     if (kind_ == Kind::Render && !gfx_.rts_dirty && !tir_cov_active_ && !tir_eval_active_ &&
         ((pass_remapped_ && !gfx_.pso->rt_remap_inherited) ||
          (pass_dropped_rt_ && (gfx_.pso->rt_mask & pass_map_conflict_mask_) != 0) ||
-         (!pass_remapped_ && (want_att_mask != pass_bound_rt_mask_ || dummy_fmt_mismatch)) ||
+         (!pass_remapped_ && ((conf_sc_pass ? (want_att_mask != pass_bound_rt_mask_) : ((want_att_mask & ~pass_bound_rt_mask_) != 0)) || dummy_fmt_mismatch)) ||
          (pass_remapped_ && ((cur_bound_mask & ~gfx_.pso->rt_mask) != 0 || want_dummy_mask != 0)) ||
          (!gfx_.rts.dsv.texture && gfx_.pso->vpd_depth && !pass_dummy_depth_ && !noattach_has_depth_) ||
          (cur_want_msaa_pos != pass_msaa_pos_mode_) ||
-         (pass_draws_ >= 512u && !pass_has_dontcare_store_))) {
+         (conf_sc_pass && pass_draws_ >= 512u && !pass_has_dontcare_store_))) {
       gfx_.rts_dirty = true;
     }
     if (gfx_.pso->writes_uav) clear_all_discarded();
@@ -4370,7 +4376,7 @@ private:
         g_query_splits++;
       }
     }
-    {
+    if (conformance_mode_on()) {
       bool need_bcopy = vb_bounds_.needs_ib(queue_->device, gfx_.ib.va, gfx_.ib.size, work_stamp_);
       if (!need_bcopy) {
         for (uint32_t i = 0; i < D3DMTL_MAX_VERTEX_BUFFERS; i++) {
@@ -12063,6 +12069,7 @@ MTL4CommitOptions *commit_options(Queue *q) {
   return commit_options_impl(q, nullptr, true);
 }
 bool trace_sync() { return trace_sync_impl(); }
+void dump_sync_state(uint64_t event) { dump_sync(event); }
 void flush_zero_pending(Device *d) { zero_new_textures(d, nullptr); }
 
 }

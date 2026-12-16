@@ -5,9 +5,14 @@ namespace d3d12mtl::backend {
 
 namespace {
 constexpr uint64_t kMaxBoundedCopyBytes = 16ull * 1024ull * 1024ull;
+inline bool vb_bounds_enabled() {
+  static const bool on = live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0;
+  return on;
+}
 }
 
 bool VbBoundsCache::needs_vb(Device *d, const d3dmtl_vertex_buffer &vb, uint64_t work_stamp) const {
+  if (!vb_bounds_enabled()) return false;
   if (!vb.va || !vb.size || vb.size > kMaxBoundedCopyBytes) return false;
   for (const auto &e : entries_) {
     if (!e.is_ib && e.src_va == vb.va && e.size == vb.size && e.stamp == work_stamp) return false;
@@ -19,6 +24,7 @@ bool VbBoundsCache::needs_vb(Device *d, const d3dmtl_vertex_buffer &vb, uint64_t
 }
 
 bool VbBoundsCache::needs_ib(Device *d, uint64_t va, uint32_t size, uint64_t work_stamp) const {
+  if (!vb_bounds_enabled()) return false;
   if (!va || !size || size > kMaxBoundedCopyBytes) return false;
   for (const auto &e : entries_) {
     if (e.is_ib && e.src_va == va && e.size == size && e.stamp == work_stamp) return false;

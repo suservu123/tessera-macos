@@ -5146,7 +5146,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
-  {
+  if (conf_sc) {
     auto fv = std::make_shared<PsoFormatVariants>();
     fv->rpd_template = [rpd copy];
     fv->vb_used_mask = vb_used_mask;

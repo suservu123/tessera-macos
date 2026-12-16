@@ -3785,7 +3785,7 @@ bool a64_hsr_masked() {
   return on;
 }
 bool a64_fbf() {
-  static const bool on = env_flag_on("D3D12MTL_A64_FBF");
+  static const bool on = env_flag_opt_in("D3D12MTL_A64_FBF");
   return on;
 }
 bool atomic64_emulation() {

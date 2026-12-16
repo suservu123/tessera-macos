@@ -889,6 +889,7 @@ bool ensure_tbo_graphics(Device *d, Pipeline *p);
 MTL4CommitOptions *commit_options(Queue *q);
 void flush_queue_waits_now(Queue *q);
 void flush_batched_cbs(Queue *q);
+void dump_sync_state(uint64_t event);
 bool trace_sync();
 bool atomic64_emulation();
 bool a64_rov();
