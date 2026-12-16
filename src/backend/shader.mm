@@ -1633,6 +1633,10 @@ static bool no_sample_nan0_on() {
   return on;
 }
 
+bool conformance_sidecar_enabled() {
+  return live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0;
+}
+
 CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, uint8_t int_rt_mask = 0,
                          IRShaderStage want = IRShaderStageInvalid) {
   Msc &m = msc();
@@ -1652,9 +1656,11 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, u
   if (m.IRCompilerSetValidationFlags && !msc_validate) m.IRCompilerSetValidationFlags(c.get(), IRCompilerValidationFlagNone);
   if (m.IRCompilerSetIntRTMask && int_rt_mask) m.IRCompilerSetIntRTMask(c.get(), int_rt_mask);
   if (m.IRCompilerEnableFP64Emulation && fp64_emu) m.IRCompilerEnableFP64Emulation(c.get(), true);
-  if (m.IRCompilerEnableFeedback) m.IRCompilerEnableFeedback(c.get(), true);
-  if (m.IRCompilerSupportGloballyCoherent) m.IRCompilerSupportGloballyCoherent(c.get(), true);
-  if (m.IRCompilerEnableGOSPayloadReadWAP) m.IRCompilerEnableGOSPayloadReadWAP(c.get(), true);
+  if (conformance_sidecar_enabled()) {
+    if (m.IRCompilerEnableFeedback) m.IRCompilerEnableFeedback(c.get(), true);
+    if (m.IRCompilerSupportGloballyCoherent) m.IRCompilerSupportGloballyCoherent(c.get(), true);
+    if (m.IRCompilerEnableGOSPayloadReadWAP) m.IRCompilerEnableGOSPayloadReadWAP(c.get(), true);
+  }
 
   static const bool no_sample_nan0 = no_sample_nan0_on();
   static const uint32_t compat = getenv("D3D12MTL_COMPAT") ? (uint32_t)strtoul(getenv("D3D12MTL_COMPAT"), nullptr, 16)
@@ -1845,10 +1851,6 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                    const uint8_t *rt_out_kinds = nullptr, bool a2c_guard = false,
                    IRInputTopology input_topology = IRInputTopologyUndefined, uint32_t msaa_flags = 0);
 
-bool conformance_sidecar_enabled() {
-  return live_value("D3D12MTL_CONFORMANCE_SIDECAR", 1.0) > 0.0;
-}
-
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
              std::vector<std::pair<std::string, uint32_t>> *vertex_inputs = nullptr,
@@ -1898,7 +1900,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       if (ss.comparison >= 1 && ss.comparison <= 8) { has_cmp_static_sampler = true; break; }
     }
   }
-  std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(std::clamp<uint32_t>(d->apple_family, 7u, 10u)) +
+  std::string head = "v" + std::to_string(conf_sc ? kCacheVersion : 3u) + "|" + msc_identity() + "|fam " + std::to_string(std::clamp<uint32_t>(d->apple_family, 7u, 10u)) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size, want) ? "|nobounds16" : "") +
                      (no_sample_nan0 ? "|nonan0" : "") +
@@ -3566,7 +3568,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     a->pso = (d3dmtl_handle)(uintptr_t)P;
     return D3DMTL_OK;
   }
-  const bool gfx_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
+  const bool gfx_tbo_snap = !conformance_sidecar_enabled() || d->uses_tbo_offset.load(std::memory_order_acquire);
   struct TboOvGuard {
     int prev;
     explicit TboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }
@@ -5445,7 +5447,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   Device *d = dev(a->device);
   auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
   std::string error;
-  const bool cs_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
+  const bool cs_tbo_snap = !conformance_sidecar_enabled() || d->uses_tbo_offset.load(std::memory_order_acquire);
   struct CsTboOvGuard {
     int prev;
     explicit CsTboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }
