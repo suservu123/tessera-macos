@@ -335,17 +335,37 @@ MetalfxReplayResult metalfx_encode_upscale(
   const NSUInteger mfx_dst_ox = cur_mfx ? 0 : out_off_x;
   const NSUInteger mfx_dst_oy = cur_mfx ? 0 : out_off_y;
 
+  const uint64_t fsr_owner = [&]() -> uint64_t {
+    uint64_t h = 14695981039346656037ull;
+    auto mix = [&](uint64_t v) {
+      h ^= v;
+      h *= 1099511628211ull;
+    };
+    mix((uint64_t)key.cf);
+    mix((uint64_t)key.df);
+    mix((uint64_t)key.mf);
+    mix((uint64_t)key.of);
+    mix((uint64_t)key.ow);
+    mix((uint64_t)key.oh);
+    mix(((uint64_t)key.dmv << 1) | (uint64_t)key.jmv);
+    return h;
+  }();
+
   bool used_dxmfsr = false;
-  if (cur_mfx && !want_m3_bridge && live_value("D3D12MTL_DXMFSR", 0.0) > 0.0) {
+  if (!want_m3_bridge && live_value("D3D12MTL_DXMFSR", 1.0) > 0.0) {
     DxmFsrFrame ff;
+    ff.owner = fsr_owner;
     ff.color = mfx_color;
     ff.depth = depth;
     ff.motion = motion;
     ff.dst = mfx_dst;
+    ff.exposure = auto_exposure ? nil : exposure;
     ff.in_w = in_w;
     ff.in_h = in_h;
     ff.out_w = out_w;
     ff.out_h = out_h;
+    ff.max_in_w = max_in_w;
+    ff.max_in_h = max_in_h;
     ff.col_ox = mfx_color_ox;
     ff.col_oy = mfx_color_oy;
     ff.dep_ox = depth_off_x;
@@ -354,6 +374,8 @@ MetalfxReplayResult metalfx_encode_upscale(
     ff.mv_oy = mv_off_y;
     ff.mv_w = disp_mv ? out_w : in_w;
     ff.mv_h = disp_mv ? out_h : in_h;
+    ff.out_ox = mfx_dst_ox;
+    ff.out_oy = mfx_dst_oy;
     ff.jitter_x = c->jitter_x;
     ff.jitter_y = c->jitter_y;
     ff.mv_scale_x = c->mv_scale_x;
@@ -361,9 +383,26 @@ MetalfxReplayResult metalfx_encode_upscale(
     ff.pre_exposure = c->pre_exposure;
     ff.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
     ff.depth_reversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
-    used_dxmfsr = dxmfsr_encode(d, cb, cnn_args, alloc_upload, ff);
+    ff.jittered_mv = key.jmv;
+    ff.output_res_mv = key.dmv;
+    ff.auto_exposure = key.ae;
+    ff.sr_follows = (cnn && cnn_sc && cur_mfx != nil);
+    id<MTLFence> (^prepare_fsr_cb)(void) = ^id<MTLFence>(void) {
+      if (cur_fence_signaled) return nil;
+      id<MTLFence> pre_fence = nil;
+      {
+        std::lock_guard<std::mutex> g(lock);
+        for (int fi = 0; fi < 4; fi++)
+          if (!pre_fences[fi]) pre_fences[fi] = [d->mtl newFence];
+        pre_fence = pre_fences[pre_fence_slot++ & 3u];
+      }
+      signal_fence(pre_fence);
+      return pre_fence;
+    };
+    used_dxmfsr = dxmfsr_encode(d, cb, cnn_args, alloc_upload, prepare_fsr_cb, ff);
     if (used_dxmfsr) res.extra_encoders++;
   }
+  if (!used_dxmfsr) dxmfsr_invalidate_owner(d, fsr_owner);
 
   if (want_m3_bridge) {
     id<MTLFXTemporalScaler> m3_sc = nil;
