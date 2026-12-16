@@ -491,8 +491,29 @@ public:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
       case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
       case D3DMTL_CMD_SET_BLEND_FACTOR:
-      case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_QUERY:
+      case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DEPTH_BOUNDS:
+      case D3DMTL_CMD_SET_VIEW_INSTANCE_MASK: case D3DMTL_CMD_QUERY:
         break;
+      case D3DMTL_CMD_SET_SHADING_RATE_IMAGE: {
+        auto *s = reinterpret_cast<const d3dmtl_cmd_set_shading_rate_image *>(h);
+        if (s->texture != 0 && s->texture != gfx_.vrs_image) { g_render_block_op[D3DMTL_CMD_SET_SHADING_RATE_IMAGE]++; return false; }
+        break;
+      }
+      case D3DMTL_CMD_DISCARD: {
+        auto *dc = reinterpret_cast<const d3dmtl_cmd_discard *>(h);
+        if (dc->texture) {
+          const bool has_sub = (dc->pad & (1u << 31)) != 0;
+          const uint32_t dlvl = dc->pad & 0xffu, dsl = (dc->pad >> 8) & 0x7fffu;
+          bool bound = pass_rts_.dsv.texture == dc->texture &&
+                       (!has_sub || (pass_rts_.dsv.level == dlvl && pass_rts_.dsv.slice == dsl));
+          for (uint32_t i = 0; i < pass_rts_.num_rts && i < D3DMTL_MAX_RTS && !bound; i++)
+            if (pass_rts_.rt[i].texture == dc->texture &&
+                (!has_sub || (pass_rts_.rt[i].level == dlvl && pass_rts_.rt[i].slice == dsl)))
+              bound = true;
+          if (bound) { g_render_block_op[D3DMTL_CMD_DISCARD]++; return false; }
+        }
+        break;
+      }
       case D3DMTL_CMD_RESOLVE_QUERIES: {
         if (!query_defer_ || ts_resolve_pending_.size() >= 512) {
           g_render_block_op[D3DMTL_CMD_RESOLVE_QUERIES]++;
@@ -1131,12 +1152,14 @@ private:
       app_barrier_ = true;
       if (c->flags & D3DMTL_BARRIER_VS_TRANS) pending_vs_trans_ = true;
 
-      if (kind_ == Kind::Compute && !(c->visibility & MTL4VisibilityOptionResourceAlias)) {
+      if (kind_ == Kind::Compute) {
         const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
+        const bool is_alias = (c->visibility & MTL4VisibilityOptionResourceAlias) != 0;
         const MTL4VisibilityOptions vis = (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
-        const MTLStages q_bb = cmp_barrier_scope_ ? ((MTLStages)c->before_stages & kComp) : kComp;
+        const MTLStages q_bb = (cmp_barrier_scope_ && !is_alias) ? ((MTLStages)c->before_stages & kComp) : kComp;
 
-        if (!cmp_synced_queue_ && ((MTLStages)c->after_stages & ~kComp) && q_bb) {
+        if ((!cmp_synced_queue_ && ((MTLStages)c->after_stages & ~kComp) && q_bb) ||
+            (is_alias && (!cmp_synced_queue_ || ((MTLStages)c->after_stages & ~kComp)))) {
           const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile | kComp;
           [compute_ barrierAfterQueueStages:kAll beforeStages:q_bb visibilityOptions:vis];
           sum_->barriers++;
@@ -1145,7 +1168,7 @@ private:
             unsynced_render_ = false;
           }
         }
-        if (!cmp_barrier_scope_) {
+        if (!cmp_barrier_scope_ || is_alias) {
           [compute_ barrierAfterEncoderStages:kComp beforeEncoderStages:kComp visibilityOptions:vis];
           note_cmp_barrier(kComp, kComp);
           sum_->barriers++;

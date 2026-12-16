@@ -1596,10 +1596,12 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
       switch (g[i].Type) {
       case D3D12_BARRIER_TYPE_GLOBAL: {
         const auto &b = g[i].pGlobalBarriers[j];
+        const bool alias_no_access =
+            b.AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || b.AccessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS;
         const uint64_t bst = sync_stages(b.SyncAfter);
         after |= sync_stages(b.SyncBefore);
         before |= bst;
-        vis |= kVisibilityDevice | kVisibilityResourceAlias;
+        vis |= kVisibilityDevice | (alias_no_access ? kVisibilityResourceAlias : 0u);
         flags |= D3DMTL_BARRIER_PASS | D3DMTL_BARRIER_BUFFER;
         if (num_cleared_tex_ || cleared_tex_overflow_) flags |= D3DMTL_BARRIER_CLEARED_TEX;
         if (bst & (kStageVertex | kStageObject | kStageMesh)) flags |= D3DMTL_BARRIER_VS_TRANS;
@@ -1611,13 +1613,14 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         const bool discard = (b.Flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) != 0;
         const bool alias_no_access =
             b.AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || b.AccessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS;
+        const bool layout_undef = b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
         if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter) &&
             !discard && !alias_no_access)
           break;
         const uint64_t bst = alias_no_access ? kStageAll : sync_stages(b.SyncAfter);
         after |= alias_no_access ? kStageAll : sync_stages(b.SyncBefore);
         before |= bst;
-        vis |= kVisibilityDevice | kVisibilityResourceAlias;
+        vis |= kVisibilityDevice | ((alias_no_access || discard || layout_undef) ? kVisibilityResourceAlias : 0u);
         if ((bst & (kStageVertex | kStageObject | kStageMesh)) &&
             (b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (b.AccessAfter & D3D12_BARRIER_ACCESS_SHADER_RESOURCE) ||
              alias_no_access))
@@ -1641,7 +1644,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         const uint64_t bst = alias_no_access ? kStageAll : sync_stages(b.SyncAfter);
         after |= alias_no_access ? kStageAll : sync_stages(b.SyncBefore);
         before |= bst;
-        vis |= kVisibilityDevice | kVisibilityResourceAlias;
+        vis |= kVisibilityDevice | (alias_no_access ? kVisibilityResourceAlias : 0u);
         flags |= D3DMTL_BARRIER_BUFFER;
         if (alias_no_access) flags |= D3DMTL_BARRIER_PASS;
         constexpr D3D12_BARRIER_ACCESS kVsBufAccess =
