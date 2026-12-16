@@ -5834,23 +5834,34 @@ public:
   void shutdown() {
     std::vector<pthread_t> to_join;
     std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> dropped;
+    std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> dropped_urgent;
     {
       std::lock_guard<std::mutex> g(m_);
       if (stopping_.load(std::memory_order_relaxed)) return;
       stopping_.store(true, std::memory_order_release);
       dropped.swap(jobs_);
+      dropped_urgent.swap(urgent_jobs_);
       to_join.swap(threads_);
-    }
-    for (auto &st : dropped) {
-      std::lock_guard<std::mutex> lg(st->m);
-      if (st->state == AsyncPso::Queued) {
-        st->create = nullptr;
-        st->state = AsyncPso::Done;
-        st->cv.notify_all();
-        g_pso_in_flight.fetch_sub(1, std::memory_order_relaxed);
+      if (has_urgent_thread_) {
+        to_join.push_back(urgent_thread_);
+        has_urgent_thread_ = false;
       }
     }
+    auto cancel_deque = [](auto &q) {
+      for (auto &st : q) {
+        std::lock_guard<std::mutex> lg(st->m);
+        if (st->state == AsyncPso::Queued) {
+          st->create = nullptr;
+          st->state = AsyncPso::Done;
+          st->cv.notify_all();
+          g_pso_in_flight.fetch_sub(1, std::memory_order_relaxed);
+        }
+      }
+    };
+    cancel_deque(dropped_urgent);
+    cancel_deque(dropped);
     cv_.notify_all();
+    urgent_cv_.notify_all();
     for (pthread_t t : to_join) pthread_join(t, nullptr);
   }
   uint32_t enqueue(std::shared_ptr<AsyncPso> st) {
@@ -5889,25 +5900,53 @@ public:
     cv_.notify_one();
     return in_flight;
   }
+  void promote_urgent(const std::shared_ptr<AsyncPso> &st) {
+    if (!st) return;
+    {
+      std::lock_guard<std::mutex> lg(st->m);
+      if (st->state != AsyncPso::Queued) return;
+    }
+    std::lock_guard<std::mutex> g(m_);
+    if (stopping_.load(std::memory_order_relaxed)) return;
+    if (!has_urgent_thread_) {
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
+      if (pthread_create(&urgent_thread_, &attr, &PsoPool::urgent_worker_entry, this) == 0)
+        has_urgent_thread_ = true;
+      pthread_attr_destroy(&attr);
+    }
+    urgent_jobs_.push_back(st);
+    urgent_cv_.notify_one();
+    cv_.notify_one();
+  }
   void shrink_if_empty() {
     std::lock_guard<std::mutex> g(m_);
     if (jobs_.empty()) {
       decltype(jobs_) empty;
       jobs_.swap(empty);
     }
+    if (urgent_jobs_.empty()) {
+      decltype(urgent_jobs_) empty;
+      urgent_jobs_.swap(empty);
+    }
   }
   void drain_device(uint64_t dev_h) {
     std::vector<std::shared_ptr<AsyncPso>> cancelled;
     {
       std::unique_lock<std::mutex> l(m_);
-      for (auto it = jobs_.begin(); it != jobs_.end(); ) {
-        if ((*it)->dev_handle == dev_h) {
-          cancelled.push_back(std::move(*it));
-          it = jobs_.erase(it);
-        } else {
-          ++it;
+      auto erase_dev = [&](auto &q) {
+        for (auto it = q.begin(); it != q.end(); ) {
+          if ((*it)->dev_handle == dev_h) {
+            cancelled.push_back(std::move(*it));
+            it = q.erase(it);
+          } else {
+            ++it;
+          }
         }
-      }
+      };
+      erase_dev(urgent_jobs_);
+      erase_dev(jobs_);
     }
     for (auto &st : cancelled) {
       std::lock_guard<std::mutex> lg(st->m);
@@ -5927,6 +5966,30 @@ private:
     static_cast<PsoPool *>(arg)->worker_loop();
     return nullptr;
   }
+  static void *urgent_worker_entry(void *arg) {
+    static_cast<PsoPool *>(arg)->urgent_worker_loop();
+    return nullptr;
+  }
+  void urgent_worker_loop() {
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+    pthread_setname_np("d3d12mtl.pso.urgent");
+    for (;;) {
+      std::shared_ptr<AsyncPso> job;
+      {
+        std::unique_lock<std::mutex> l(m_);
+        urgent_cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !urgent_jobs_.empty(); });
+        if (stopping_.load(std::memory_order_relaxed)) break;
+        job = std::move(urgent_jobs_.front());
+        urgent_jobs_.pop_front();
+        running_++;
+      }
+      run_async_job(job);
+      {
+        std::lock_guard<std::mutex> l(m_);
+        if (--running_ == 0) idle_cv_.notify_all();
+      }
+    }
+  }
   void worker_loop() {
 
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
@@ -5935,10 +5998,15 @@ private:
       std::shared_ptr<AsyncPso> job;
       {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !jobs_.empty(); });
+        cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !urgent_jobs_.empty() || !jobs_.empty(); });
         if (stopping_.load(std::memory_order_relaxed)) break;
-        job = std::move(jobs_.front());
-        jobs_.pop_front();
+        if (!urgent_jobs_.empty()) {
+          job = std::move(urgent_jobs_.front());
+          urgent_jobs_.pop_front();
+        } else {
+          job = std::move(jobs_.front());
+          jobs_.pop_front();
+        }
         running_++;
       }
       run_async_job(job);
@@ -5950,9 +6018,13 @@ private:
   }
   std::mutex m_;
   std::condition_variable cv_;
+  std::condition_variable urgent_cv_;
   std::condition_variable idle_cv_;
   std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> jobs_;
+  std::deque<std::shared_ptr<AsyncPso>, PsoZoneAllocator<std::shared_ptr<AsyncPso>>> urgent_jobs_;
   std::vector<pthread_t> threads_;
+  pthread_t urgent_thread_{};
+  bool has_urgent_thread_ = false;
   std::atomic<bool> stopping_{false};
   unsigned num_workers_ = 0;
   uint32_t running_ = 0;
@@ -6095,6 +6167,8 @@ Pipeline *resolve_pso(Pipeline *p, bool can_skip) {
     return p;
   }
   double t0 = CACurrentMediaTime();
+  if (pthread_get_stacksize_np(pthread_self()) < (4u << 20))
+    pso_pool().promote_urgent(p->async);
   Pipeline *r = p->async->wait();
   g_async_waits++;
   g_async_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);

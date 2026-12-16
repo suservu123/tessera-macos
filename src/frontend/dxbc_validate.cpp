@@ -304,7 +304,7 @@ bool validate_shader_container(const D3D12_SHADER_BYTECODE &bc, bool required, b
           if (ch < 0x20 || ch > 0x7e) return false;
         }
         const bool sv_ok = (sys_val <= 25u) || (sys_val >= 64u && sys_val <= 70u);
-        if (!sv_ok || comp_type < 1u || comp_type > 3u) return false;
+        if (!sv_ok || comp_type < 1u || comp_type > 9u) return false;
         if (reg >= 32u && reg != 0xffffffffu) return false;
         if ((mask & ~0xfu) != 0 || (rw_mask & ~0xfu) != 0 || pad0 != 0 || pad1 != 0) return false;
       }
