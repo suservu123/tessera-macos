@@ -1,6 +1,3 @@
-// M4 large descriptor heaps: 300,000 SRVs, each a one-element view of a different element of one
-// buffer (element e holds e * 3 + 1), read through an unbounded descriptor range and through SM 6.6
-// ResourceDescriptorHeap, at indices spread over the whole heap.
 #include "test_common.hpp"
 #include "bindless_cs66.h"
 

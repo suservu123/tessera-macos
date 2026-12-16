@@ -1,9 +1,3 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// End-to-end D3D12 -> Metal 4 DXM-SR V4.2 TNR Super-Resolution Test (MTL_DEBUG_LAYER=1):
-// Verifies all 6 quality presets (Native/DLAA 1.00x down to Ultra Performance 0.33x) route and execute cleanly
-// through Apple MTL4FXTemporalScaler + DXM-SR V4.2 TNR (Auto Bayer 2x2 De-Dither, YCoCg Chroma Lock, Bounded RCAS).
-// Also verifies live preset transitions on the same output target and RG11B10Float +Inf highlight safety.
-
 #include "test_common.hpp"
 #include "d3d12mtl_abi.h"
 #include "d3d12mtl_metalfx.h"
@@ -80,7 +74,6 @@ int main() {
     return r;
   };
 
-  // Allocate full-size dynamic-resolution-capable input textures + output UAV texture (tests live preset switching too!)
   ID3D12Resource *color  = make_tex(OW, OH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
   ID3D12Resource *depth  = make_tex(OW, OH, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE);
   ID3D12Resource *motion = make_tex(OW, OH, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -112,7 +105,6 @@ int main() {
     }
   }
 
-  // Clear depth & zero motion once
   g.begin();
   const float zero4[4] = {0, 0, 0, 0};
   g.list->ClearRenderTargetView(cpu_start(rheap), zero4, 0, nullptr);
@@ -162,7 +154,6 @@ int main() {
       D3D12_RESOURCE_BARRIER to_srv = transition(color, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &to_srv);
 
-      // Test explicit NGX flag on frames 0..1 and automatic resolution-ratio routing on frames 2..3!
       d3dmtl_metalfx_params mp = {};
       mp.version      = D3DMTL_METALFX_VERSION_2;
       mp.flags        = (f == 0 ? D3DMTL_MFX_RESET : 0u) | D3DMTL_MFX_DEPTH_REVERSED | D3DMTL_MFX_DISPLAY_RES_MV |

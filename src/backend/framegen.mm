@@ -1,5 +1,3 @@
-// Frame generation: built-in DXM-FG Next v5.3 (default) and legacy ANR FG-V.B20 neural 2x/3x
-// interpolation, async drawable presenter, and closed-loop display-aware frame pacing.
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include "present_internal.hpp"
@@ -28,15 +26,15 @@ struct AnrConvert {
   float white_nits;
   uint32_t ui_mode;
   float ui_noise_floor;
-  uint32_t anr_w, anr_h; // the network's size (D3D12MTL_ANR_SCALE); width/height are the output's
-  float sharp;           // export: contrast-adaptive sharpening of the upscaled generated frame
-  uint32_t flags;        // bit 0: ANR_DEBUG, bit 1: ANR_GUARD, bit 2: FG_DETAIL, bit 3: prev_real_ok, bit 4: has_phase_mv
-  float mv_px;           // one render pixel in motion-texture units (1 / mv_scale)
-  float clean_nits;      // encoding bit 128: the nits of a HUD-less float colour's 1.0 (D3D12MTL_ANR_CLEAN_NITS)
-  float phase;           // interpolation phase t in (0, 1) for scaled Laplacian detail restore & real-frame blend
-  float mv_out_x;        // motion -> full-res output-pixel scale X
-  float mv_out_y;        // motion -> full-res output-pixel scale Y
-  uint32_t menu_slot;    // 0..3 slot in menu_buf for anr_menu_detect
+  uint32_t anr_w, anr_h;
+  float sharp;
+  uint32_t flags;
+  float mv_px;
+  float clean_nits;
+  float phase;
+  float mv_out_x;
+  float mv_out_y;
+  uint32_t menu_slot;
 };
 static_assert(sizeof(AnrConvert) == 76, "AnrConvert ABI");
 
@@ -52,8 +50,6 @@ struct FgPacerShared {
   std::vector<double> all_dts;
 };
 
-// Standalone helper outside any C++ [&] lambda so Clang's Objective-C block runtime copy-constructs
-// std::shared_ptr values into the heap block instead of capturing a stack lambda's `this`.
 static void attach_fg_presented_handler(id<CAMetalDrawable> drw, std::shared_ptr<FgPacerShared> ps_keep,
                                         bool pace_log_keep, bool real_keep,
                                         double submit_keep, double input_keep,
@@ -137,14 +133,14 @@ struct AnrState {
   unsigned menu_next_slot = 0;
   d3d12mtl::FgMenuHysteresis menu_hyst;
   uint32_t w = 0, h = 0;
-  uint32_t aw = 0, ah = 0; // the network's size (D3D12MTL_ANR_SCALE)
+  uint32_t aw = 0, ah = 0;
   int color_enc = -1;
   MTLPixelFormat out_fmt = MTLPixelFormatInvalid;
   MTLPixelFormat src_fmt = MTLPixelFormatInvalid;
   MTLPixelFormat int_fmt = MTLPixelFormatInvalid;
   std::atomic<bool> have_history{false};
   bool swap_pending = false;
-  bool prev_real_ok = false; // real_copy of the other set holds the previous real frame
+  bool prev_real_ok = false;
   std::atomic<bool> shutting_down{false};
   double last_wall = 0;
   std::string fail_key;
@@ -205,8 +201,6 @@ struct AnrState {
   }
 };
 
-// Waits (bounded) until the frame generation queue has finished everything committed to it (and
-// the worker thread has run every job it was given).
 void fg_queue_idle(SwapChain *S) {
   const bool was_shutting_down = S->fg_shutting_down.exchange(true, std::memory_order_acq_rel);
   if (S->anr) {
@@ -240,15 +234,14 @@ void fg_destroy(SwapChain *S) {
   }
 }
 
-// ---- ANR frame generation state (one game at a time) ----
 namespace {
 struct FgFrame {
   id<MTLTexture> depth, motion, hudless;
   d3dmtl_cmd_metalfx_fg_prepare p;
-  bool estimated = false; // motion from flow_frame (D3D12MTL_FG_FORCE): no HUD-less image
+  bool estimated = false;
   uint64_t seq = 0;
 };
-std::mutex &fg_lock = *new std::mutex; // never destroyed: presents can race the process exit
+std::mutex &fg_lock = *new std::mutex;
 FgFrame fg_latest;
 uint64_t fg_taken = 0;
 
@@ -661,7 +654,7 @@ kernel void anr_export(texture2d<float, access::read> pq          [[texture(0)]]
   output.write(float4(rgb, 1.f), gid);
 }
 )";
-} // namespace
+}
 
 void fg_record_impl(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<MTLTexture> motion,
                     id<MTLTexture> hudless) {
@@ -724,7 +717,6 @@ static std::string resolve_anr_runtime_dir(uint32_t w, uint32_t h) {
   return "";
 }
 
-// D3D12MTL_FG_ENGINE: "next" (default, built-in DXM-FG Next v3.2) or "anr" (legacy external ANR FG-V.B20).
 static bool fg_use_next() {
   const char *e = getenv("D3D12MTL_FG_ENGINE");
   if (!e || !*e) return true;
@@ -742,15 +734,20 @@ std::atomic<int> g_hotkey_mode{kHotkeyUnset};
 std::atomic<double> g_last_hotkey_ts{0.0};
 std::atomic<double> g_osd_until{0.0};
 std::atomic<int> g_osd_mode{2};
+std::atomic<bool> g_game_has_mfg{false};
+std::atomic<bool> g_fg_active{false};
 
 const char *fg_mode_name(int m) {
   if (fg_use_next()) return m >= 3 ? "DXM-FG 3x" : "DXM-FG 2x";
   return m >= 3 ? "ANR 3x" : "ANR 2x";
 }
-} // namespace
+}
 
-// D3D12MTL_FG_STATE=<file> (the Steam tool: one per game): the last mode picked with the hotkey, so a restart starts in
-// it. Only when D3D12MTL_ANR_FG is not set (a launch flag wins).
+bool fg_hotkey_enabled() {
+  if (const char *e = getenv("D3D12MTL_GAME_HAS_MFG"); e && *e) return e[0] == '0';
+  return !g_game_has_mfg.load(std::memory_order_acquire);
+}
+
 static const char *fg_state_file() {
   static const char *f = getenv("D3D12MTL_ANR_FG") ? nullptr : getenv("D3D12MTL_FG_STATE");
   return f && *f ? f : nullptr;
@@ -783,13 +780,13 @@ int fg_effective_mode() {
 }
 
 void fg_cycle_hotkey_mode(const char *source) {
+  if (!fg_hotkey_enabled()) return;
+  if (!g_fg_active.load(std::memory_order_acquire) && live_value("D3D12MTL_FG_FORCE", 0) <= 0) return;
   const double now = CACurrentMediaTime();
   const double prev = g_last_hotkey_ts.load(std::memory_order_relaxed);
   if (now - prev < 0.22) return;
   g_last_hotkey_ts.store(now, std::memory_order_relaxed);
 
-  // When in-game FG is enabled, Option+G / F9 strictly toggles between 2x and 3x
-  // (turning FG off completely is handled by the game's own Frame Generation menu toggle).
   const int cur = fg_effective_mode();
   if (cur < 0) return;
   const int next = (cur >= 3) ? 2 : 3;
@@ -802,15 +799,21 @@ void fg_cycle_hotkey_mode(const char *source) {
        source ? source : "key", fg_mode_name(cur), fg_mode_name(next));
 }
 
-// The game's own frame generation setting (DLSS multi-frame count): follows ANR's mode when it changes.
-void fg_game_mode(int mode) {
+void fg_game_mode(int mode, bool game_has_mfg) {
+  g_game_has_mfg.store(game_has_mfg, std::memory_order_release);
+  if (game_has_mfg) {
+    g_osd_until.store(0.0, std::memory_order_release);
+    static std::atomic<int> last_mfg{0};
+    if (last_mfg.exchange(mode) == mode) return;
+    g_hotkey_mode.store(mode, std::memory_order_release);
+    BERR("Frame generation: game menu selected %s (native MFG active; Option+G disabled, no OSD)", fg_mode_name(mode));
+    return;
+  }
   fg_load_saved_mode();
-  static std::atomic<int> last{0};
-  if (last.exchange(mode) == mode) return;
-  g_hotkey_mode.store(mode, std::memory_order_release);
-  g_osd_mode.store(mode, std::memory_order_release);
-  g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
-  BERR("Frame generation: the game asks for %s", fg_mode_name(mode));
+  int unset = kHotkeyUnset;
+  if (g_hotkey_mode.compare_exchange_strong(unset, mode)) {
+    BERR("Frame generation: game menu enabled %s (no native MFG; Option+G / F9 switches 2x <-> 3x)", fg_mode_name(mode));
+  }
 }
 
 bool fg_osd_state(int *mode_out, float *alpha_out) {
@@ -842,9 +845,6 @@ static void pack_anr_frame_constants(uint32_t uw, uint32_t uh, uint32_t rw, uint
   memcpy(out + 76, camera, sizeof(camera));
 }
 
-// ANR FG-V.B20 neural 2x / 3x frame generation on the presenting queue.
-// Returns true when generated + real frames were presented; sets *primed = true when the first/reset
-// frame primed ANR history so the caller presents the real frame on its own.
 static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f, int mult, bool *primed) {
   *primed = false;
   Device *d = S->device;
@@ -865,8 +865,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const MTLPixelFormat out_fmt = anr_writeable_out_format(src.pixelFormat);
 
   const bool use_next = fg_use_next();
-  // DXM-FG Next v3.2 runs at 1.0x native by default (1.71 ms 2x / 2.57 ms 3x at 1728x1117 on M1 Pro);
-  // legacy ANR FG-V.B20 defaults to 0.8x to save GPU time. D3D12MTL_ANR_SCALE overrides either.
+
   const double anr_scale = std::clamp(live_value("D3D12MTL_ANR_SCALE", use_next ? 1.0 : 0.8), 0.25, 1.0);
   uint32_t aw = uw, ah = uh;
   if (anr_scale < 0.999) {
@@ -975,8 +974,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       A->depth = mk_tex(MTLPixelFormatR32Float, MTLTextureUsageShaderWrite, true);
       A->motion = mk_tex(MTLPixelFormatRG16Float, MTLTextureUsageShaderWrite, true);
     }
-    // For use_next, A->motion is allocated lazily only when !dxm_direct_mv (saves ~8-16 MB VRAM + full-res copy!).
-    // A->generated and A->out[s][1..2] are allocated lazily only when !direct_export or 3x/4x needs them.
+
     for (int s = 0; s < 2; s++) {
       A->out[s][0] = mk_tex(out_fmt, MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget);
       A->real_copy[s] = mk_tex(src.pixelFormat, 0);
@@ -999,7 +997,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
       ok_slots = false;
     }
     for (int i = 0; i < 4; i++) {
-      // 4 x 128B sub-slices per frame slot: [0] = import/menu, [1..3] = export phases 0..2
+
       A->constants[i] = [d->mtl newBufferWithLength:4 * 128 options:MTLResourceStorageModeShared];
       if (A->constants[i]) d->add(A->constants[i]);
       else ok_slots = false;
@@ -1055,15 +1053,14 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     A->have_history = false;
     A->swap_pending = false;
     const int eff_m = mult >= 3 ? 3 : 2;
-    g_osd_mode.store(eff_m, std::memory_order_release);
-    g_osd_until.store(CACurrentMediaTime() + 2.6, std::memory_order_release);
+    const char *hk_note = fg_hotkey_enabled() ? "Option+G / F9 switches 2x <-> 3x" : "game MFG menu controls multiplier";
     if (use_next) {
-      BERR("DXM-FG Next v5.3 (Metal 4 built-in) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
-           uw, uh, aw, ah, rw, rh, color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
+      BERR("DXM-FG Next v5.3 (Metal 4 built-in) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; %s)",
+           uw, uh, aw, ah, rw, rh, color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m, hk_note);
     } else {
-      BERR("ANR frame generation: %s (%s) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; Option+G / F9 switches 2x <-> 3x)",
+      BERR("ANR frame generation: %s (%s) ready at %ux%u, network %ux%u (render %ux%u, encoding %s, mode %dx; %s)",
            A->rt->release_name().c_str(), A->rt->backend_name().c_str(), uw, uh, aw, ah, rw, rh,
-           color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m);
+           color_enc == 1 ? "srgb8" : color_enc == 0 ? "scrgb16" : "pq10", eff_m, hk_note);
     }
   }
   d->commit_residency();
@@ -1096,10 +1093,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   }
   id<MTLTexture> clean_src = use_hudless ? f.hudless : src;
   id<MTLTexture> ui_src = use_hudless ? src : nil;
-  // estimated motion: keep static pixels of the real frame (HUD); needs the previous real frame (async path)
-  const bool game_dlssg = (f.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO)) != 0; // DLSS-G: its HUD-less colour is another format, so the HUD is kept as static pixels
-  // DXM-FG Next handles static HUD lock natively inside fg_synth_phase (depth-guarded, zero extra export pass),
-  // so it only uses anr_export UI compositing when the game supplies a separate HUD-less texture (ui_mode == 2).
+
+  const bool game_dlssg = (f.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO)) != 0;
+
   const bool dxm_hud_lock = use_next && !use_hudless && live_value("D3D12MTL_FG_HUD", 1.0) > 0.0;
   const bool keep_static = !use_next && !use_hudless && (f.estimated || game_dlssg) && A->prev_real_ok &&
                            live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0 && live_value("D3D12MTL_FG_HUD", 1.0) > 0.0;
@@ -1110,21 +1106,19 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const bool clean_srgb = is_srgb_tex_format(clean_src.pixelFormat);
   const bool ui_srgb = is_srgb_tex_format(src.pixelFormat);
   const bool out_linear = is_srgb_tex_format(src.pixelFormat);
-  // A float HUD-less colour next to a PQ back buffer (Streamline's, Cyberpunk): linear, brought to PQ codes in the shaders.
+
   const bool clean_lin = use_hudless && live_value("D3D12MTL_ANR_CLEAN_LIN", 0.0) > 0.0 && color_enc == 2 && (clean_src.pixelFormat == MTLPixelFormatRG11B10Float || clean_src.pixelFormat == MTLPixelFormatRGBA16Float);
   const float clean_nits = (float)live_value("D3D12MTL_ANR_CLEAN_NITS", 203.0);
   const bool detail_restore = live_value("D3D12MTL_FG_DETAIL", 1.0) > 0.0;
   const bool menu_detect_on = use_hudless && A->pso_menu_detect && A->menu_buf &&
                               live_value("D3D12MTL_FG_MENU_DETECT", 1.0) > 0.0;
 
-  // DXM-FG Next operates in perceptual [0, 1]: SDR (color_enc==1) and HDR10 PQ (color_enc==2) pass through natively,
-  // while linear scRGB HDR (color_enc==0) round-trips through PQ 203-nit encode/decode in anr_import/anr_export.
   const bool native_pass = use_next ? (color_enc != 0) : is_v2;
   const bool color_native = !use_next && !clean_srgb && (is_v2 ? format_matches_anr_v2_native(clean_src.pixelFormat, A->rt->encoding())
                                                                : (color_enc == 2 && clean_src.pixelFormat == MTLPixelFormatRGB10A2Unorm));
   const bool dm_native = !use_next && depth.pixelFormat == MTLPixelFormatR32Float && motion.pixelFormat == MTLPixelFormatRG16Float &&
                          rw == uw && rh == uh;
-  // A smaller network needs the import (downsample) and the export (upsample) passes.
+
   const bool tracking = live_value("D3D12MTL_ANR_DEBUG", 0.0) > 0.0;
   const bool guards = live_value("D3D12MTL_ANR_GUARD", use_next ? 0.0 : 1.0) > 0.0;
   const bool direct_import = !use_next && !anr_scaled && !guards && color_native && dm_native;
@@ -1133,9 +1127,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                              (use_next ? (color_enc != 0)
                                        : (is_v2 ? format_matches_anr_v2_native(out_fmt, A->rt->encoding())
                                                 : (color_enc == 2 && out_fmt == MTLPixelFormatRGB10A2Unorm)));
-  // DXM-FG Next v5.3 zero-copy import fast paths:
-  //   - Direct render-res motion read inside fg_prepare_half (eliminates full-res A->motion copy + VRAM!)
-  //   - Hardware DMA copyFromTexture for hist_color (UNORM format match) & hist_depth (R32Float 1:1)
+
   const uint32_t mv_w = std::min<uint32_t>(rw, (uint32_t)motion.width);
   const uint32_t mv_h = std::min<uint32_t>(rh, (uint32_t)motion.height);
   const bool dxm_direct_mv = use_next && !anr_scaled && !guards && !tracking &&
@@ -1154,7 +1146,6 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const uint32_t enc_bits = (uint32_t)color_enc | (native_pass ? 8u : 0u) | (clean_srgb ? 16u : 0u) | (ui_srgb ? 32u : 0u) |
                             (out_linear ? 64u : 0u) | (clean_lin ? 128u : 0u);
 
-  // Zero-wait 32x32-tile UI/Menu auto-pause check (80% / 90% Schmitt-trigger hysteresis).
   if (menu_detect_on) {
     const uint64_t done_tl = q->timeline.signaledValue;
     int best_s = -1;
@@ -1219,7 +1210,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   }
 
   const unsigned phase_cnt = (unsigned)(eff_mult - 1);
-  // Lazily allocate A->generated (only when anr_export runs) and extra phase outputs (only in 3x/4x).
+
   {
     bool need_commit = false;
     auto mk_lazy = [&](MTLPixelFormat fmt, uint32_t tw, uint32_t th, MTLTextureUsage usage) -> id<MTLTexture> {
@@ -1252,10 +1243,9 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const unsigned set_idx = A->next_set;
   const bool async_present = live_value("D3D12MTL_ANR_ASYNC_PRESENT", 1.0) > 0.0;
   const int ll_mode = pacing_effective_low_latency(S);
-  // FG 2x/3x needs 3 drawables so nextDrawable never starves mid-cycle.
+
   if (S->layer && S->layer.maximumDrawableCount < 3) S->layer.maximumDrawableCount = 3;
-  // Live-switchable FG queue depth: 1 under Apple Low Latency / Reflex On(+Boost) (cuts 1 full real frame = ~20-30 ms),
-  // 2 when Reflex/Low Latency is Off; explicit D3D12MTL_FG_QUEUE_DEPTH overrides.
+
   const int env_fg_q = (int)live_value("D3D12MTL_FG_QUEUE_DEPTH", -1.0);
   const int target_depth = (env_fg_q >= 1) ? std::clamp(env_fg_q, 1, 2) : (ll_mode >= 1 ? 1 : 2);
   double this_backlog = 0.0;
@@ -1355,8 +1345,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     q->release_allocator(alloc, q->submits);
   };
 
-  const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);   // export: output size
-  const MTLSize n_groups = MTLSizeMake((aw + 15) / 16, (ah + 15) / 16, 1);   // import: network size
+  const MTLSize h_groups = MTLSizeMake((uw + 15) / 16, (uh + 15) / 16, 1);
+  const MTLSize n_groups = MTLSizeMake((aw + 15) / 16, (ah + 15) / 16, 1);
   const MTLSize h_threads = MTLSizeMake(16, 16, 1);
   const bool record_menu = menu_detect_on && (A->menu_done[slot] == 0 || q->timeline.signaledValue >= A->menu_done[slot]);
   auto dispatch_menu_in_enc = [&](id<MTL4ComputeCommandEncoder> enc) {
@@ -1496,7 +1486,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     id<MTL4CommandAllocator> alloc1 = q->acquire_allocator();
     id<MTL4CommandBuffer> cb1 = [d->mtl newCommandBuffer];
     [cb1 beginCommandBufferWithAllocator:alloc1];
-    // Fold real_copy into the FG compute encoder instead of opening an extra encoder + MTLStageAll barrier.
+
     extras.retire = ^(id encoder) {
       [(id<MTL4ComputeCommandEncoder>)encoder copyFromTexture:src toTexture:A->real_copy[set_idx]];
     };
@@ -1623,7 +1613,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcb = [d->mtl newCommandBuffer];
         [pcb beginCommandBufferWithAllocator:pa];
         if (id<MTLResidencySet> rs = S->layer.residencySet) [pcb useResidencySet:rs];
-        if (S->up_active) { // scaled to the window's size first
+        if (S->up_active) {
           tex = upscale_encode(S, q, pcb, tex);
           id<MTL4ComputeCommandEncoder> be = [pcb computeCommandEncoder];
           [be barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1655,7 +1645,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcbs[] = {pcb};
         [A->pq commit:pcbs count:1];
         [A->pq signalDrawable:drw];
-        // Closed-loop hardware presentedTime feedback + real scanout latency telemetry.
+
         attach_fg_presented_handler(drw, ps_ref, pace_log_on, is_real, t_submit, t_input, ll_scan_ref, ll_tot_ref);
         if (after > 0.0005 && (present_fg_allowed() || probing)) [drw presentAfterMinimumDuration:after];
         else [drw present];
@@ -1686,7 +1676,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     return true;
   }
 
-  A->prev_real_ok = false; // this path keeps no copy of the real frame
+  A->prev_real_ok = false;
   const double t_gen0 = CACurrentMediaTime();
   id<CAMetalDrawable> gen0 = [S->layer nextDrawable];
   const double w_gen0 = CACurrentMediaTime() - t_gen0;
@@ -1756,7 +1746,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
 
 static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame &f) {
   const int eff_mode = fg_effective_mode();
-  if (eff_mode < 0) { // Hotkey bypassed FG (1x Off)
+  if (eff_mode < 0) {
     if (S->anr) { S->anr->wait_idle(); S->anr->have_history = false; }
     return false;
   }
@@ -1782,14 +1772,53 @@ static bool fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgFrame
     }
   }
 
+  if (live_value("D3D12MTL_FG_AUTO_STANDBY", 1.0) > 0.0 && live_value("D3D12MTL_FG_FORCE", 0.0) <= 0.0 &&
+      S->fg_period > 0.0) {
+    static std::mutex &sb_lock = *new std::mutex;
+    struct StandbyState { uint32_t hi_streak = 0, lo_streak = 0; bool standby = false; };
+    static auto &sb_map = *new std::unordered_map<SwapChain *, StandbyState>;
+    const double disp_hz = std::max(60.0, present_display_refresh_hz(S));
+    const double fps = 1.0 / S->fg_period;
+    bool in_standby = false;
+    {
+      std::lock_guard<std::mutex> g(sb_lock);
+      auto &st = sb_map[S];
+      if (!st.standby) {
+        if (fps >= disp_hz * 0.94) {
+          if (++st.hi_streak >= 30u) {
+            st.standby = true;
+            st.lo_streak = 0;
+            BLOG("Frame generation standby: native %.1f fps already near %.0f Hz display", fps, disp_hz);
+          }
+        } else {
+          st.hi_streak = 0;
+        }
+      } else {
+        if (fps < disp_hz * 0.85) {
+          if (++st.lo_streak >= 8u) {
+            st.standby = false;
+            st.hi_streak = 0;
+            BLOG("Frame generation resumed from standby: native %.1f fps", fps);
+          }
+        } else {
+          st.lo_streak = 0;
+        }
+      }
+      in_standby = st.standby;
+    }
+    if (in_standby) {
+      if (S->anr) { S->anr->wait_idle(); S->anr->have_history = false; }
+      return false;
+    }
+  }
+
   bool primed = false;
   if (anr_fg_present(S, q, src, f, eff_mode, &primed)) return true;
   return false;
 }
 
-
 static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
-  S->fps_n += mult; // displayed frames
+  S->fps_n += mult;
   const double t = CACurrentMediaTime();
   if (S->fps_t0 == 0) S->fps_t0 = t;
   if (t - S->fps_t0 < 5.0) return;
@@ -1808,7 +1837,7 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
   BLOG("gpu idle (game queue): %.1f ms over %.1f s in %llu gaps (%.1f ms per real frame); %.1f ms of it waiting for work the CPU "
        "committed late",
        gu / 1000.0, t - S->fps_t0, (unsigned long long)gn, gu / 1000.0 / real_frames, gc / 1000.0);
-  { // the per-pass and per-site reports (D3D12MTL_PASS_PROFILE / D3D12MTL_PROFILE) per real frame, as without FG
+  {
     std::string pp = pass_profile_report(real_frames);
     if (!pp.empty()) BLOG("%s", pp.c_str());
   }
@@ -1816,12 +1845,6 @@ static void fg_count_and_log(SwapChain *S, uint32_t mult, const char *engine) {
   S->fps_n = 0;
 }
 
-
-// ---- D3D12MTL_FG_FORCE (the Steam tool's -dxm-fg): frame generation for games that give us no depth or motion ----
-// Motion is estimated from the presented frames: luma at 1/4, 1/8 and 1/16 of the size, block matching coarse to fine
-// (radius 4 at 1/16, then 2 and 2), against the previous frame's pyramid. Motion is in 1/4-size pixels, from the
-// current pixel to where it was in the previous frame (as FSR's); depth is a constant. The UI is not known: still UI
-// stays (its motion is 0), moving UI may smear.
 namespace {
 NSString *const kFlowSource = @R"(
 #include <metal_stdlib>
@@ -1879,13 +1902,13 @@ kernel void flow_fill(texture2d<float, access::write> dst [[texture(0)]], uint2 
   if (g.x < dst.get_width() && g.y < dst.get_height()) dst.write(float4(0.5f), g);
 }
 )";
-} // namespace
+}
 
 struct FlowState {
-  uint32_t w = 0, h = 0, enc = 0; // source size, encoding (0 scRGB)
+  uint32_t w = 0, h = 0, enc = 0;
   id<MTLComputePipelineState> luma, down, search, fill;
-  id<MTLTexture> pyr[2][3];       // luma pyramids (1/4, 1/8, 1/16), current and previous alternate
-  id<MTLTexture> mv[3], depth;    // motion per level (RG16F, in that level's pixels), constant depth at 1/4
+  id<MTLTexture> pyr[2][3];
+  id<MTLTexture> mv[3], depth;
   id<MTL4ArgumentTable> args[8];
   id<MTLBuffer> params;
   int cur = 0;
@@ -1903,7 +1926,6 @@ static void flow_destroy(SwapChain *S) {
   S->flow = nullptr;
 }
 
-// Encodes this frame's motion estimation on the game queue (in order before frame generation) and fills *f.
 static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   Device *d = S->device;
   const uint32_t enc = src.pixelFormat == MTLPixelFormatRGBA16Float ? 0u : 1u;
@@ -1958,7 +1980,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
     if (!ok || !F->params) { flow_destroy(S); return false; }
     d->commit_residency();
   }
-  // params: 4 slots of {radius, has_init, enc, lambda}: luma, level 2, level 1, level 0
+
   struct FlowP { uint32_t radius, has_init, enc; float lambda; };
   FlowP *pp = (FlowP *)F->params.contents;
   pp[0] = {0, 0, enc, 0};
@@ -1973,7 +1995,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-  // after the game's rendering into src (earlier work of this queue)
+
   [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
   auto step = [&](int ai, id<MTLComputePipelineState> pso, std::initializer_list<id<MTLTexture>> ts, int pslot, id<MTLTexture> grid) {
     id<MTL4ArgumentTable> a = F->args[ai];
@@ -1990,7 +2012,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   step(2, F->down, {F->pyr[c][0], F->pyr[c][1]}, -1, F->pyr[c][1]);
   step(3, F->down, {F->pyr[c][1], F->pyr[c][2]}, -1, F->pyr[c][2]);
   if (F->have_prev) {
-    step(4, F->search, {F->pyr[c][2], F->pyr[pv][2], F->pyr[c][2], F->mv[2]}, 1, F->mv[2]); // (no init at the coarsest)
+    step(4, F->search, {F->pyr[c][2], F->pyr[pv][2], F->pyr[c][2], F->mv[2]}, 1, F->mv[2]);
     step(5, F->search, {F->pyr[c][1], F->pyr[pv][1], F->mv[2], F->mv[1]}, 2, F->mv[1]);
     step(6, F->search, {F->pyr[c][0], F->pyr[pv][0], F->mv[1], F->mv[0]}, 3, F->mv[0]);
   }
@@ -2005,7 +2027,7 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   const bool first = !F->have_prev;
   F->have_prev = true;
   F->cur = pv;
-  if (first) return false; // nothing to match against yet
+  if (first) return false;
   memset(&f->p, 0, sizeof(f->p));
   f->depth = F->depth;
   f->motion = F->mv[0];
@@ -2020,12 +2042,11 @@ static bool flow_frame(SwapChain *S, Queue *q, id<MTLTexture> src, FgFrame *f) {
   return true;
 }
 
-// ---- Optional G-buffer burst capture (D3D12MTL_FG_CAPTURE_DIR) ----
 namespace {
 
 struct FgCapHeader {
-  uint32_t magic;          // 0x46474331 ('FGC1')
-  uint32_t version;        // 1
+  uint32_t magic;
+  uint32_t version;
   uint32_t burst_id;
   uint32_t frame_in_burst;
   uint32_t width;
@@ -2034,7 +2055,7 @@ struct FgCapHeader {
   uint32_t src_h;
   uint32_t render_w;
   uint32_t render_h;
-  uint32_t flags;          // bit0: depth_rev, bit1: reset, bit2: has_hud_sep, bit3: from_upscale, bits4..5: color_enc
+  uint32_t flags;
   uint32_t frame_seq;
   float mv_scale_x;
   float mv_scale_y;
@@ -2052,7 +2073,7 @@ struct FgCapParams {
   uint32_t depth_w, depth_h;
   uint32_t mv_w, mv_h;
   float mv_mul_x, mv_mul_y;
-  uint32_t enc_bits;       // bits 0..1: color_enc, bit 4: clean_srgb, bit 5: hud_srgb, bit 7: clean_lin, bit 8: has_hud_sep
+  uint32_t enc_bits;
   uint32_t depth_rev;
   float clean_nits;
   float pad0;
@@ -2291,7 +2312,7 @@ bool fg_cap_ensure_init(Device *d) {
   }
 
   const uint64_t npix = (uint64_t)C.cap_w * C.cap_h;
-  const uint64_t slot_bytes = npix * 16ull; // uchar4 col + float dep + half2 mv + uchar4 hud
+  const uint64_t slot_bytes = npix * 16ull;
   MTL4ArgumentTableDescriptor *atd_pk = [MTL4ArgumentTableDescriptor new];
   atd_pk.maxTextureBindCount = 4;
   atd_pk.maxBufferBindCount = 5;
@@ -2332,8 +2353,8 @@ void fg_cap_write_burst(FgCapState &C) {
     }
     fwrite(&h, sizeof(h), 1, fp);
     fwrite(rgb_tmp.data(), 1, (size_t)(npix * 3ull), fp);
-    fwrite(base + npix * 4ull, 1, (size_t)(npix * 4ull), fp); // depth f32
-    fwrite(base + npix * 8ull, 1, (size_t)(npix * 4ull), fp); // motion f16x2
+    fwrite(base + npix * 4ull, 1, (size_t)(npix * 4ull), fp);
+    fwrite(base + npix * 8ull, 1, (size_t)(npix * 4ull), fp);
     if ((h.flags & 4u) != 0u) {
       const uint8_t *h4 = base + npix * 12ull;
       for (uint64_t i = 0; i < npix; i++) {
@@ -2420,7 +2441,7 @@ void fg_capture_on_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     mv_h = C.cap_h;
     mv_sx = snap.mv_scale_x;
     mv_sy = snap.mv_scale_y;
-    mv_mul_x = 1.f; // already scaled into cap_w x cap_h pixels by fg_cap_dm
+    mv_mul_x = 1.f;
     mv_mul_y = 1.f;
     jx = snap.jitter_x;
     jy = snap.jitter_y;
@@ -2537,7 +2558,7 @@ void fg_capture_on_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   }
 }
 
-} // namespace
+}
 
 bool fg_capture_enabled() {
   return fg_cap_dir_env() != nullptr;
@@ -2625,8 +2646,14 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
     if (cap_only) return false;
   }
   const bool allow = present_fg_allowed() || (S->probe != nil);
-  if (taken && (fgf.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO))) fg_game_mode((fgf.p.flags & D3DMTL_MFX_FG_WANT_3X) ? 3 : 2);
-  if (taken && live_value("D3D12MTL_PACE_LOG", 0) > 0) { // the game's own cadence: real frames reaching the presenter
+  if (taken) {
+    const bool has_mfg = (fgf.p.flags & D3DMTL_MFX_FG_GAME_HAS_MFG) != 0;
+    if (has_mfg || (fgf.p.flags & (D3DMTL_MFX_FG_SKIP_ONE | D3DMTL_MFX_FG_SKIP_TWO)))
+      fg_game_mode((fgf.p.flags & D3DMTL_MFX_FG_WANT_3X) ? 3 : 2, has_mfg);
+    else
+      g_game_has_mfg.store(false, std::memory_order_release);
+  }
+  if (taken && live_value("D3D12MTL_PACE_LOG", 0) > 0) {
     static double last, sum, sum2, mx; static int n;
     const double t = CACurrentMediaTime();
     if (last > 0) {
@@ -2641,13 +2668,13 @@ bool fg_try_present(SwapChain *S, Queue *q, id<MTLTexture> src) {
     last = t;
   }
   if (!taken && !forced && allow && src && live_value("D3D12MTL_FG_FORCE", 0) > 0 && fg_effective_mode() > 0) {
-    // no frame from the game's FSR frame generation: estimate the motion ourselves
+
     forced = flow_frame(S, q, src, &fgf);
   }
   const bool fg_on = allow && (taken || forced) && (fgf.p.flags & D3DMTL_MFX_FG_ENABLED) && fgf.depth && fgf.motion && src;
-  if (fg_on) S->layer.displaySyncEnabled = YES; // pacing generated and real frames needs the display clock
-  // -dxm-upscale with frame generation: the network and the generated frames stay at the back buffer's size; every frame
-  // shown (real or generated) is scaled to the window in the presenter (MetalFX spatial + DXM-SR, like a normal present).
+  g_fg_active.store(fg_on, std::memory_order_release);
+  if (fg_on) S->layer.displaySyncEnabled = YES;
+
   if (fg_on) upscale_prepare(S, src);
   if (fg_on && fg_present(S, q, src, fgf)) return true;
   if (!fg_on) {
@@ -2661,4 +2688,4 @@ void fg_record(const d3dmtl_cmd_metalfx_fg_prepare *c, id<MTLTexture> depth, id<
   fg_record_impl(c, depth, motion, hudless);
 }
 
-} // namespace d3d12mtl::backend
+}

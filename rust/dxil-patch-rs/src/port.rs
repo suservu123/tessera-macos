@@ -1,5 +1,3 @@
-//! The Rust port of `dxil_seams.c`: safe Rust; `lib.rs` exports each function under its C name.
-
 #![forbid(unsafe_code)]
 
 use std::collections::{HashMap, HashSet};
@@ -36,12 +34,10 @@ fn write_out(src: &[u8], out: &mut [u8], written: Option<&mut usize>) {
     }
 }
 
-/// Exact match to `dxil_patch.cpp` / `dxil_seams.c` `split_lines` (`while (a <= s.size())`).
 fn split_lines_exact(s: &[u8]) -> Vec<&[u8]> {
     s.split(|&b| b == b'\n').collect()
 }
 
-/// Port of `int dxil_seam_uses_cull_distance(const uint8_t *code, size_t code_len)` (`dxil_seams.c:47`).
 pub fn dxil_seam_uses_cull_distance(code: &[u8]) -> c_int {
     const NAME: &[u8] = b"sv_culldistance";
     if code.len() < NAME.len() {
@@ -60,7 +56,6 @@ pub fn dxil_seam_uses_cull_distance(code: &[u8]) -> c_int {
     0
 }
 
-/// Port of `int dxil_seam_uses_i64_atomics(const uint8_t *code, size_t code_len)` (`dxil_seams.c:65`).
 pub fn dxil_seam_uses_i64_atomics(code: &[u8]) -> c_int {
     if code.len() < 32 || &code[..4] != b"DXBC" {
         return 0;
@@ -94,7 +89,6 @@ pub fn dxil_seam_uses_i64_atomics(code: &[u8]) -> c_int {
     0
 }
 
-/// Port of `int dxil_seam_uses_tex_uav(const uint8_t *code, size_t code_len)` (`dxil_seams.c:77`).
 pub fn dxil_seam_uses_tex_uav(code: &[u8]) -> c_int {
     if code.len() < 32 || &code[..4] != b"DXBC" {
         return 0;
@@ -186,7 +180,6 @@ pub fn dxil_seam_uses_tex_uav(code: &[u8]) -> c_int {
     0
 }
 
-/// Port of `int dxil_seam_uses_typed_buffers(const uint8_t *code, size_t code_len)` (`dxil_seams.c:108`).
 pub fn dxil_seam_uses_typed_buffers(code: &[u8]) -> c_int {
     if code.len() < 32 || &code[..4] != b"DXBC" {
         return 0;
@@ -285,15 +278,98 @@ pub fn dxil_seam_uses_typed_buffers(code: &[u8]) -> c_int {
     c_int::from(!has_dxil)
 }
 
-/// Core helper returning `(replaced_count, Option<rewritten_bytes>)`.
+fn parse_u32_prefix(s: &[u8]) -> Option<(u32, usize)> {
+    let mut i = 0usize;
+    let mut v = 0u64;
+    while i < s.len() && s[i].is_ascii_digit() {
+        v = v.saturating_mul(10).saturating_add((s[i] - b'0') as u64);
+        i += 1;
+    }
+    if i == 0 || v > u32::MAX as u64 {
+        return None;
+    }
+    Some((v as u32, i))
+}
+
 fn rewrite_cull_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     const PAT: &[u8] = b"!\"sv_culldistance\", i8 ";
+    const CLIP_PAT: &[u8] = b"!\"sv_clipdistance\", i8 ";
     if ir.len() < 31 || dxil_seam_uses_cull_distance(ir) == 0 {
         return (0, None);
     }
     let low: Vec<u8> = ir.iter().map(|b| b.to_ascii_lowercase()).collect();
     let mut work: Vec<u8> = ir.to_vec();
     let mut n: c_int = 0;
+
+    let mut max_md_id = 0u32;
+    let mut md_i32_lists: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    for line in ir.split(|&b| b == b'\n') {
+        if !line.starts_with(b"!") {
+            continue;
+        }
+        let Some((id, dlen)) = parse_u32_prefix(&line[1..]) else {
+            continue;
+        };
+        if id > max_md_id {
+            max_md_id = id;
+        }
+        let rest = &line[1 + dlen..];
+        let trimmed = rest.trim_ascii_start();
+        if let Some(after_eq) = trimmed.strip_prefix(b"=") {
+            let body = after_eq.trim_ascii_start();
+            if let Some(inner) = body.strip_prefix(b"!{")
+                && let Some(end) = inner.iter().position(|&b| b == b'}')
+            {
+                let mut vals = Vec::new();
+                let mut ok = true;
+                for part in inner[..end].split(|&b| b == b',') {
+                    let p = part.trim_ascii();
+                    if let Some(num) = p.strip_prefix(b"i32 ")
+                        && let Some((v, nl)) = parse_u32_prefix(num.trim_ascii_start())
+                        && nl == num.trim_ascii().len()
+                    {
+                        vals.push(v);
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok && !vals.is_empty() {
+                    md_i32_lists.insert(id, vals);
+                }
+            }
+        }
+    }
+
+    let mut used_clip_idx: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut cat = 0usize;
+    while cat + CLIP_PAT.len() <= ir.len() {
+        let Some(rel) = find_subslice(&low[cat..], CLIP_PAT) else {
+            break;
+        };
+        cat += rel;
+        if cat + 31 <= ir.len()
+            && let Some(krel) = find_subslice(&low[cat + 24..], b", i8 6,")
+        {
+            let kind = cat + 24 + krel;
+            if kind <= cat + 32 {
+                let after = &ir[kind + 7..];
+                let ws = after.iter().take_while(|&&b| b == b' ').count();
+                if after.get(ws) == Some(&b'!')
+                    && let Some((mid, _)) = parse_u32_prefix(&after[ws + 1..])
+                    && let Some(vals) = md_i32_lists.get(&mid)
+                {
+                    for &v in vals {
+                        used_clip_idx.insert(v);
+                    }
+                }
+            }
+        }
+        cat += 18;
+    }
+
+    let mut ref_replacements: Vec<(usize, usize, String)> = Vec::new();
+    let mut appended_mds: Vec<String> = Vec::new();
     let mut at = 0usize;
     while at + PAT.len() <= ir.len() {
         let Some(rel) = find_subslice(&low[at..], PAT) else {
@@ -308,14 +384,59 @@ fn rewrite_cull_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
                 work[kind..kind + 7].copy_from_slice(b", i8 6,");
                 work[at..at + 18].copy_from_slice(b"!\"SV_ClipDistance\"");
                 n += 1;
+                if !used_clip_idx.is_empty() {
+                    let after_pos = kind + 7;
+                    let after = &ir[after_pos..];
+                    let ws = after.iter().take_while(|&&b| b == b' ').count();
+                    if after.get(ws) == Some(&b'!')
+                        && let Some((mid, dlen)) = parse_u32_prefix(&after[ws + 1..])
+                        && let Some(vals) = md_i32_lists.get(&mid)
+                    {
+                        let collides = vals.iter().any(|v| used_clip_idx.contains(v));
+                        if collides {
+                            let mut next_sem = used_clip_idx.iter().copied().max().unwrap_or(0) + 1;
+                            let mut new_vals = Vec::with_capacity(vals.len());
+                            for _ in 0..vals.len() {
+                                new_vals.push(next_sem);
+                                used_clip_idx.insert(next_sem);
+                                next_sem += 1;
+                            }
+                            max_md_id += 1;
+                            let new_id = max_md_id;
+                            let items: Vec<String> =
+                                new_vals.iter().map(|v| format!("i32 {v}")).collect();
+                            appended_mds.push(format!("!{new_id} = !{{{}}}\n", items.join(", ")));
+                            let start = after_pos + ws;
+                            let end = start + 1 + dlen;
+                            ref_replacements.push((start, end, format!("!{new_id}")));
+                        } else {
+                            for &v in vals {
+                                used_clip_idx.insert(v);
+                            }
+                        }
+                    }
+                }
             }
         }
         at += 18;
     }
-    if n > 0 { (n, Some(work)) } else { (0, None) }
+    if n == 0 {
+        return (0, None);
+    }
+    if !ref_replacements.is_empty() {
+        for (start, end, rep) in ref_replacements.into_iter().rev() {
+            work.splice(start..end, rep.into_bytes());
+        }
+        if !work.ends_with(b"\n") {
+            work.push(b'\n');
+        }
+        for md in appended_mds {
+            work.extend_from_slice(md.as_bytes());
+        }
+    }
+    (n, Some(work))
 }
 
-/// Port of `int dxil_seam_rewrite_cull(...)` (`dxil_seams.c:195`).
 pub fn dxil_seam_rewrite_cull(ir: &[u8], out: &mut [u8], mut written: Option<&mut usize>) -> c_int {
     if let Some(w) = written.as_deref_mut() {
         *w = 0;
@@ -327,7 +448,6 @@ pub fn dxil_seam_rewrite_cull(ir: &[u8], out: &mut [u8], mut written: Option<&mu
     n
 }
 
-/// Core helper returning `(replaced_count, Option<rewritten_bytes>)`.
 fn rewrite_const_div_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     if ir.is_empty() {
         return (0, None);
@@ -491,7 +611,6 @@ fn rewrite_const_div_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     (n, Some(text))
 }
 
-/// Port of `int dxil_seam_rewrite_const_div(...)` (`dxil_seams.c:260`).
 pub fn dxil_seam_rewrite_const_div(
     ir: &[u8],
     out: &mut [u8],
@@ -518,7 +637,6 @@ fn c_nul_prefix(s: &[u8]) -> &[u8] {
     }
 }
 
-/// C `strtol(s, &end, 10)` on 64-bit platform (`long` = `i64`): returns `(val, end_offset, had_digits)`.
 fn c_strtol_10(s: &[u8]) -> (i64, usize, bool) {
     let s = c_nul_prefix(s);
     let mut i = 0usize;
@@ -608,7 +726,6 @@ fn scan_63_non_comma(s: &[u8], i: usize) -> Option<(&[u8], usize)> {
     }
 }
 
-/// Matches `sscanf(br, "  br i1 %63[^,]", c) == 1`.
 fn sscanf_br_cond(br: &[u8]) -> Option<&[u8]> {
     let s = c_nul_prefix(br);
     let i = skip_c_ws(s, 0);
@@ -620,7 +737,6 @@ fn sscanf_br_cond(br: &[u8]) -> Option<&[u8]> {
     Some(c)
 }
 
-/// Matches `sscanf(def_c, "icmp eq i32 %63[^,], %ld", v, &k) == 2`.
 fn sscanf_icmp_eq_const(def_c: &[u8]) -> Option<(&[u8], i64)> {
     let s = c_nul_prefix(def_c);
     let i = match_lit(s, 0, b"icmp")?;
@@ -639,7 +755,6 @@ fn sscanf_icmp_eq_const(def_c: &[u8]) -> Option<(&[u8], i64)> {
     Some((v, k))
 }
 
-/// Matches `sscanf(l, "  br i1 %63[^,], label %%%ld, label %%%ld", cond, &a, &b) == 3`.
 fn sscanf_cond_br_labels(line: &[u8]) -> Option<(&[u8], i64, i64)> {
     let s = c_nul_prefix(line);
     let i = skip_c_ws(s, 0);
@@ -687,7 +802,6 @@ fn is_counted_loop(br: &[u8], defs: &HashMap<Vec<u8>, Vec<u8>>) -> bool {
     inc.len() > 3 && inc.starts_with(b"add ") && inc.ends_with(b", 1")
 }
 
-/// Core helper returning `(replaced_count, Option<rewritten_bytes>)`.
 fn rewrite_ps_returns_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     if ir.is_empty() {
         return (0, None);
@@ -799,7 +913,7 @@ fn rewrite_ps_returns_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     if n == 0 {
         return (0, None);
     }
-    body_out.pop(); // remove final '\n'
+    body_out.pop();
 
     let mut text: Vec<u8> = Vec::with_capacity(ir.len() + 256);
     text.extend_from_slice(&ir[..def]);
@@ -819,7 +933,6 @@ fn rewrite_ps_returns_vec(ir: &[u8]) -> (c_int, Option<Vec<u8>>) {
     (n, Some(text))
 }
 
-/// Port of `int dxil_seam_rewrite_ps_returns(...)` (`dxil_seams.c:458`).
 pub fn dxil_seam_rewrite_ps_returns(
     ir: &[u8],
     out: &mut [u8],

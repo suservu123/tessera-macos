@@ -1,5 +1,3 @@
-// M3 formats test, part 5: layered rendering without a geometry shader. Instance i draws a
-// full-screen triangle into array slice i (SV_RenderTargetArrayIndex from the vertex shader).
 struct VSOut {
   float4 pos : SV_Position;
   nointerpolation uint layer : SV_RenderTargetArrayIndex;

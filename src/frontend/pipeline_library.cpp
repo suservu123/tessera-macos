@@ -33,7 +33,7 @@ struct Fnv1a {
   }
 };
 
-} // namespace
+}
 
 uint64_t PipelineState::compute_compute_fingerprint(const D3D12_COMPUTE_PIPELINE_STATE_DESC &d) {
   Fnv1a f;
@@ -46,28 +46,69 @@ uint64_t PipelineState::compute_compute_fingerprint(const D3D12_COMPUTE_PIPELINE
 }
 
 uint64_t PipelineState::compute_graphics_fingerprint(const D3D12_GRAPHICS_PIPELINE_STATE_DESC &d,
-                                                     const D3D12_SHADER_BYTECODE &as, const D3D12_SHADER_BYTECODE &ms) {
+                                                     const D3D12_SHADER_BYTECODE &as, const D3D12_SHADER_BYTECODE &ms,
+                                                     bool indep_stencil, uint8_t back_sread, uint8_t back_swrite,
+                                                     bool depth_bounds) {
   Fnv1a f;
   f.val((uint8_t)1);
   f.rs(d.pRootSignature);
   f.bc(d.VS); f.bc(d.PS); f.bc(d.DS); f.bc(d.HS); f.bc(d.GS); f.bc(as); f.bc(ms);
-  f.val(d.BlendState);
+  f.val(d.StreamOutput.NumEntries);
+  if (d.StreamOutput.NumEntries && d.StreamOutput.pSODeclaration) {
+    for (UINT i = 0; i < d.StreamOutput.NumEntries; i++) {
+      const auto &e = d.StreamOutput.pSODeclaration[i];
+      f.val(e.Stream);
+      if (e.SemanticName) { f.val((uint8_t)1); f.add(e.SemanticName, strlen(e.SemanticName) + 1); }
+      else f.val((uint8_t)0);
+      f.val(e.SemanticIndex); f.val(e.StartComponent); f.val(e.ComponentCount); f.val(e.OutputSlot);
+    }
+  }
+  f.val(d.StreamOutput.NumStrides);
+  if (d.StreamOutput.NumStrides && d.StreamOutput.pBufferStrides) {
+    for (UINT i = 0; i < d.StreamOutput.NumStrides; i++) f.val(d.StreamOutput.pBufferStrides[i]);
+  }
+  f.val(d.StreamOutput.RasterizedStream);
+  f.val(d.BlendState.AlphaToCoverageEnable);
+  f.val(d.BlendState.IndependentBlendEnable);
+  const UINT blend_n = d.BlendState.IndependentBlendEnable ? std::min<UINT>(d.NumRenderTargets, 8u) : 1u;
+  for (UINT i = 0; i < blend_n; i++) {
+    const auto &b = d.BlendState.RenderTarget[i];
+    f.val(b.BlendEnable); f.val(b.LogicOpEnable); f.val(b.SrcBlend); f.val(b.DestBlend); f.val(b.BlendOp);
+    f.val(b.SrcBlendAlpha); f.val(b.DestBlendAlpha); f.val(b.BlendOpAlpha); f.val(b.LogicOp); f.val(b.RenderTargetWriteMask);
+  }
   f.val(d.SampleMask);
-  f.val(d.RasterizerState);
-  f.val(d.DepthStencilState);
+  {
+    const auto &r = d.RasterizerState;
+    f.val(r.FillMode); f.val(r.CullMode); f.val(r.FrontCounterClockwise); f.val(r.DepthBias);
+    f.val(r.DepthBiasClamp); f.val(r.SlopeScaledDepthBias); f.val(r.DepthClipEnable);
+    f.val(r.MultisampleEnable); f.val(r.AntialiasedLineEnable); f.val(r.ForcedSampleCount); f.val(r.ConservativeRaster);
+  }
+  {
+    const auto &ds = d.DepthStencilState;
+    f.val(ds.DepthEnable); f.val(ds.DepthWriteMask); f.val(ds.DepthFunc);
+    f.val(ds.StencilEnable); f.val(ds.StencilReadMask); f.val(ds.StencilWriteMask);
+    f.val(ds.FrontFace.StencilFailOp); f.val(ds.FrontFace.StencilDepthFailOp);
+    f.val(ds.FrontFace.StencilPassOp); f.val(ds.FrontFace.StencilFunc);
+    f.val(ds.BackFace.StencilFailOp); f.val(ds.BackFace.StencilDepthFailOp);
+    f.val(ds.BackFace.StencilPassOp); f.val(ds.BackFace.StencilFunc);
+  }
+  f.val((uint8_t)(depth_bounds ? 1 : 0));
+  f.val(indep_stencil ? back_sread : d.DepthStencilState.StencilReadMask);
+  f.val(indep_stencil ? back_swrite : d.DepthStencilState.StencilWriteMask);
   f.val(d.InputLayout.NumElements);
   for (UINT i = 0; i < d.InputLayout.NumElements && d.InputLayout.pInputElementDescs; i++) {
     const auto &e = d.InputLayout.pInputElementDescs[i];
-    if (e.SemanticName) f.add(e.SemanticName, strlen(e.SemanticName) + 1);
+    if (e.SemanticName) { f.val((uint8_t)1); f.add(e.SemanticName, strlen(e.SemanticName) + 1); }
+    else f.val((uint8_t)0);
     f.val(e.SemanticIndex); f.val(e.Format); f.val(e.InputSlot);
     f.val(e.AlignedByteOffset); f.val(e.InputSlotClass); f.val(e.InstanceDataStepRate);
   }
   f.val(d.IBStripCutValue);
   f.val(d.PrimitiveTopologyType);
   f.val(d.NumRenderTargets);
-  for (UINT i = 0; i < 8; i++) f.val(d.RTVFormats[i]);
+  for (UINT i = 0; i < std::min<UINT>(d.NumRenderTargets, 8u); i++) f.val(d.RTVFormats[i]);
   f.val(d.DSVFormat);
-  f.val(d.SampleDesc);
+  f.val(d.SampleDesc.Count); f.val(d.SampleDesc.Quality);
   f.val(d.NodeMask);
   f.val(d.Flags);
   return f.h;
@@ -153,6 +194,15 @@ HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadGraphicsPipeline(LPCWSTR name,
                                                                 REFIID riid, void **ppv) {
   if (ppv) *ppv = nullptr;
   if (!name || !desc || !ppv) return E_INVALIDARG;
+  if ((desc->InputLayout.NumElements && !desc->InputLayout.pInputElementDescs) ||
+      (desc->StreamOutput.NumEntries && !desc->StreamOutput.pSODeclaration) ||
+      (desc->StreamOutput.NumStrides && !desc->StreamOutput.pBufferStrides) ||
+      (desc->VS.BytecodeLength && !desc->VS.pShaderBytecode) ||
+      (desc->PS.BytecodeLength && !desc->PS.pShaderBytecode) ||
+      (desc->GS.BytecodeLength && !desc->GS.pShaderBytecode) ||
+      (desc->HS.BytecodeLength && !desc->HS.pShaderBytecode) ||
+      (desc->DS.BytecodeLength && !desc->DS.pShaderBytecode))
+    return E_INVALIDARG;
   const bool empty_probe = !desc->VS.BytecodeLength && !desc->PS.BytecodeLength && !desc->GS.BytecodeLength &&
                            !desc->HS.BytecodeLength && !desc->DS.BytecodeLength;
   const uint64_t want_fp = PipelineState::compute_graphics_fingerprint(*desc, {}, {});
@@ -195,6 +245,7 @@ HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadComputePipeline(LPCWSTR name,
                                                                REFIID riid, void **ppv) {
   if (ppv) *ppv = nullptr;
   if (!name || !desc || !ppv) return E_INVALIDARG;
+  if (desc->CS.BytecodeLength && !desc->CS.pShaderBytecode) return E_INVALIDARG;
   const uint64_t want_fp = PipelineState::compute_compute_fingerprint(*desc);
   ID3D12PipelineState *cached = nullptr;
   {
@@ -236,12 +287,14 @@ HRESULT STDMETHODCALLTYPE PipelineLibrary::LoadPipeline(LPCWSTR name, const D3D1
   D3D12_GRAPHICS_PIPELINE_STATE_DESC g = {};
   D3D12_COMPUTE_PIPELINE_STATE_DESC c = {};
   D3D12_SHADER_BYTECODE as = {}, ms = {};
-  bool compute = false;
-  HRESULT hr = device()->parse_pipeline_stream(desc, g, c, as, ms, compute);
+  bool compute = false, indep_stencil = false, depth_bounds = false;
+  uint8_t back_sr = 0xff, back_sw = 0xff;
+  HRESULT hr = device()->parse_pipeline_stream(desc, g, c, as, ms, compute, &indep_stencil, &back_sr, &back_sw, &depth_bounds);
   if (FAILED(hr)) return hr;
   const uint8_t want_kind = compute ? 2u : 1u;
   const uint64_t want_fp =
-      compute ? PipelineState::compute_compute_fingerprint(c) : PipelineState::compute_graphics_fingerprint(g, as, ms);
+      compute ? PipelineState::compute_compute_fingerprint(c)
+              : PipelineState::compute_graphics_fingerprint(g, as, ms, indep_stencil, back_sr, back_sw, depth_bounds);
   ID3D12PipelineState *cached = nullptr;
   {
     std::lock_guard<std::mutex> lk(lock_);
@@ -310,4 +363,4 @@ HRESULT STDMETHODCALLTYPE PipelineLibrary::Serialize(void *data, SIZE_T size) {
   return S_OK;
 }
 
-} // namespace d3d12mtl
+}

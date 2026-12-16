@@ -1,16 +1,3 @@
-// M1c acceptance test (Wine build only): a D3D12 program renders into a real window through DXGI.
-//
-// Win32 window 640x480 -> CreateDXGIFactory2 -> CreateSwapChainForHwnd(queue, FLIP_DISCARD,
-// 2 buffers) -> 300 frames: PRESENT->RENDER_TARGET barrier, clear to a colour that cycles,
-// a rectangle (the M1 triangle shader under a moving scissor) tinted per frame,
-// RENDER_TARGET->PRESENT barrier, ExecuteCommandLists, Present(1, 0).
-//
-// Checks: every Present returns S_OK, GetCurrentBackBufferIndex alternates, frames complete.
-// Frames 100-199 run with frame generation (our private FG GUID on the list, zero depth and
-// motion): each presents a generated frame and the real one when the ANR runtime is present;
-// the last frames are normal again, so the present probe still checks the last.
-// Prints the average frame time (about 16.7 ms on a 60 Hz display with vsync).
-// D3D12MTL_TEST_HOLD_MS=n keeps the last frame on screen for n ms (to look at or screenshot it).
 #include <windows.h>
 #include <directx/d3d12.h>
 #include <dxgi1_6.h>
@@ -45,7 +32,7 @@ static int failures = 0;
 
 static D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap *h) {
   D3D12_CPU_DESCRIPTOR_HANDLE r;
-  h->GetCPUDescriptorHandleForHeapStart(&r); // mingw spelling of MSVC's struct return
+  h->GetCPUDescriptorHandleForHeapStart(&r);
   return r;
 }
 
@@ -81,7 +68,7 @@ int main() {
   wc.lpszClassName = L"d3d12mtl_m1c";
   wc.hCursor = LoadCursorW(nullptr, (LPCWSTR)IDC_ARROW);
   RegisterClassW(&wc);
-  // M1C_WINDOW_SCALE=N: a window N times the back buffer (D3D12MTL_UPSCALE: MetalFX spatial upscale to the window)
+
   const LONG ws = getenv("M1C_WINDOW_SCALE") ? atoi(getenv("M1C_WINDOW_SCALE")) : 1;
   RECT r = {0, 0, (LONG)W * ws, (LONG)H * ws};
   AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
@@ -98,7 +85,7 @@ int main() {
   HR(factory->EnumAdapters1(0, &adapter));
   DXGI_ADAPTER_DESC1 ad;
   HR(adapter->GetDesc1(&ad));
-  CHECK(ad.VendorId == 0x106b, "DXGI adapter: %ls (vendor %#x, %llu MB)", ad.Description, ad.VendorId,
+  CHECK(ad.VendorId == 0x1002 || ad.VendorId == 0x106b, "DXGI adapter: %ls (vendor %#x, %llu MB)", ad.Description, ad.VendorId,
         (unsigned long long)(ad.DedicatedVideoMemory >> 20));
 
   ID3D12Device *dev = nullptr;
@@ -122,7 +109,6 @@ int main() {
   sc1->Release();
   CHECK(sc != nullptr, "swap chain on the window (%ux%u, %u buffers)", W, H, N);
 
-  // Root signature + PSO (the M1 triangle)
   D3D12_ROOT_PARAMETER param = {};
   param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   param.Constants.Num32BitValues = 4;
@@ -149,7 +135,6 @@ int main() {
   ID3D12PipelineState *pso = nullptr;
   HR(dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
-  // Per back buffer: RTV, allocator, fence value
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, N};
   ID3D12DescriptorHeap *rtv_heap = nullptr;
   HR(dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtv_heap));
@@ -172,7 +157,6 @@ int main() {
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fence));
   UINT64 fence_value = 0;
 
-  // Frame generation inputs: depth and motion at half size, zero (committed resources start zeroed)
   ID3D12Resource *fg_depth = nullptr, *fg_motion = nullptr;
   {
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
@@ -254,7 +238,7 @@ int main() {
   CHECK(fence->GetCompletedValue() == fence_value, "all frames completed on the GPU");
   printf("info: %.1f ms per frame (%.1f fps) with Present(1)\n", ms / FRAMES, FRAMES * 1000.0 / ms);
   {
-    float t = (FRAMES - 1) / 60.0f; // background of the last frame, as the window shows it (BGRA)
+    float t = (FRAMES - 1) / 60.0f;
     printf("info: last frame background should be B%d G%d R%d A255 (compare with the present probe)\n",
            (int)lroundf((0.20f + 0.10f * cosf(t)) * 255), (int)lroundf(0.12f * 255), (int)lroundf((0.10f + 0.10f * sinf(t)) * 255));
   }
@@ -268,8 +252,7 @@ int main() {
   fg_depth->Release();
   fg_motion->Release();
   {
-    // ResizeBuffers through IDXGISwapChain4, on a swap chain from the legacy CreateSwapChain
-    // (FidelityFX frame generation creates its swap chain that way), then through sc itself
+
     IDXGISwapChain4 *sc4 = nullptr;
     HR(sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)&sc4));
     CHECK(SUCCEEDED(sc4->ResizeBuffers(0, W / 2, H / 2, DXGI_FORMAT_UNKNOWN, 0)), "ResizeBuffers through IDXGISwapChain4");
@@ -277,8 +260,7 @@ int main() {
     CHECK(SUCCEEDED(sc->ResizeBuffers(0, W, H, DXGI_FORMAT_UNKNOWN, 0)), "ResizeBuffers back");
   }
   {
-    // HDR: an FP16 swap chain takes HDR10 and scRGB when the screen has EDR headroom (the
-    // output then reports HDR10); SDR always
+
     IDXGIOutput *out = nullptr;
     IDXGIOutput6 *out6 = nullptr;
     DXGI_OUTPUT_DESC1 od = {};

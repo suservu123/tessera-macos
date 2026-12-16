@@ -1,6 +1,3 @@
-// M3 formats test, part 13: a vertex shader reads (Load) a texture the previous render pass drew,
-// after a RENDER_TARGET -> NON_PIXEL_SHADER_RESOURCE barrier. Guards D3D12MTL_OVERLAP: the next
-// pass's vertex stage may only start early when no barrier asks it to wait.
 Texture2D<float4> t : register(t0);
 struct VSOut {
   float4 pos : SV_Position;

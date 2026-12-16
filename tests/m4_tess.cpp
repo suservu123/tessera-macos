@@ -1,9 +1,3 @@
-// M4 tessellation test (hull/domain emulation through Metal mesh pipelines), on a 16x16 target:
-//  1. 3-control-point patch (upper-left half triangle), DrawInstanced, factor 3: red there, black opposite.
-//  2. The same, DrawIndexedInstanced (16-bit indices, base vertex), factor 2: green.
-//  3. Factor 0 culls the patch: stays black.
-//  4. Two 1-control-point patches expanded to squares (top-left and bottom-right quarters), factor 4: blue.
-//  5. 300 such patches (many object threadgroups), 3 instances, the last patch the only one at the top left.
 #include "test_common.hpp"
 
 #include <initializer_list>
@@ -56,7 +50,6 @@ int main() {
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rheap);
   g.dev->CreateRenderTargetView(rt, nullptr, rtv);
 
-  // 0-2: the triangle patch; 3-4: square centres
   float verts[5 + 300][2] = {{-1, 1}, {1, 1}, {-1, -1}, {-0.5f, 0.5f}, {0.5f, -0.5f}};
   for (int i = 0; i < 300; i++) {
     verts[5 + i][0] = i == 299 ? -0.5f : 0.5f;
@@ -67,7 +60,7 @@ int main() {
   HR(vb->Map(0, nullptr, &m));
   memcpy(m, verts, sizeof(verts));
   vb->Unmap(0, nullptr);
-  const uint16_t idx[5] = {9, 9, 0, 1, 2}; // the triangle at start index 2
+  const uint16_t idx[5] = {9, 9, 0, 1, 2};
   ID3D12Resource *ib = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(idx), D3D12_RESOURCE_STATE_GENERIC_READ);
   HR(ib->Map(0, nullptr, &m));
   memcpy(m, idx, sizeof(idx));

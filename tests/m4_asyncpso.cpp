@@ -1,9 +1,3 @@
-// M4 pipelines compiled on background threads (D3D12MTL_ASYNC_PSO, default mode 1). Run with
-// D3D12MTL_PSO_GRACE_MS=0 and the shader cache off, so every Create*PipelineState returns a proxy:
-//  1. a compute pipeline used right after its creation gives the right result (the command list
-//     waits for it);
-//  2. eight pipelines created back to back (compiled in parallel), then all used in one list;
-//  3. a pipeline released while it still compiles (no crash, no leak of the wait).
 #include "test_common.hpp"
 #include "listinc_cs.h"
 
@@ -48,7 +42,6 @@ int main() {
     g.dev->CreateUnorderedAccessView(order[d], nullptr, &ud, h);
   }
 
-  // 3. Released while compiling
   for (int i = 0; i < 4; i++) {
     ID3D12PipelineState *dropped = nullptr;
     HR(g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&dropped));
@@ -56,7 +49,6 @@ int main() {
   }
   CHECK(true, "pipelines released while compiling");
 
-  // 1-2. P pipelines created back to back, used in one list right away: a -> b -> a ...
   std::vector<ID3D12PipelineState *> psos(P);
   for (uint32_t p = 0; p < P; p++) HR(g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&psos[p]));
   g.begin();
@@ -78,7 +70,7 @@ int main() {
     u.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     g.list->ResourceBarrier(1, &u);
   }
-  ID3D12Resource *last = (P & 1) ? b : a; // P dispatches alternate a->b, b->a: the last wrote this one
+  ID3D12Resource *last = (P & 1) ? b : a;
   D3D12_RESOURCE_BARRIER t2 = transition(last, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   g.list->ResourceBarrier(1, &t2);
   g.list->CopyBufferRegion(rb, 0, last, 0, bytes);

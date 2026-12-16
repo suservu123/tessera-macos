@@ -1,6 +1,3 @@
-//! Zero-regex, `#![forbid(unsafe_code)]` Rust ports of `dxil_patch.cpp`'s three `std::regex`-heavy
-//! LLVM IR passes: `rewrite_vsm_earlyz`, `rewrite_logic`, and `rewrite_typed`.
-
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -44,7 +41,6 @@ fn eat_lit(s: &str, i: usize, lit: &str) -> Option<usize> {
     }
 }
 
-/// Parses `%[\w.]+` at offset `i`.
 fn parse_ssa_ident(s: &str, i: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     if b.get(i) != Some(&b'%') {
@@ -57,7 +53,6 @@ fn parse_ssa_ident(s: &str, i: usize) -> Option<(&str, usize)> {
     if j > i + 1 { Some((&s[i..j], j)) } else { None }
 }
 
-/// Parses `!\d+` at offset `i`.
 fn parse_bang_digits(s: &str, i: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     if b.get(i) != Some(&b'!') {
@@ -70,7 +65,6 @@ fn parse_bang_digits(s: &str, i: usize) -> Option<(&str, usize)> {
     if j > i + 1 { Some((&s[i..j], j)) } else { None }
 }
 
-/// Parses `\d+` at offset `i`.
 fn parse_uint_str(s: &str, i: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     let mut j = i;
@@ -80,7 +74,6 @@ fn parse_uint_str(s: &str, i: usize) -> Option<(&str, usize)> {
     if j > i { Some((&s[i..j], j)) } else { None }
 }
 
-/// Parses `-?\d+` at offset `i`.
 fn parse_sint_str(s: &str, i: usize) -> Option<(&str, usize)> {
     let b = s.as_bytes();
     let mut j = i;
@@ -98,7 +91,6 @@ fn parse_sint_str(s: &str, i: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// Parses `[^,]+` (at least 1 non-comma char) at offset `i`.
 fn parse_non_comma(s: &str, i: usize) -> Option<(&str, usize)> {
     let rest = s.get(i..)?;
     let len = rest.find(',').unwrap_or(rest.len());
@@ -109,7 +101,6 @@ fn parse_non_comma(s: &str, i: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// Parses `[^)]+` (at least 1 non-`)` char) at offset `i`.
 fn parse_non_rparen(s: &str, i: usize) -> Option<(&str, usize)> {
     let rest = s.get(i..)?;
     let len = rest.find(')')?;
@@ -120,7 +111,6 @@ fn parse_non_rparen(s: &str, i: usize) -> Option<(&str, usize)> {
     }
 }
 
-/// Iterates all non-overlapping `%[\w.]+` tokens with `(byte_offset, token_str)`.
 fn for_each_ssa_token<'a, F: FnMut(usize, &'a str)>(line: &'a str, mut f: F) {
     let b = line.as_bytes();
     let mut i = 0usize;
@@ -138,7 +128,6 @@ fn for_each_ssa_token<'a, F: FnMut(usize, &'a str)>(line: &'a str, mut f: F) {
     }
 }
 
-/// Matches `!\{i32 (\d+), (.*?)\* undef, !"[^"]*", i32 -?\d+, i32 -?\d+, i32 -?\d+, i32 (\d+)`
 fn parse_dxil_res_record(line: &str) -> Option<(i32, &str, i32)> {
     let mut search_from = 0usize;
     while let Some(rel) = line.get(search_from..)?.find("!{i32 ") {
@@ -193,7 +182,6 @@ fn parse_dxil_res_record(line: &str) -> Option<(i32, &str, i32)> {
     None
 }
 
-/// Matches `^\{(!\d+)\}$`
 fn match_braced_single_node(s: &str) -> Option<&str> {
     let i = eat_lit(s, 0, "{")?;
     let (nd, i) = parse_bang_digits(s, i)?;
@@ -201,7 +189,6 @@ fn match_braced_single_node(s: &str) -> Option<&str> {
     if i == s.len() { Some(nd) } else { None }
 }
 
-/// Finds first `\{(!\d+)\}` anywhere in `s`.
 fn find_braced_single_node(s: &str) -> Option<&str> {
     let b = s.as_bytes();
     let mut i = 0usize;
@@ -217,7 +204,6 @@ fn find_braced_single_node(s: &str) -> Option<&str> {
     None
 }
 
-/// Matches `^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.annotateHandle\(i32 216, %dx\.types\.Handle [^,]+, %dx\.types\.ResourceProperties \{ i32 (-?\d+), i32 (-?\d+) \}\)`
 fn parse_annotate_handle(line: &str) -> Option<(&str, i32, i32)> {
     let i = skip_ws(line, 0);
     let (h, i) = parse_ssa_ident(line, i)?;
@@ -235,7 +221,6 @@ fn parse_annotate_handle(line: &str) -> Option<(&str, i32, i32)> {
     Some((h, p0_s.parse().ok()?, p1_s.parse().ok()?))
 }
 
-/// Matches `^\s*(%[\w.]+) = call %dx\.types\.Handle @dx\.op\.createHandle\(i32 57, i8 (\d+), i32 (\d+),`
 fn parse_create_handle(line: &str) -> Option<(&str, i32, i32)> {
     let i = skip_ws(line, 0);
     let (h, i) = parse_ssa_ident(line, i)?;
@@ -251,7 +236,6 @@ fn parse_create_handle(line: &str) -> Option<(&str, i32, i32)> {
     Some((h, cls_s.parse().ok()?, rid_s.parse().ok()?))
 }
 
-/// Matches `^declare [^@]*@dx\.op\.(<allowed>)\.?\w*\(.*\) (#\d+)$`
 fn parse_declare_attr<'a>(line: &'a str, allowed_ops: &[&str]) -> Option<&'a str> {
     let i = eat_lit(line, 0, "declare ")?;
     let rest = line.get(i..)?;
@@ -274,12 +258,12 @@ fn parse_declare_attr<'a>(line: &'a str, allowed_ops: &[&str]) -> Option<&'a str
         i += 1;
     }
     let i = eat_lit(line, i, "(")?;
-    // Match `.*\) (#\d+)$` at end of line
+
     let sp_hash = line.rfind(") #")?;
     if sp_hash < i {
         return None;
     }
-    let attr = &line[sp_hash + 2..]; // "#123"
+    let attr = &line[sp_hash + 2..];
     if attr.len() > 1 && attr.as_bytes()[0] == b'#' && attr[1..].bytes().all(|c| c.is_ascii_digit())
     {
         Some(attr)
@@ -294,10 +278,6 @@ fn replace_all_substr(hay: &mut String, from: &str, to: &str) {
     }
     *hay = hay.replace(from, to);
 }
-
-// ============================================================================
-// 1. rewrite_vsm_earlyz
-// ============================================================================
 
 struct Atomic32Match<'a> {
     res: &'a str,
@@ -368,7 +348,7 @@ pub fn rewrite_vsm_earlyz(ir: &str) -> (i32, Option<String>) {
             };
             body = &nl[nbpos..];
         }
-        // Match `^\{[^,]+, (!\d+), .*$`
+
         if body.starts_with('{')
             && let Some((_, after_first)) = parse_non_comma(body, 1)
             && let Some(p) = eat_lit(body, after_first, ", ")
@@ -533,10 +513,6 @@ pub fn rewrite_vsm_earlyz(ir: &str) -> (i32, Option<String>) {
     (n, Some(text))
 }
 
-// ============================================================================
-// 2. rewrite_logic
-// ============================================================================
-
 fn logic_expr(out: &mut Vec<String>, p: &str, op: u32, s: &str, d: &str) -> String {
     let mut emit = |name: &str, rhs: String| -> String {
         let full = format!("{p}{name}");
@@ -584,7 +560,6 @@ fn logic_expr(out: &mut Vec<String>, p: &str, op: u32, s: &str, d: &str) -> Stri
     }
 }
 
-/// Matches `^!\d+ = !\{!"ps", i32 6, i32 (\d+)\}`
 fn parse_ps_sm6_minor(line: &str) -> Option<i32> {
     let (_, i) = parse_bang_digits(line, 0)?;
     let i = eat_lit(line, i, " = !{!\"ps\", i32 6, i32 ")?;
@@ -593,7 +568,6 @@ fn parse_ps_sm6_minor(line: &str) -> Option<i32> {
     m_s.parse().ok()
 }
 
-/// Matches `^!\d+ = !\{i32 (\d+), !"SV_Target", i8 (\d+), i8 16, (!\d+),`
 fn parse_sv_target_sig(line: &str) -> Option<(i32, i32, &str)> {
     let (_, i) = parse_bang_digits(line, 0)?;
     let i = eat_lit(line, i, " = !{i32 ")?;
@@ -606,7 +580,6 @@ fn parse_sv_target_sig(line: &str) -> Option<(i32, i32, &str)> {
     Some((sig_s.parse().ok()?, ct_s.parse().ok()?, idx_node))
 }
 
-/// Searches `\{i32 (\d+)` in `line`.
 fn find_brace_i32(line: &str) -> Option<i32> {
     let mut from = 0usize;
     while let Some(rel) = line.get(from..)?.find("{i32 ") {
@@ -621,7 +594,6 @@ fn find_brace_i32(line: &str) -> Option<i32> {
     None
 }
 
-/// Searches `= !\{(!\d+|null),` in `line`.
 fn find_eq_md_first_slot(line: &str) -> Option<&str> {
     let mut from = 0usize;
     while let Some(rel) = line.get(from..)?.find("= !{") {
@@ -640,7 +612,6 @@ fn find_eq_md_first_slot(line: &str) -> Option<&str> {
     None
 }
 
-/// Matches `^(!\d+ = !\{[^,]+, ![^,]+, (?:!\d+|null), )null`
 fn match_entrypoint_null_res(line: &str) -> Option<(usize, &str)> {
     let (_, i) = parse_bang_digits(line, 0)?;
     let i = eat_lit(line, i, " = !{")?;
@@ -669,7 +640,6 @@ struct StoreOutputMatch<'a> {
     val: &'a str,
 }
 
-/// Matches `^(\s*)call void @dx\.op\.storeOutput\.i32\(i32 5, i32 (\d+), i32 (\S+), i8 (\d+), i32 ([^)]+)\)`
 fn parse_store_output_i32(line: &str) -> Option<StoreOutputMatch<'_>> {
     let i = skip_ws(line, 0);
     let indent = &line[..i];
@@ -682,8 +652,7 @@ fn parse_store_output_i32(line: &str) -> Option<StoreOutputMatch<'_>> {
         j += 1;
     }
     if j == i || b.get(j - 1) != Some(&b',') {
-        // Note: `(\S+),` is greedy `\S+` followed by `,`! Since `,` is non-whitespace `\S`,
-        // `(\S+),` consumes up to the LAST `,` inside the contiguous non-whitespace run!
+
         return None;
     }
     let row = &line[i..j - 1];
@@ -882,7 +851,28 @@ pub fn rewrite_logic(ir: &str, ops: &[u32; 8]) -> Result<(i32, Option<String>), 
                 "  {p}d = extractvalue %dx.types.ResRet.i32 {p}r, {col}"
             ));
             let pd = format!("{p}d");
-            let v = logic_expr(&mut out, &p, ops[rt as usize] & 0xff, m.val, &pd);
+            let op_word = ops[rt as usize];
+            let mut v = logic_expr(&mut out, &p, op_word & 0xff, m.val, &pd);
+            let fmt_tag = (op_word >> 16) & 0xff;
+            if fmt_tag == 1 {
+                out.push(format!("  {p}m = and i32 {v}, 255"));
+                v = format!("{p}m");
+            } else if fmt_tag == 2 {
+                out.push(format!("  {p}m = and i32 {v}, 65535"));
+                v = format!("{p}m");
+            } else if fmt_tag == 3 {
+                let mask = if col == 3 { 3 } else { 1023 };
+                out.push(format!("  {p}m = and i32 {v}, {mask}"));
+                v = format!("{p}m");
+            } else if fmt_tag == 4 {
+                out.push(format!("  {p}s1 = shl i32 {v}, 24"));
+                out.push(format!("  {p}m = ashr i32 {p}s1, 24"));
+                v = format!("{p}m");
+            } else if fmt_tag == 5 {
+                out.push(format!("  {p}s1 = shl i32 {v}, 16"));
+                out.push(format!("  {p}m = ashr i32 {p}s1, 16"));
+                v = format!("{p}m");
+            }
             out.push(format!(
                 "{}call void @dx.op.storeOutput.i32(i32 5, i32 {}, i32 {}, i8 {}, i32 {v})",
                 m.indent, m.sig_s, m.row, m.col_s
@@ -966,11 +956,6 @@ pub fn rewrite_logic(ir: &str, ops: &[u32; 8]) -> Result<(i32, Option<String>), 
     Ok((n, Some(text)))
 }
 
-// ============================================================================
-// 3. rewrite_typed
-// ============================================================================
-
-/// Searches `@dx\.op\.(bufferLoad|bufferStore|atomicBinOp|atomicCompareExchange)\.\w+\(i32 (?:68|69|78|79), %dx\.types\.Handle (%[\w.]+), `
 fn find_typed_op(line: &str) -> Option<(&str, &str, usize)> {
     let mut from = 0usize;
     while let Some(rel) = line.get(from..)?.find("@dx.op.") {
@@ -1040,8 +1025,6 @@ struct Load32Match<'a> {
     off2: &'a str,
 }
 
-/// Matches `^\s*(%[\w.]+)\s*=\s*call\s+%dx\.types\.ResRet\.(f32|i32)\s+@dx\.op\.bufferLoad\.(f32|i32)\(i32 68, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^)]+)\)`
-/// and requires `m[2] == m[3]`.
 fn parse_load32(line: &str) -> Option<Load32Match<'_>> {
     let i = skip_ws(line, 0);
     let (res, i) = parse_ssa_ident(line, i)?;
@@ -1095,7 +1078,6 @@ fn eat_float_or_i32(s: &str, i: usize) -> Option<usize> {
     eat_lit(s, i, "float ").or_else(|| eat_lit(s, i, "i32 "))
 }
 
-/// Matches `^\s*call\s+void\s+@dx\.op\.bufferStore\.(f32|i32)\(i32 69, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), (?:float|i32) ([^,]+), i8 (\d+)\)`
 fn parse_store32(line: &str) -> Option<Store32Match<'_>> {
     let i = skip_ws(line, 0);
     let i = eat_lit(line, i, "call")?;
@@ -1139,7 +1121,6 @@ fn parse_store32(line: &str) -> Option<Store32Match<'_>> {
     })
 }
 
-/// Matches `^\s*(%[\w.]+)\s*=\s*extractvalue\s+%dx\.types\.ResRet\.(f32|i32)\s+(%[\w.]+),\s*(\d+)`
 fn parse_extract_resret(line: &str) -> Option<(&str, &str, u32)> {
     let i = skip_ws(line, 0);
     let (dst, i) = parse_ssa_ident(line, i)?;
@@ -1180,7 +1161,6 @@ fn is_typed_block_label(line: &str) -> Option<&str> {
     None
 }
 
-/// Iterates `!\d+|null` tokens in `s`.
 fn iter_ref_or_null(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let b = s.as_bytes();
@@ -1385,6 +1365,7 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
 
     #[derive(Default)]
     struct Hoisted {
+        w: String,
         off: String,
         is3: String,
     }
@@ -1424,11 +1405,11 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
                            p: &str,
                            hoisted: &HashMap<String, Hoisted>,
                            out: &mut Vec<String>|
-     -> (String, String) {
+     -> (String, String, String) {
         if let Some(hv) = hoisted.get(h)
             && (!need_is3 || !hv.is3.is_empty())
         {
-            return (hv.off.clone(), hv.is3.clone());
+            return (hv.w.clone(), hv.off.clone(), hv.is3.clone());
         }
         out.push(format!(
             "  {p}d = call %dx.types.Dimensions @dx.op.getDimensions(i32 72, %dx.types.Handle {h}, i32 undef)"
@@ -1437,6 +1418,7 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
             "  {p}w = extractvalue %dx.types.Dimensions {p}d, 0"
         ));
         out.push(format!("  {p}o = and i32 {p}w, 15"));
+        let w_var = format!("{p}w");
         let off_var = format!("{p}o");
         let is3_var = if need_is3 {
             out.push(format!("  {p}f = and i32 {p}w, 16"));
@@ -1445,7 +1427,7 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
         } else {
             String::new()
         };
-        (off_var, is3_var)
+        (w_var, off_var, is3_var)
     };
 
     let mut i = 0usize;
@@ -1501,6 +1483,7 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
                 ));
                 out.push(format!("  {hp}o = and i32 {hp}w, 15"));
                 let mut hv = Hoisted {
+                    w: format!("{hp}w"),
                     off: format!("{hp}o"),
                     is3: String::new(),
                 };
@@ -1536,15 +1519,19 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
         {
             let (res, suf, h, idx, off2) = (m32.res, m32.suf, m32.handle, m32.idx, m32.off2);
             let el = if suf == "f32" { "float" } else { "i32" };
+            let zero = if suf == "f32" { "0.000000e+00" } else { "0" };
             let one = if suf == "f32" { "1.000000e+00" } else { "1" };
+            let cmp_nz = if suf == "f32" { "fcmp une" } else { "icmp ne" };
             let rty = format!("%dx.types.ResRet.{suf}");
             let emask = fi.load_ext_mask.get(res).copied().unwrap_or(0x1f);
 
-            if (emask & !1u32) == 0 {
+            if (emask & !1u32) == 0 && !fi.used_rgb32_handles.contains(h) {
                 let p = format!("%tbo{n}_");
-                let (off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
+                let (_, off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
+                out.push(format!("  {p}oob = icmp ugt i32 {idx}, 134217728"));
+                out.push(format!("  {p}cl = select i1 {p}oob, i32 134217728, i32 {idx}"));
                 out.push(format!("  {p}st = select i1 {is3_var}, i32 3, i32 1"));
-                out.push(format!("  {p}m = mul i32 {idx}, {p}st"));
+                out.push(format!("  {p}m = mul i32 {p}cl, {p}st"));
                 out.push(format!("  {p}i = add i32 {p}m, {off_var}"));
                 out.push(format!(
                     "  {res} = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {p}i, i32 {off2})"
@@ -1640,13 +1627,15 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
 
             let p = format!("%tbo{n}_");
             let b = format!("tbo{n}_");
-            let (off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
+            let (w_var, off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
             out.push(format!("  br i1 {is3_var}, label %{b}rgb, label %{b}norm"));
             out.push(format!("{b}norm:"));
             for (r, &li) in load_indices.iter().enumerate() {
                 let it = &items[li];
                 let lp = format!("{p}{r}_");
-                out.push(format!("  {lp}in = add i32 {}, {off_var}", it.idx));
+                out.push(format!("  {lp}oob = icmp ugt i32 {}, 134217728", it.idx));
+                out.push(format!("  {lp}cl = select i1 {lp}oob, i32 134217728, i32 {}", it.idx));
+                out.push(format!("  {lp}in = add i32 {lp}cl, {off_var}"));
                 out.push(format!(
                     "  {lp}rn = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}in, i32 {})",
                     it.off2
@@ -1654,39 +1643,63 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
             }
             out.push(format!("  br label %{b}m"));
             out.push(format!("{b}rgb:"));
+            out.push(format!(
+                "  {p}meta = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 0, i32 undef)"
+            ));
+            out.push(format!("  {p}mg = extractvalue {rty} {p}meta, 1"));
+            out.push(format!("  {p}mb = extractvalue {rty} {p}meta, 2"));
+            out.push(format!("  {p}ma = extractvalue {rty} {p}meta, 3"));
+            out.push(format!("  {p}b0 = {cmp_nz} {el} {p}mg, {zero}"));
+            out.push(format!("  {p}b1 = {cmp_nz} {el} {p}mb, {zero}"));
+            out.push(format!("  {p}p16 = {cmp_nz} {el} {p}ma, {zero}"));
+            out.push(format!("  {p}o0 = zext i1 {p}b0 to i32"));
+            out.push(format!("  {p}o1 = zext i1 {p}b1 to i32"));
+            out.push(format!("  {p}o1s = shl i32 {p}o1, 1"));
+            out.push(format!("  {p}roff = or i32 {p}o0, {p}o1s"));
+            out.push(format!("  {p}rpad = select i1 {p}p16, i32 16, i32 0"));
+            out.push(format!("  {p}rend = sub i32 {w_var}, {p}rpad"));
             for (r, &li) in load_indices.iter().enumerate() {
                 let it = &items[li];
                 let lp = format!("{p}{r}_");
                 let need_c1 = (it.emask & 2) != 0;
                 let need_c2 = (it.emask & 4) != 0;
                 let need_st = (it.emask & 16) != 0;
-                out.push(format!("  {lp}x3 = mul i32 {}, 3", it.idx));
-                out.push(format!("  {lp}i0 = add i32 {lp}x3, {off_var}"));
+                out.push(format!("  {lp}roob = icmp ugt i32 {}, 134217728", it.idx));
+                out.push(format!("  {lp}rcl = select i1 {lp}roob, i32 134217728, i32 {}", it.idx));
+                out.push(format!("  {lp}x3 = mul i32 {lp}rcl, 3"));
+                out.push(format!("  {lp}i0 = add i32 {lp}x3, {p}roff"));
+                out.push(format!("  {lp}inb = icmp ult i32 {lp}i0, {p}rend"));
+                out.push(format!("  {lp}s0 = select i1 {lp}inb, i32 {lp}i0, i32 {w_var}"));
                 if need_c1 {
                     out.push(format!("  {lp}i1 = add i32 {lp}i0, 1"));
+                    out.push(format!("  {lp}s1 = select i1 {lp}inb, i32 {lp}i1, i32 {w_var}"));
                 }
                 if need_c2 {
                     out.push(format!("  {lp}i2 = add i32 {lp}i0, 2"));
+                    out.push(format!("  {lp}s2 = select i1 {lp}inb, i32 {lp}i2, i32 {w_var}"));
                 }
                 out.push(format!(
-                    "  {lp}r0 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}i0, i32 undef)"
+                    "  {lp}r0 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}s0, i32 undef)"
                 ));
                 if need_c1 {
                     out.push(format!(
-                        "  {lp}r1 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}i1, i32 undef)"
+                        "  {lp}r1 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}s1, i32 undef)"
                     ));
                 }
                 if need_c2 {
                     out.push(format!(
-                        "  {lp}r2 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}i2, i32 undef)"
+                        "  {lp}r2 = call {rty} @dx.op.bufferLoad.{suf}(i32 68, %dx.types.Handle {h}, i32 {lp}s2, i32 undef)"
                     ));
                 }
-                out.push(format!("  {lp}c0 = extractvalue {rty} {lp}r0, 0"));
+                out.push(format!("  {lp}c0r = extractvalue {rty} {lp}r0, 0"));
+                out.push(format!("  {lp}c0 = select i1 {lp}inb, {el} {lp}c0r, {el} {zero}"));
                 if need_c1 {
-                    out.push(format!("  {lp}c1 = extractvalue {rty} {lp}r1, 0"));
+                    out.push(format!("  {lp}c1r = extractvalue {rty} {lp}r1, 0"));
+                    out.push(format!("  {lp}c1 = select i1 {lp}inb, {el} {lp}c1r, {el} {zero}"));
                 }
                 if need_c2 {
-                    out.push(format!("  {lp}c2 = extractvalue {rty} {lp}r2, 0"));
+                    out.push(format!("  {lp}c2r = extractvalue {rty} {lp}r2, 0"));
+                    out.push(format!("  {lp}c2 = select i1 {lp}inb, {el} {lp}c2r, {el} {zero}"));
                 }
                 if need_st {
                     out.push(format!("  {lp}st = extractvalue {rty} {lp}r0, 4"));
@@ -1758,10 +1771,12 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
                 (m32.suf, m32.handle, m32.idx, m32.off2, m32.v, m32.mask);
             let el = if suf == "f32" { "float" } else { "i32" };
             let p = format!("%tbo{n}_");
-            let (off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
+            let (_, off_var, is3_var) = get_handle_vars(h, true, &p, &hoisted, &mut out);
             if mask == 1 {
+                out.push(format!("  {p}oob = icmp ugt i32 {idx}, 134217728"));
+                out.push(format!("  {p}cl = select i1 {p}oob, i32 134217728, i32 {idx}"));
                 out.push(format!("  {p}st = select i1 {is3_var}, i32 3, i32 1"));
-                out.push(format!("  {p}m = mul i32 {idx}, {p}st"));
+                out.push(format!("  {p}m = mul i32 {p}cl, {p}st"));
                 out.push(format!("  {p}i = add i32 {p}m, {off_var}"));
                 out.push(format!(
                     "  call void @dx.op.bufferStore.{suf}(i32 69, %dx.types.Handle {h}, i32 {p}i, i32 {off2}, {el} {}, {el} {}, {el} {}, {el} {}, i8 1)",
@@ -1774,14 +1789,18 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
             let b = format!("tbo{n}_");
             out.push(format!("  br i1 {is3_var}, label %{b}rgb, label %{b}norm"));
             out.push(format!("{b}norm:"));
-            out.push(format!("  {p}in = add i32 {idx}, {off_var}"));
+            out.push(format!("  {p}noob = icmp ugt i32 {idx}, 134217728"));
+            out.push(format!("  {p}ncl = select i1 {p}noob, i32 134217728, i32 {idx}"));
+            out.push(format!("  {p}in = add i32 {p}ncl, {off_var}"));
             out.push(format!(
                 "  call void @dx.op.bufferStore.{suf}(i32 69, %dx.types.Handle {h}, i32 {p}in, i32 {off2}, {el} {}, {el} {}, {el} {}, {el} {}, i8 {mask})",
                 v[0], v[1], v[2], v[3]
             ));
             out.push(format!("  br label %{b}m"));
             out.push(format!("{b}rgb:"));
-            out.push(format!("  {p}x3 = mul i32 {idx}, 3"));
+            out.push(format!("  {p}roob = icmp ugt i32 {idx}, 134217728"));
+            out.push(format!("  {p}rcl = select i1 {p}roob, i32 134217728, i32 {idx}"));
+            out.push(format!("  {p}x3 = mul i32 {p}rcl, 3"));
             out.push(format!("  {p}i0 = add i32 {p}x3, {off_var}"));
             for (c, &vc) in v.iter().enumerate().take(3) {
                 if (mask & (1 << c)) == 0 {
@@ -1806,7 +1825,6 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
             continue;
         }
 
-        // Generic typed buffer access (atomicBinOp, atomicCompareExchange, 16-bit/64-bit bufferLoad/Store)
         let mut at = op_end;
         if op_name == "atomicBinOp" {
             let Some(comma_rel) = l.get(at..).and_then(|r| r.find(", ")) else {
@@ -1826,8 +1844,10 @@ pub fn rewrite_typed(ir: &str) -> Result<(i32, Option<String>), String> {
         let end = at + end_rel;
         let idx = &l[at + 4..end];
         let p = format!("%tbo{n}_");
-        let (off_var, _) = get_handle_vars(op_handle, false, &p, &hoisted, &mut out);
-        out.push(format!("  {p}i = add i32 {idx}, {off_var}"));
+        let (_, off_var, _) = get_handle_vars(op_handle, false, &p, &hoisted, &mut out);
+        out.push(format!("  {p}oob = icmp ugt i32 {idx}, 134217728"));
+        out.push(format!("  {p}cl = select i1 {p}oob, i32 134217728, i32 {idx}"));
+        out.push(format!("  {p}i = add i32 {p}cl, {off_var}"));
         out.push(format!("{}{p}i{}", &l[..at + 4], &l[end..]));
         n += 1;
         i += 1;

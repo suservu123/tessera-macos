@@ -1,10 +1,3 @@
-// M4 Nanite HW raster ROV + synthetic memoryless Depth32Float HSR + compact layout test
-// (D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1). Pre-seeds half the target via compute (SW raster),
-// then draws 32 overlapping Reversed-Z instances with SV_Position.z as the high 32 bits, verifying:
-//   1. depth (high word) is exact in every pixel,
-//   2. pre-seeded nearer SW pixels survive memoryless HSR untouched,
-//   3. ROV produces 0 low-word errors (100% bit-exact), and
-//   4. CopyTextureRegion through the compact linear MTLTexture view (offset 256) matches bit for bit.
 #include "test_common.hpp"
 #include "atomic64hsr_cs66.h"
 #include "atomic64hsr_ps66.h"
@@ -93,13 +86,13 @@ int main() {
     ub.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
     ub.UAV.pResource = tex;
     g.list->ResourceBarrier(1, &ub);
-    // 1. Pre-seed nearer SW-raster depths
+
     g.list->SetPipelineState(cpso);
     g.list->SetComputeRootSignature(root);
     g.list->SetComputeRootDescriptorTable(0, gpu_start(heap));
     g.list->Dispatch(W / 8, H / 8, 1);
     g.list->ResourceBarrier(1, &ub);
-    // 2. HW raster pass (opaque SV_Position.z -> ROV + synthetic memoryless HSR)
+
     g.list->SetPipelineState(gpso);
     g.list->SetGraphicsRootSignature(root);
     g.list->SetGraphicsRootDescriptorTable(0, gpu_start(heap));

@@ -1,4 +1,5 @@
 #include "dxil_lower_msc.hpp"
+#include "dxil_viewport_idx.hpp"
 #include "d3d12mtl_abi.h"
 
 #include <algorithm>
@@ -877,10 +878,65 @@ int rewrite_all_msc_lowering(std::string &ir, std::string &) {
   total += rewrite_gs_empty_topology(ir);
   total += rewrite_mesh_outputs(ir);
   total += rewrite_scalar_intrinsics_and_wave64(ir);
+  total += rewrite_dxil_vpi_producer(ir);
   return total;
 }
 
-} // namespace
+}
+
+bool bc_contains_char6_or_ascii(const uint8_t *buf, size_t len, const char *needle) {
+  const size_t nlen = strlen(needle);
+  if (nlen == 0 || len < nlen) return false;
+  if (memmem(buf, len, needle, nlen) != nullptr) return true;
+  auto enc6 = [](char c) -> int {
+    if (c >= 'a' && c <= 'z') return c - 'a';
+    if (c >= 'A' && c <= 'Z') return (c - 'A') + 26;
+    if (c >= '0' && c <= '9') return (c - '0') + 52;
+    if (c == '.') return 62;
+    if (c == '_') return 63;
+    return -1;
+  };
+  if (nlen > 32) return false;
+  uint8_t codes[32];
+  for (size_t i = 0; i < nlen; i++) {
+    int v = enc6(needle[i]);
+    if (v < 0) return false;
+    codes[i] = (uint8_t)v;
+  }
+  const size_t total_bits = nlen * 6;
+  for (unsigned shift = 0; shift < 8; shift++) {
+    const size_t byte_span = (shift + total_bits + 7) / 8;
+    if (byte_span > len) continue;
+    uint8_t pat[32] = {};
+    uint8_t mask[32] = {};
+    for (size_t i = 0; i < nlen; i++) {
+      const uint8_t v = codes[i];
+      for (unsigned b = 0; b < 6; b++) {
+        const size_t bit_pos = shift + i * 6 + b;
+        const size_t bi = bit_pos >> 3;
+        const unsigned bo = bit_pos & 7u;
+        mask[bi] |= (uint8_t)(1u << bo);
+        if (v & (1u << b)) pat[bi] |= (uint8_t)(1u << bo);
+      }
+    }
+    const uint8_t m0 = mask[0], p0 = pat[0];
+    const uint8_t m1 = byte_span > 1 ? mask[1] : 0, p1 = byte_span > 1 ? pat[1] : 0;
+    const size_t lim = len - byte_span;
+    for (size_t pos = 0; pos <= lim; pos++) {
+      if ((buf[pos] & m0) != p0) continue;
+      if (byte_span > 1 && (buf[pos + 1] & m1) != p1) continue;
+      bool ok = true;
+      for (size_t k = 2; k < byte_span; k++) {
+        if ((buf[pos + k] & mask[k]) != pat[k]) {
+          ok = false;
+          break;
+        }
+      }
+      if (ok) return true;
+    }
+  }
+  return false;
+}
 
 bool dxil_needs_msc_lowering(const void *code, size_t size) {
   const auto *p = static_cast<const uint8_t *>(code);
@@ -905,21 +961,17 @@ bool dxil_needs_msc_lowering(const void *code, size_t size) {
       if ((f & 0x4000ull) && (f & 0x8000ull)) return true;
     }
   }
-  const auto *s = static_cast<const char *>(code);
-  auto has_str = [&](const char *needle) {
-    size_t nlen = strlen(needle);
-    if (size < nlen) return false;
-    return memmem(s, size, needle, nlen) != nullptr;
-  };
-  return has_str("isSpecialFloat") || has_str("binaryWithTwoOuts") || has_str("binaryWithCarryOrBorrow") ||
-         has_str("bitcastI32toF32") || has_str("bitcastF32toI32") || has_str("bitcastI16toF16") ||
-         has_str("bitcastF16toI16") || has_str("waveActiveOp.i64") || has_str("wavePrefixOp.i64") ||
-         has_str("waveActiveBit.i64") || has_str("waveReadLane") || has_str("waveAllEqual.i64") ||
-         has_str("waveMatch.i64") || has_str("quadReadLaneAt.i64") || has_str("quadOp.i64");
+  auto has_tok = [&](const char *needle) { return bc_contains_char6_or_ascii(p, size, needle); };
+  return has_tok("isSpecialFloat") || has_tok("binaryWithTwoOuts") || has_tok("binaryWithCarryOrBorrow") ||
+         has_tok("bitcastI32toF32") || has_tok("bitcastF32toI32") || has_tok("bitcastI16toF16") ||
+         has_tok("bitcastF16toI16") || has_tok("waveActiveOp.i64") || has_tok("wavePrefixOp.i64") ||
+         has_tok("waveActiveBit.i64") || has_tok("waveReadLane") || has_tok("waveAllEqual.i64") ||
+         has_tok("waveMatch.i64") || has_tok("quadReadLaneAt.i64") || has_tok("quadOp.i64") ||
+         has_tok("SV_ViewportArrayIndex");
 }
 
 bool dxil_lower_for_msc(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err) {
   return dxil_transform_ir(code, size, out, replaced, err, rewrite_all_msc_lowering, "D3D12MTL_DUMP_MSC_LOWER_IR");
 }
 
-} // namespace d3d12mtl::backend
+}

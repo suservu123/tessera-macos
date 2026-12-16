@@ -1,6 +1,3 @@
-// M4 MetalFX Temporal Denoised Scaler (DLSS Ray Reconstruction backend) test:
-//  Records D3DMTL_METALFX_DENOISE_GUID_INIT for 2 frames (64x64 -> 128x128) with full G-buffer inputs
-//  and verifies finite non-zero output with zero Metal validation errors.
 #include "test_common.hpp"
 #include "d3d12mtl_abi.h"
 #include "d3d12mtl_metalfx.h"
@@ -81,16 +78,15 @@ int main() {
   CHECK(color && depth && motion && diffuse && specular && normal && rough && spec_hit && strength && output,
         "denoiser textures created");
 
-  // Upload non-zero G-buffer values
-  const uint16_t kColor[4] = {0x3800, 0x3a00, 0x3c00, 0x3c00};  // (0.5, 0.75, 1.0, 1.0)
+  const uint16_t kColor[4] = {0x3800, 0x3a00, 0x3c00, 0x3c00};
   const float kDepth = 0.5f;
-  const uint16_t kMotion[2] = {0x0000, 0x0000};                 // (0, 0)
-  const uint16_t kDiff[4] = {0x3800, 0x3800, 0x3800, 0x3c00};   // (0.5, 0.5, 0.5, 1.0)
-  const uint16_t kSpec[4] = {0x3400, 0x3400, 0x3400, 0x3c00};   // (0.25, 0.25, 0.25, 1.0)
-  const uint16_t kNorm[4] = {0x0000, 0x0000, 0x3c00, 0x0000};   // (0, 0, 1, 0)
-  const uint16_t kRough = 0x3800;                               // 0.5
-  const uint16_t kHit = 0x3c00;                                 // 1.0
-  const uint8_t kStrength = 0x80;                               // 0.5
+  const uint16_t kMotion[2] = {0x0000, 0x0000};
+  const uint16_t kDiff[4] = {0x3800, 0x3800, 0x3800, 0x3c00};
+  const uint16_t kSpec[4] = {0x3400, 0x3400, 0x3400, 0x3c00};
+  const uint16_t kNorm[4] = {0x0000, 0x0000, 0x3c00, 0x0000};
+  const uint16_t kRough = 0x3800;
+  const uint16_t kHit = 0x3c00;
+  const uint8_t kStrength = 0x80;
 
   g.begin();
   ID3D12Resource *ups[9] = {
@@ -107,7 +103,6 @@ int main() {
   g.submit_and_wait();
   for (auto *u : ups) u->Release();
 
-  // Readback buffer for 128x128 RGBA16F output
   D3D12_RESOURCE_DESC od = {};
   od.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   od.Width = OW;
@@ -141,7 +136,7 @@ int main() {
   dp.mv_scale_x = 1.0f;
   dp.mv_scale_y = 1.0f;
   dp.pre_exposure = 1.0f;
-  // Identity world_to_view and simple perspective view_to_clip (column-major)
+
   dp.world_to_view[0] = dp.world_to_view[5] = dp.world_to_view[10] = dp.world_to_view[15] = 1.0f;
   dp.view_to_clip[0] = 1.0f;
   dp.view_to_clip[5] = 1.0f;
@@ -149,7 +144,6 @@ int main() {
   dp.view_to_clip[11] = 1.0f;
   dp.view_to_clip[14] = -0.1001f;
 
-  // Run 2 frames: frame 0 with RESET, frame 1 temporal accumulation
   for (int frame = 0; frame < 2; frame++) {
     dp.flags = (frame == 0 ? D3DMTL_MFX_RESET : 0) | D3DMTL_MFX_AUTO_EXPOSURE;
     g.begin();

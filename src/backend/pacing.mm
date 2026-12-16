@@ -1,11 +1,3 @@
-// d3d12mtl backend: presentation pacing (split out of present.mm, 2026-12-02).
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// - App and window state: active, minimized, hidden (Mission Control, another Space, covered). While the
-//   game cannot be seen, presents skip CAMetalLayer drawables (they would wait for nextDrawable's 1 s timeout).
-// - Display sync: always on, so a game with VSync off does not tear in direct-to-display presentation.
-// - Frame latency limit (D3D12MTL_MAX_FRAME_LATENCY).
-// - Display capture guard (D3D12MTL_CAPTURE_GUARD): Wine's capture after Cmd+Tab.
 #include "present_internal.hpp"
 #import <CoreGraphics/CGGeometry.h>
 #import <IOKit/IOKitLib.h>
@@ -32,10 +24,9 @@ namespace d3d12mtl::backend {
 
 static std::atomic<bool> g_app_active{true};
 static std::atomic<bool> g_win_minimized{false};
-static std::atomic<bool> g_win_occluded{false}; // all real game windows are not visible (Mission Control, another Space, covered)
+static std::atomic<bool> g_win_occluded{false};
 static std::atomic<double> g_app_fg_resume_at{0.0};
 
-// ---- P11: Display Sleep Prevention Assertion (active only while game is foreground) ----
 static std::mutex &sleep_lock() { static auto *m = new std::mutex; return *m; }
 static IOPMAssertionID g_sleep_assertion = 0;
 
@@ -55,7 +46,6 @@ static void update_sleep_assertion(bool want_awake) {
   }
 }
 
-// ---- I1: Auto-ASCII / Vietnamese & CJK IME Guard (Carbon TIS via dlopen, 0 extra link deps) ----
 namespace {
 struct TisApi {
   bool loaded = false;
@@ -98,7 +88,6 @@ struct TisApi {
            strcmp(buf, "com.apple.keylayout.USInternational-PC") == 0;
   }
 
-  // Must run on main thread (Carbon HIToolbox requirement).
   void enforce_abc_main() {
     static const bool enabled = !getenv("D3D12MTL_IME_ABC") || atoi(getenv("D3D12MTL_IME_ABC")) != 0;
     if (!enabled || !init()) return;
@@ -127,7 +116,7 @@ struct TisApi {
       CFTypeRef abc = CFArrayGetValueAtIndex(list, 0);
       if (select_src(abc) == 0) {
         if (saved_ime) CFRelease(saved_ime);
-        saved_ime = cur; // transfer ownership
+        saved_ime = cur;
         cur = nullptr;
         switched_to_abc = true;
         char old_buf[128] = {};
@@ -148,9 +137,8 @@ struct TisApi {
   }
 };
 TisApi &tis_api() { static auto *t = new TisApi; return *t; }
-} // namespace
+}
 
-// ---- P3 / P4 / P6: Thermal, Battery & Low-Wattage USB-C Charger Drain Guard ----
 static std::atomic<int> g_thermal_state{0};
 static std::atomic<bool> g_on_battery{false};
 static std::atomic<int> g_battery_pct{-1};
@@ -170,7 +158,7 @@ static int read_apple_smart_battery_ma() {
   int64_t ma = 0;
   if (CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt64Type, &ma);
   CFRelease(v);
-  // IOKit reports InstantAmperage as unsigned 64-bit two's-complement negative int64 when discharging.
+
   return (int)std::clamp<int64_t>(ma, -100000, 100000);
 }
 
@@ -228,7 +216,6 @@ static void refresh_power_thermal_state() {
   g_adapter_watts.store(watts, std::memory_order_relaxed);
   g_current_ma.store(ma, std::memory_order_relaxed);
 
-  // P3: Low-Wattage USB-C Charger Drain Guard (ignore 80% Optimized Battery Charging hold 78..82%).
   const bool charger_guard_on = !getenv("D3D12MTL_CHARGER_GUARD") || atoi(getenv("D3D12MTL_CHARGER_GUARD")) != 0;
   const bool draining_now = charger_guard_on && !on_bat && watts > 0 && pct >= 0 &&
                             (pct < 78 || pct > 82) && ma < -300;
@@ -248,7 +235,6 @@ static void refresh_power_thermal_state() {
     logged_drain = false;
   }
 
-  // Compute effective automatic FPS ceiling from Power Profile + Thermal Guard + Charger Guard.
   double cap = 0.0;
   auto apply_cap = [&](double v) {
     if (v > 0.0) cap = (cap <= 0.0) ? v : std::min(cap, v);
@@ -296,12 +282,10 @@ float pacing_battery_edr_cap(float raw_headroom) {
     return raw_headroom;
   if (mode && strcasecmp(mode, "sdr") == 0)
     return 1.0f;
-  // Default on battery ("cap"): preserve crisp HDR pop while capping XDR backlight surge at 1.85x.
+
   return std::min(raw_headroom, 1.85f);
 }
 
-// Main-thread helper: returns true only when the app has at least one real visible non-miniaturized
-// window (>= 64x64, ignoring tiny Wine helper/message windows) and ALL of them are occluded.
 static bool app_windows_occluded(NSUInteger *out_state = nullptr) {
   Class nsapp_cls = objc_getClass("NSApplication");
   if (!nsapp_cls) return false;
@@ -327,7 +311,7 @@ static bool app_windows_occluded(NSUInteger *out_state = nullptr) {
     real_count++;
     const NSUInteger st = ((NSUInteger (*)(id, SEL))objc_msgSend)(w, sel_registerName("occlusionState"));
     last_st = st;
-    if (st & (1u << 1)) { // NSWindowOcclusionStateVisible
+    if (st & (1u << 1)) {
       if (out_state) *out_state = st;
       return false;
     }
@@ -339,7 +323,7 @@ static bool app_windows_occluded(NSUInteger *out_state = nullptr) {
 void ensure_app_lifecycle_observers() {
   static std::once_flag once;
   std::call_once(once, [] {
-    // I1: disable macOS Press-and-Hold accent popup process-locally so holding WASD/E never hijacks keys.
+
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{@"ApplePressAndHoldEnabled": @NO}];
     update_sleep_assertion(true);
     std::atexit([] {
@@ -379,9 +363,7 @@ void ensure_app_lifecycle_observers() {
       update_sleep_assertion(false);
       tis_api().restore_main();
     }];
-    // Mission Control / Exposé, another Space, or a covering window: CAMetalLayer hands out no drawable for an
-    // invisible window until nextDrawable times out (1 s each), and frame generation asks for 2-3 a frame. While
-    // all real app windows are occluded, presents are skipped like those of an inactive app.
+
     [nc addObserverForName:@"NSWindowDidChangeOcclusionStateNotification" object:nil queue:mq usingBlock:^(NSNotification *n) {
       id win = n.object;
       if (!win || ![win respondsToSelector:@selector(occlusionState)]) return;
@@ -421,7 +403,6 @@ bool present_fg_allowed() {
   return present_app_active() && CACurrentMediaTime() >= g_app_fg_resume_at.load(std::memory_order_acquire);
 }
 
-
 std::string pacing_state_text() {
   char b[96];
   snprintf(b, sizeof(b), "app active %d, minimized %d, window hidden %d", (int)g_app_active.load(), (int)g_win_minimized.load(),
@@ -429,12 +410,6 @@ std::string pacing_state_text() {
   return b;
 }
 
-// Always synchronised with the display (2026-12-02): with the game's VSync off, displaySyncEnabled = NO tears
-// visibly in direct-to-display (captured, full screen) presentation; on a 120 Hz panel the sync costs at most
-// ~8 ms of latency. D3D12MTL_ALLOW_TEARING=1 follows the game's sync interval as before.
-// Always synchronised with the display under Reflex Off/On to prevent tearing in Direct fullscreen.
-// Under Reflex On + Boost (ll_mode >= 2) with game VSync OFF (sync_interval == 0), honors zero-VBlank
-// immediate presentation (cuts 4-16 ms scanout wait; live toggle D3D12MTL_LL_BOOST_NOSYNC=0 disables).
 bool pacing_display_sync(uint32_t sync_interval, int ll_mode) {
   ensure_app_lifecycle_observers();
   static const bool allow_tearing = getenv("D3D12MTL_ALLOW_TEARING") && getenv("D3D12MTL_ALLOW_TEARING")[0] == '1';
@@ -453,10 +428,6 @@ bool pacing_heavy_gpu() {
   return g_pacing_heavy_gpu.load(std::memory_order_relaxed);
 }
 
-// Effective Apple Low Latency (DXM-LL) mode:
-//   0 = Off, 1 = On (1-frame GPU queue, FG queue depth 1, pre-input pacing, 2 drawables non-FG),
-//   2 = On + Boost (tighter 300 us pacer cushion, real-frame VBlank trim in FG, direct queue, early-kick CB, P-core QoS).
-// Priority: explicit D3D12MTL_LOW_LATENCY env/live -> in-game NVIDIA Reflex SetSleepMode -> Auto On (1).
 int pacing_effective_low_latency(const SwapChain *S) {
   const int env_ll = (int)live_value("D3D12MTL_LOW_LATENCY", -1.0);
   int mode = 1;
@@ -529,9 +500,6 @@ static void attach_present_latency_handler(id<CAMetalDrawable> drawable,
   }];
 }
 
-// Adaptive hardware frame pacing (D3D12MTL_FRAME_PACE, live, default 1) and optional FPS cap
-// (D3D12MTL_FPS_LIMIT, live, default 0) via CAMetalDrawable presentAfterMinimumDuration:, plus
-// real CoreAnimation presentedTime latency telemetry.
 void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval) {
   static const bool pace_log_on =
       (getenv("D3D12MTL_PACE_LOG") && getenv("D3D12MTL_PACE_LOG")[0] == '1') ||
@@ -576,10 +544,7 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   double min_dur = 0.0;
   const bool synced = present_fg_allowed() && pacing_display_sync(sync_interval, ll_mode);
   if (synced) {
-    // Under Apple Low Latency (ll_mode >= 1) or VSync OFF (sync_interval == 0), skip speculative
-    // presentAfterMinimumDuration holds that add 8-16 ms of CoreAnimation display delay; when VSync
-    // is ON with ll_mode == 0, drive min_dur from unheld work time (pace_work_ema) so CoreAnimation
-    // holds can never feed back into pace_ema and trap a fast frame in a lower VBlank harmonic.
+
     if (sync_interval > 0 && ll_mode == 0 && pace_mode > 0 && S->pace_work_ema > (1.0 / 85.0)) {
       min_dur = std::clamp(S->pace_work_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
@@ -587,7 +552,7 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
       min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));
     }
   } else if (fps_limit >= 10.0 && present_fg_allowed()) {
-    // GAP-D-08 / P5: honor D3D12MTL_FPS_LIMIT even under -dxm-allow-tearing using mach_wait_until (0 busy-spin).
+
     const double period = 1.0 / fps_limit;
     if (S->fps_cap_next_t <= 0.0 || now - S->fps_cap_next_t > 0.25) {
       S->fps_cap_next_t = now + period;
@@ -617,20 +582,17 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   else [drawable present];
 }
 
-// D3D12MTL_MAX_FRAME_LATENCY (live, 0 = off) & Apple Low Latency (DXM-LL): caps unfinished GPU frames
-// to 1 when Low Latency / Reflex is active and shifts Present stall time to pre-input sleep.
 void pacing_after_present(SwapChain *S, Queue *q) {
   if (q) {
       const int ll_mode = pacing_effective_low_latency(S);
-      // Respect explicit D3D12MTL_MAX_FRAME_LATENCY env/live first; otherwise Low Latency enforces 1 in-flight frame
-      // (or 2 when heavily GPU-bound <50 FPS so CPU submission overlaps with GPU execution).
+
       const int env_lim = (int)live_value("D3D12MTL_MAX_FRAME_LATENCY", -1.0);
       const int ll_lim = pacing_heavy_gpu() ? 2 : 1;
       const int lim = env_lim >= 0 ? env_lim
                     : (ll_mode >= 1 ? ll_lim : (S->reflex_latency >= 0 ? S->reflex_latency : 0));
       S->reflex_pacer.set_boost(ll_mode >= 2);
       if (ll_mode >= 2 && present_app_active() && !S->probe) {
-        // Reflex On + Boost: keep the present/game thread pinned at USER_INTERACTIVE QoS on P-cores.
+
         static thread_local bool tl_ll_boosted = false;
         if (!tl_ll_boosted) {
           pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -639,7 +601,7 @@ void pacing_after_present(SwapChain *S, Queue *q) {
       }
       S->latency_marks.push_back(q->submits);
       while ((int)S->latency_marks.size() > std::max(lim, 1) + 8) S->latency_marks.pop_front();
-      // How many presented frames the GPU has not finished yet (before any wait), and the time waited.
+
       static double st_t0 = CACurrentMediaTime(), st_wait = 0; static uint64_t st_n = 0, st_depth = 0;
       const uint64_t done = q->timeline.signaledValue;
       for (uint64_t m : S->latency_marks) st_depth += m > done ? 1 : 0;
@@ -660,8 +622,7 @@ void pacing_after_present(SwapChain *S, Queue *q) {
       S->last_present_hold_us = (uint32_t)llround(std::clamp(S->present_hold_s, 0.0, 0.250) * 1e6);
       S->reflex_pacer.on_present_complete((uint64_t)(now * 1e6), S->last_present_hold_us);
       double slept_s = 0.0;
-      // Standalone Unix pre-input pacer: runs whenever DXM-LL >= 1 and NvAPI_D3D_Sleep did NOT run on this frame
-      // (covers both non-Reflex games and Reflex games that call SetSleepMode without per-frame D3D_Sleep).
+
       const bool game_slept = S->reflex_sleep_active;
       S->reflex_sleep_active = false;
       const bool standalone_pace = (!game_slept) && present_app_active() && !S->probe &&
@@ -680,7 +641,7 @@ void pacing_after_present(SwapChain *S, Queue *q) {
           S->reflex_pacer.note_slept_before_input(0);
         }
       } else if (game_slept && ll_mode >= 1) {
-        // Game ran NvAPI_D3D_Sleep right before input sampling; reflect expected pre-input shift in telemetry.
+
         slept_s = (double)std::min<uint64_t>(S->reflex_pacer.next_sleep_us, 40000ull) * 1e-6;
       }
       const double done_t = CACurrentMediaTime();
@@ -697,13 +658,6 @@ void pacing_after_present(SwapChain *S, Queue *q) {
     }
 }
 
-// D3D12MTL_CAPTURE_GUARD=1 (the Steam tool sets it with CaptureDisplaysForFullscreen): Wine's Mac driver
-// releases the captured displays at Cmd+Tab; when the game is brought back, it looks for a full-screen
-// window (updateFullscreenWindows) before Unreal has restored its minimized window, finds none, and the
-// game stays composited by WindowServer (~20 % of the GPU in Expedition 33). Twice a second, on the main
-// thread: when the app is active and the swap chain's window is visible, not minimized, covers its screen
-// and that display is not captured for 1 s, ask Wine's controller to look again (the same call it makes
-// itself; it captures only if its own window counts as full screen). Logs each change.
 void capture_guard(SwapChain *S) {
   static const bool on = getenv("D3D12MTL_CAPTURE_GUARD") && getenv("D3D12MTL_CAPTURE_GUARD")[0] == '1';
   if (!on || !S->layer) return;
@@ -716,7 +670,7 @@ void capture_guard(SwapChain *S) {
   CAMetalLayer *layer = S->layer;
   dispatch_async(dispatch_get_main_queue(), ^{
     @autoreleasepool {
-      static int streak = 0, state = -1; // state: 0 n/a, 1 captured, 2 not captured
+      static int streak = 0, state = -1;
       auto msg_b = [](id o, const char *sel) { return ((BOOL (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
       auto msg_o = [](id o, const char *sel) { return ((id (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
       auto msg_r = [](id o, const char *sel) { return ((CGRect (*)(id, SEL))objc_msgSend)(o, sel_registerName(sel)); };
@@ -724,7 +678,7 @@ void capture_guard(SwapChain *S) {
       id ctl = nil;
       Class wc = NSClassFromString(@"WineApplicationController");
       if (wc && [(id)wc respondsToSelector:sel_registerName("sharedController")]) ctl = msg_o((id)wc, "sharedController");
-      // Wine's own record of the capture (CGDisplayIsCaptured is no longer supported by macOS)
+
       auto captured = [&]() -> bool {
         BOOL v = NO;
         @try { v = [[ctl valueForKey:@"displaysCapturedForFullscreen"] boolValue]; } @catch (id) {}
@@ -738,13 +692,11 @@ void capture_guard(SwapChain *S) {
                  mini = win && msg_b(win, "isMiniaturized");
       CGRect wf = win ? msg_r(win, "frame") : CGRectZero;
       const CGRect sf = screen ? msg_r(screen, "frame") : CGRectZero;
-      // When switching from Exclusive Fullscreen to Borderless, macOS/winemac can leave a screen-sized
-      // borderless window shifted below the menu bar (e.g. y = -37..-66), exposing the menu bar and
-      // forcing Composited mode (~20% GPU). Snap it back to the screen frame so Wine captures it.
+
       if (ctl && active && present_fg_allowed() && visible && !mini && win && screen && !CGRectEqualToRect(wf, sf) &&
           fabs(wf.size.width - sf.size.width) <= 1.0 && fabs(wf.size.height - sf.size.height) <= 1.0) {
         const NSUInteger mask = ((NSUInteger (*)(id, SEL))objc_msgSend)(win, sel_registerName("styleMask"));
-        if (!(mask & 1 /* NSWindowStyleMaskTitled */)) {
+        if (!(mask & 1  )) {
           ((void (*)(id, SEL, CGRect, BOOL))objc_msgSend)(win, sel_registerName("setFrame:display:"), sf, YES);
           wf = msg_r(win, "frame");
           if (CGRectEqualToRect(wf, sf)) {
@@ -775,8 +727,7 @@ void capture_guard(SwapChain *S) {
              sf.size.height);
         state = now_state;
       }
-      // D3D12MTL_TEST_CMDTAB (live, tests only): 1 = what Wine does at Cmd+Tab (release the capture, activate
-      // another app); 3 = the same with the window minimized first; 2 = bring this app back to the front.
+
       static int test_step = 0;
       const int want = (int)live_value("D3D12MTL_TEST_CMDTAB", 0);
       if (want != test_step) {
@@ -808,5 +759,4 @@ void capture_guard(SwapChain *S) {
   });
 }
 
-
-} // namespace d3d12mtl::backend
+}

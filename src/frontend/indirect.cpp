@@ -1,5 +1,5 @@
-// d3d12mtl — command signatures for ExecuteIndirect. SPDX-License-Identifier: LGPL-2.1-or-later
 #include "frontend.hpp"
+#include "query_stats.hpp"
 #ifndef D3D12_ERROR_DRIVER_VERSION_MISMATCH
 #define D3D12_ERROR_DRIVER_VERSION_MISMATCH ((HRESULT)0x887E0002L)
 #endif
@@ -29,8 +29,8 @@ HRESULT CommandSignature::init() {
       if (!root_ || index >= root_->num_params() || root_->param_type(index) != expected_type) return false;
       if ((int64_t)index < last_root_param) return false;
       if ((int64_t)index == last_root_param) {
-        if (!is_const || last_was_view) return false; // duplicate root view or mixed
-        if (dst_words < last_const_end) return false; // overlapping or descending constants
+        if (!is_const || last_was_view) return false;
+        if (dst_words < last_const_end) return false;
       }
       if (is_const) {
         if (count_words == 0) return false;
@@ -106,6 +106,8 @@ HRESULT CommandSignature::init() {
   if (!have_action) return E_INVALIDARG;
   if (has_ib && kind != D3DMTL_EI_DRAW_INDEXED) return E_INVALIDARG;
   if (has_vb && kind != D3DMTL_EI_DRAW && kind != D3DMTL_EI_DRAW_INDEXED) return E_INVALIDARG;
+  if ((stride & 3u) != 0) return E_INVALIDARG;
+  if (num_patches == 0 && root_) return E_INVALIDARG;
   if (stride < offset) return E_INVALIDARG;
   return S_OK;
 }
@@ -114,7 +116,10 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandSignature(const D3D12_COMMAND_SIG
                                                          REFIID riid, void **ppv) {
   if (ppv) *ppv = nullptr;
   if (!desc || (desc->NumArgumentDescs && !desc->pArgumentDescs)) return E_INVALIDARG;
-  if (!ppv) return S_FALSE;
+  if (!ppv) {
+    CommandSignature tmp(this, *desc, root);
+    return SUCCEEDED(tmp.init()) ? S_FALSE : E_INVALIDARG;
+  }
   return create_object<CommandSignature>(riid, ppv, this, *desc, root);
 }
 
@@ -123,39 +128,60 @@ HRESULT QueryHeap::init() {
   static const bool fake_ts = getenv_any("D3D12MTL_FAKE_TIMESTAMPS") != nullptr;
   const bool want_occ = (desc_.Type == D3D12_QUERY_HEAP_TYPE_OCCLUSION) && !fake_occ;
   const bool want_ts = is_timestamp() && !fake_ts;
-  if ((!want_occ && !want_ts) || !desc_.Count) return S_OK;
-  const UINT nchunks = (desc_.Count + kVisChunkQueries - 1) / kVisChunkQueries;
-  vis_chunks_.reserve(nchunks);
-  D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
-  for (UINT ci = 0; ci < nchunks; ci++) {
-    const UINT cnt = std::min<UINT>(kVisChunkQueries, desc_.Count - ci * kVisChunkQueries);
-    D3D12_RESOURCE_DESC rd = {};
-    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    rd.Width = (UINT64)cnt * 8;
-    rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
-    rd.SampleDesc.Count = 1;
-    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    Resource *r = new Resource(device(), hp, D3D12_HEAP_FLAG_NONE, rd);
-    HRESULT hr = r->init();
-    if (FAILED(hr)) {
-      r->Release();
-      for (Resource *prev : vis_chunks_) prev->Release();
-      vis_chunks_.clear();
-      return hr;
-    }
-    void *p = nullptr;
-    if (SUCCEEDED(r->Map(0, nullptr, &p)) && p) {
-      memset(p, 0, rd.Width);
-      r->Unmap(0, nullptr);
-    }
-    vis_chunks_.push_back(r);
+  const bool want_so = is_so_stats();
+  const bool want_pstat = is_pstat();
+  if (want_pstat || want_so) {
+    const uint64_t stride = desc_.Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS
+                                ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS)
+                          : desc_.Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1
+                                ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1)
+                                : sizeof(D3D12_QUERY_DATA_SO_STATISTICS);
+    if (desc_.Count > UINT64_MAX / stride) return E_OUTOFMEMORY;
+    query_stats_init_heap(this);
   }
+  if ((!want_occ && !want_ts && !want_so && !want_pstat) || !desc_.Count) {
+    if (!want_pstat && !want_so) query_stats_init_heap(this);
+    return S_OK;
+  }
+  vis_elem_bytes_ = want_so ? 16ull
+                  : (desc_.Type == D3D12_QUERY_HEAP_TYPE_PIPELINE_STATISTICS1 ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS1)
+                  : (want_pstat ? sizeof(D3D12_QUERY_DATA_PIPELINE_STATISTICS) : 8ull));
+  vis_enabled_ = true;
   return S_OK;
 }
 
+Resource *QueryHeap::visibility_chunk(UINT index) const {
+  if (!vis_enabled_ || index >= desc_.Count) return nullptr;
+  const UINT ci = index / kVisChunkQueries;
+  std::lock_guard<std::mutex> g(vis_lock_);
+  auto it = vis_chunks_.find(ci);
+  if (it != vis_chunks_.end()) return it->second;
+  const UINT cnt = std::min<UINT>(kVisChunkQueries, desc_.Count - ci * kVisChunkQueries);
+  D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
+  D3D12_RESOURCE_DESC rd = {};
+  rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+  rd.Width = (UINT64)cnt * vis_elem_bytes_;
+  rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+  rd.SampleDesc.Count = 1;
+  rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+  Resource *r = new Resource(device(), hp, D3D12_HEAP_FLAG_NONE, rd);
+  if (FAILED(r->init())) {
+    r->Release();
+    return nullptr;
+  }
+  void *p = nullptr;
+  if (SUCCEEDED(r->Map(0, nullptr, &p)) && p) {
+    memset(p, 0, rd.Width);
+    r->Unmap(0, nullptr);
+  }
+  vis_chunks_[ci] = r;
+  return r;
+}
+
 QueryHeap::~QueryHeap() {
-  for (Resource *r : vis_chunks_)
-    if (r) r->Release();
+  query_stats_destroy_heap(this);
+  for (auto &kv : vis_chunks_)
+    if (kv.second) kv.second->Release();
   vis_chunks_.clear();
 }
 
@@ -164,4 +190,4 @@ HRESULT STDMETHODCALLTYPE Device::CreateQueryHeap(const D3D12_QUERY_HEAP_DESC *d
   return create_object<QueryHeap>(riid, ppv, this, *desc);
 }
 
-} // namespace d3d12mtl
+}

@@ -1,9 +1,3 @@
-// M4 cross-queue fence waits (ID3D12CommandQueue::Wait), as games order their async compute work:
-//  1. a wait for a value already reached (the CPU saw it): the data written before the signal on
-//     the other queue is read correctly;
-//  2. a wait queued before the other queue signals: the reading queue still waits for the writer.
-// Queue A (direct) copies a pattern into a GPU buffer and signals; queue B (compute) waits, copies
-// the buffer to a readback buffer. Each round has its own pattern.
 #include "test_common.hpp"
 
 #include <cstring>
@@ -23,7 +17,7 @@ int main() {
   ID3D12Fence *fa = nullptr, *fb = nullptr;
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fa));
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fb));
-  const UINT64 size = 1 << 20; // 1 MB: the copy takes long enough for a missing wait to show
+  const UINT64 size = 1 << 20;
   ID3D12Resource *up = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *mid = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_STATE_COMMON);
   ID3D12Resource *rb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, size, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -35,7 +29,7 @@ int main() {
     const bool pending = round & 1;
     const uint32_t pattern = 0x1000u + (uint32_t)round;
     for (UINT64 i = 0; i < size / 4; i++) upp[i] = pattern ^ (uint32_t)i;
-    // B first when the wait is to be pending: its wait is queued before A signals
+
     auto run_b = [&](UINT64 wait_for) {
       ab->Reset();
       lb->Reset(ab, nullptr);
@@ -59,7 +53,7 @@ int main() {
       run_a();
     } else {
       run_a();
-      fa->SetEventOnCompletion(va, nullptr); // reached before B's wait is queued
+      fa->SetEventOnCompletion(va, nullptr);
       run_b(va);
     }
     fb->SetEventOnCompletion(vb, nullptr);
@@ -68,14 +62,11 @@ int main() {
     for (UINT64 i = 0; i < size / 4; i += 997)
       if (r[i] != (pattern ^ (uint32_t)i)) { bad[pending]++; break; }
     rb->Unmap(0, nullptr);
-    fa->SetEventOnCompletion(va, nullptr); // A done before its upload buffer is rewritten
+    fa->SetEventOnCompletion(va, nullptr);
   }
   CHECK(bad[0] == 0, "waits for values already reached: 20 rounds read the writer's data (%d wrong)", bad[0]);
   CHECK(bad[1] == 0, "waits queued before the signal: 20 rounds read the writer's data (%d wrong)", bad[1]);
 
-  // 3. A wait queued before a late CPU fence->Signal() (Cyberpunk startup PSO-compile pattern):
-  //    qb->Wait(fc, 1) + ExecuteCommandLists + Signal(fb) returns immediately without blocking the
-  //    calling thread, and flushes cleanly once fc->Signal(1) fires on the CPU.
   ID3D12Fence *fc = nullptr;
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fc));
   const uint32_t cpu_pat = 0xCAFE1234u;

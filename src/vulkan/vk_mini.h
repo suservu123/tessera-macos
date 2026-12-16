@@ -1,5 +1,3 @@
-// Minimal self-contained Khronos Vulkan 1.0-1.3 + WSI + Metal interop + Layer ABI header.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
 #include <stddef.h>
@@ -392,8 +390,6 @@ typedef struct VkQueueFamilyProperties {
   VkExtent3D minImageTransferGranularity;
 } VkQueueFamilyProperties;
 
-// Exact 504-byte Khronos VkPhysicalDeviceLimits (8-byte aligned) + 20-byte VkPhysicalDeviceSparseProperties
-// padded generously in VkPhysicalDeviceProperties for safety when our own tests allocate it.
 typedef struct VkPhysicalDeviceProperties {
   uint32_t apiVersion;
   uint32_t driverVersion;
@@ -402,7 +398,7 @@ typedef struct VkPhysicalDeviceProperties {
   VkPhysicalDeviceType deviceType;
   char deviceName[VK_MAX_PHYSICAL_DEVICE_NAME_SIZE];
   uint8_t pipelineCacheUUID[VK_UUID_SIZE];
-  uint64_t _limits_and_sparse[96]; // >= 504 + 20 + padding (768 bytes)
+  uint64_t _limits_and_sparse[96];
 } VkPhysicalDeviceProperties;
 
 typedef struct VkPhysicalDeviceProperties2 {
@@ -865,14 +861,14 @@ typedef struct VkMetalSurfaceCreateInfoEXT {
   VkStructureType sType;
   const void *pNext;
   VkFlags flags;
-  const void *pLayer; // const CAMetalLayer *
+  const void *pLayer;
 } VkMetalSurfaceCreateInfoEXT;
 
 typedef struct VkMacOSSurfaceCreateInfoMVK {
   VkStructureType sType;
   const void *pNext;
   VkFlags flags;
-  const void *pView; // const NSView *
+  const void *pView;
 } VkMacOSSurfaceCreateInfoMVK;
 
 typedef struct VkSurfaceCapabilitiesKHR {
@@ -935,7 +931,6 @@ typedef struct VkPresentInfoKHR {
   VkResult *pResults;
 } VkPresentInfoKHR;
 
-// Function pointer typedefs
 typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vkGetInstanceProcAddr)(VkInstance, const char *);
 typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vkGetDeviceProcAddr)(VkDevice, const char *);
 typedef PFN_vkVoidFunction (VKAPI_PTR *PFN_vkGetPhysicalDeviceProcAddr)(VkInstance, const char *);
@@ -1030,7 +1025,6 @@ typedef VkResult (VKAPI_PTR *PFN_vkAcquireNextImageKHR)(VkDevice, VkSwapchainKHR
 typedef VkResult (VKAPI_PTR *PFN_vkAcquireNextImage2KHR)(VkDevice, const VkAcquireNextImageInfoKHR *, uint32_t *);
 typedef VkResult (VKAPI_PTR *PFN_vkQueuePresentKHR)(VkQueue, const VkPresentInfoKHR *);
 
-// ---- Khronos Vulkan Loader Layer Negotiation ABI (vk_layer.h) ----
 typedef enum VkNegotiateLayerStructType {
   LAYER_NEGOTIATE_UNINTIALIZED = 0,
   LAYER_NEGOTIATE_INTERFACE_STRUCT = 1,

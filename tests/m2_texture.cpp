@@ -1,14 +1,10 @@
-// M2 texture test: a 4x4 RGBA8 checkerboard uploaded with CopyTextureRegion, an SRV in a
-// shader-visible heap, sampled by a pixel shader with point filtering. Two draws into the two
-// halves of a 64x64 target: left with a sampler from a sampler heap (CreateSampler), right with
-// a static sampler of the root signature. Every pixel must equal texel (x/16, y/16).
 #include "test_common.hpp"
 #include <initializer_list>
 #include "texture_ps.h"
 #include "texture_vs.h"
 
 static uint32_t texel(UINT x, UINT y) {
-  static const uint32_t colors[4] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu}; // ABGR: red green blue white
+  static const uint32_t colors[4] = {0xff0000ffu, 0xff00ff00u, 0xffff0000u, 0xffffffffu};
   return colors[(x + 2 * y) % 4];
 }
 
@@ -17,7 +13,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // Root signatures: (A) SRV table + sampler table, (B) SRV table + static point sampler s0
   D3D12_DESCRIPTOR_RANGE srv_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
   D3D12_DESCRIPTOR_RANGE smp_range = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0};
   D3D12_ROOT_PARAMETER pa[2] = {};
@@ -55,7 +50,6 @@ int main() {
   pd.pRootSignature = rootB;
   HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&psoB));
 
-  // Source texture 4x4, uploaded through a footprint
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -81,7 +75,6 @@ int main() {
     }
   upload->Unmap(0, nullptr);
 
-  // Render target + readback
   td.Width = W;
   td.Height = H;
   td.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -93,14 +86,13 @@ int main() {
   g.dev->GetCopyableFootprints(&td, 0, 1, 0, &rb_fp, nullptr, nullptr, &rb_size);
   ID3D12Resource *readback = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, rb_size, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Descriptors
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   ID3D12DescriptorHeap *rtv_heap = nullptr, *srv_heap = nullptr, *smp_heap = nullptr, *staging = nullptr;
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&rtv_heap));
   g.dev->CreateRenderTargetView(rt, nullptr, cpu_start(rtv_heap));
   hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&srv_heap));
-  // SRV made in a CPU-only heap and copied in, as engines do
+
   hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, D3D12_DESCRIPTOR_HEAP_FLAG_NONE};
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&staging));
   g.dev->CreateShaderResourceView(tex, nullptr, cpu_start(staging));
@@ -113,7 +105,6 @@ int main() {
   sd.MaxLOD = D3D12_FLOAT32_MAX;
   g.dev->CreateSampler(&sd, cpu_start(smp_heap));
 
-  // Record: upload, transition, two draws, copy out
   g.begin();
   D3D12_TEXTURE_COPY_LOCATION dst = {tex, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
   D3D12_TEXTURE_COPY_LOCATION src = {upload, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};

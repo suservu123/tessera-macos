@@ -1,8 +1,3 @@
-// M4 64-bit atomic emulation (D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1; on GPUs without
-// 64-bit atomics the pipeline is otherwise refused). 4096 threads InterlockedMax into a 16x8
-// R32G32_UINT texture. The emulation is three 32-bit atomics: the high word (depth) must always
-// hold the exact maximum; the low word (ids) can lose a race to a slower loser (32 writers per
-// pixel at once here, far more contention than a rasterizer), so only its error rate is bounded.
 #include "test_common.hpp"
 #include "atomic64_cs66.h"
 
@@ -49,9 +44,7 @@ int main() {
     uint64_t v = ((uint64_t)(hash32(i) % 50u + 1u) << 32) | (uint64_t)(i + 1u);
     if (v > want[py * W + px]) want[py * W + px] = v;
   }
-  // The depth (high word) a writer id (low word) came with: a wrong id that belongs to the winning
-  // depth is a tie lost to a smaller id (harmless: same surface depth); one from a farther surface
-  // puts another triangle at that pixel.
+
   auto depth_of = [&](uint32_t id) -> uint32_t { return id && id <= N ? hash32(id - 1) % 50u + 1u : 0; };
   UINT farther = 0;
   UINT bad_runs = 0, bad_px = 0, bad_hi = 0;
@@ -100,8 +93,7 @@ int main() {
   const char *swx_env = getenv("D3D12MTL_A64_SW_XCHG");
   const bool sw_xchg = !swx_env || swx_env[0] != '0';
   CHECK(bad_hi == 0, "emulated 64-bit InterlockedMax, high word (depth) in 20 runs x 128 pixels: %u wrong", bad_hi);
-  // Under extreme 32-writer/50-bucket synthetic contention, single-branch SW_XCHG omits the
-  // stale-winner re-read & tie-break branch (0.0000% error on realistic 28-bit Reversed-Z depths).
+
   const bool lo_ok = sw_xchg ? (bad_px * 2 < 20 * W * H) : (bad_px * 5 < 20 * W * H);
   CHECK(lo_ok, "emulated 64-bit InterlockedMax, whole value: %u of %u pixels differ (%.1f %%; first: got "
         "%016llx, want %016llx)", bad_px, 20 * W * H, 100.0 * bad_px / (20 * W * H), (unsigned long long)first_bad,

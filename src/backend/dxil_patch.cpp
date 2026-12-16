@@ -1,23 +1,6 @@
-// d3d12mtl — DXIL rewriting: 64-bit typed-UAV atomics emulated with 32-bit ones (Apple7 / M1).
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// Unreal's Nanite rasterizers write their visibility buffer with InterlockedMax on a
-// RWTexture2D<uint64> (R32G32_UINT): depth in the high word, cluster/triangle ids in the low word.
-// M1 GPUs have no 64-bit atomics, so Metal refuses those pipelines. With
-// D3D12MTL_ATOMIC64_EMU=1 each such atomic (UMax, result unused: every case in UE 5.4) becomes
-// three 32-bit atomics on the same memory seen as a raw buffer:
-//   old_hi = atomicUMax(hi, new_hi)
-//   atomicAnd(lo, new_hi > old_hi ? 0 : ~0)          // a nearer surface won: forget the old ids
-//   atomicUMax(lo, new_hi >= old_hi ? new_lo : 0)    // ties keep the larger id, like the 64-bit max
-// No loops, so no GPU hang. A loser that raced past a later winner can leave its ids in one
-// pixel for one frame.
-// The texture lives in a buffer (backend texture_create: linear, bytesPerRow 32768) and its UAV
-// descriptor carries that buffer's address and size next to the texture view: shaders that were
-// not rewritten see the texture, rewritten ones a raw buffer, through the same descriptor.
-//
-// The rewrite goes through DXC's own disassembler and assembler (libdxcompiler.dylib next to
-// d3d12.so): container -> LLVM IR text -> edited text -> container.
 #include "d3d12mtl_abi.h"
+#include "dxil_conformance_passes.hpp"
+#include "dxil_atomic64_buf.hpp"
 #include "../../rust/dxil-patch-ffi/include/dxil_patch_ffi.h"
 #include <algorithm>
 #include <strings.h>
@@ -41,7 +24,6 @@ namespace d3d12mtl::backend {
 
 namespace {
 
-
 struct GUIDx { uint32_t a; uint16_t b, c; uint8_t d[8]; };
 typedef int32_t (*CreateFn)(const GUIDx &, const GUIDx &, void **);
 
@@ -52,7 +34,6 @@ const GUIDx kIidLibrary = {0xe5204dc7, 0xd18c, 0x4c3c, {0xbd, 0xfb, 0x85, 0x16, 
 const GUIDx kIidCompiler = {0x8c210bf3, 0x011f, 0x4422, {0x8d, 0x70, 0x6f, 0x9a, 0xcb, 0x8d, 0xb6, 0x17}};
 const GUIDx kIidAssembler = {0x091f7a26, 0x1c1f, 0x4948, {0x90, 0x4b, 0xe6, 0xe3, 0xa8, 0xa7, 0x71, 0xd5}};
 
-// COM through vtables (IUnknown: 0 QueryInterface, 1 AddRef, 2 Release).
 template <typename F> F slot(void *obj, int i) { return reinterpret_cast<F>((*reinterpret_cast<void ***>(obj))[i]); }
 void release(void *obj) {
   if (obj) slot<uint32_t (*)(void *)>(obj, 2)(obj);
@@ -66,9 +47,6 @@ struct Dxc {
   std::string error;
 };
 
-// DxcCreateInstance of the library found once; each thread then gets its own library, compiler
-// and assembler objects (one shared set behind a lock serialised every shader-compiling thread:
-// a first launch of Lies of P spent ~16 minutes of CPU there).
 CreateFn dxc_create(std::string *error) {
   static CreateFn create = nullptr;
   static std::string err;
@@ -108,13 +86,6 @@ Dxc &dxc() {
   return d;
 }
 
-// Row pitch of a 64-bit UAV texture kept in a buffer:
-// - Compact staggered pitch (D3D12MTL_A64_COMPACT=1, default unless D3D12MTL_A64_PITCH is set):
-//   256-byte header at offset 0 (row pitch in word 0), texture starts at offset 256, bytesPerRow
-//   aligned to 256 bytes and never a multiple of 1024 (eliminates L1 cache-set aliasing and cuts
-//   VisBuffer VRAM by 58-87%).
-// - Legacy fixed power-of-two pitch (D3D12MTL_A64_COMPACT=0 or explicit D3D12MTL_A64_PITCH):
-//   8192..65536 bytes (default 32768 = 4096 texels x 8 bytes).
 int pitch_shift() {
   static const int shift = [] {
     const char *e = getenv("D3D12MTL_A64_PITCH");
@@ -136,8 +107,8 @@ bool env_flag_opt_in(const char *name) {
   return v && v[0] != '0';
 }
 
-constexpr uint32_t kLogicOpSpace = 0x4C4F50; // same value as backend.hpp (not included here)
-constexpr uint32_t kStreamOutSpace = 0x7FFF0002u; // same value as backend.hpp
+constexpr uint32_t kLogicOpSpace = 0x4C4F50;
+constexpr uint32_t kStreamOutSpace = 0x7FFF0002u;
 
 struct A64RewriteOpts {
   bool is_ps = false;
@@ -162,10 +133,6 @@ std::vector<std::string> split_lines(const std::string &s) {
   return v;
 }
 
-// Static check: returns 2 when the pixel shader has no discard/SV_Depth output and EVERY 64-bit
-// atomicBinOp UMax uses bitcast(SV_Position.z) (with optional saturate) as its high 32-bit word
-// (opaque early-Z + write), 1 when the same holds WITH discard (masked early-Z-test + late-Z-write,
-// without DXIL EarlyDepthStencil so discarded pixels never write depth), or 0 when unsafe.
 int analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
   const bool has_discard = ir.find("call void @dx.op.discard(") != std::string::npos;
   std::string low(ir);
@@ -220,10 +187,6 @@ int analyze_hsr_safe(const std::vector<std::string> &L, const std::string &ir) {
   return checked > 0 ? (has_discard ? 1 : 2) : 0;
 }
 
-// Rewrites an eligible attachment-less SM 6.6+ pixel shader from 64-bit UAV atomics on a single
-// RWTexture2D<uint64> (indexed at SV_Position.xy) to tile-local framebuffer fetch (Texture2D<uint2>
-// SRV in register space kLogicOpSpace, reg 0) + SV_Target0 uint2 output. Returns true on success
-// (replacing `ir`), or false to fall back cleanly to the raw-buffer emulation path.
 bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
                      const std::map<std::string, std::string> &annot_base,
                      const std::map<std::string, std::pair<std::string, std::string>> &base_bind,
@@ -235,7 +198,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   auto bbit = base_bind.find(base_name);
   if (bbit == base_bind.end()) return fail("no base_bind");
 
-  // Require SM 6.6+ pixel shader (createHandleFromBinding).
   bool sm66_ps = false;
   static const std::regex sm_re(R"(^!\d+ = !\{!"ps", i32 6, i32 (\d+)\})");
   for (const std::string &l : L) {
@@ -251,7 +213,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   std::transform(low.begin(), low.end(), low.begin(), [](unsigned char c) { return (char)tolower(c); });
   if (low.find("!\"sv_target\"") != std::string::npos) return fail("has SV_Target");
 
-  // Build SSA def map and metadata node map.
   std::map<std::string, std::string> def;
   std::map<std::string, size_t> node;
   for (size_t i = 0; i < L.size(); i++) {
@@ -264,7 +225,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     }
   }
 
-  // Locate SV_Position input signature id.
   std::string svpos_sig;
   static const std::regex svpos_re(R"(^!\d+ = !\{i32 (\d+), !"[Ss][Vv]_[Pp]osition",)");
   for (const std::string &l : L) {
@@ -273,7 +233,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   }
   if (svpos_sig.empty()) return fail("no SV_Position");
 
-  // Locate entry point & verify output signature list is null (attachment-less).
   auto split_md = [](const std::string &s) -> std::vector<std::string> {
     std::vector<std::string> f;
     size_t open = s.find("!{"), close = s.rfind('}');
@@ -301,7 +260,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   auto sig_fields = split_md(L[node[ep_fields[2]]]);
   if (sig_fields.size() < 3 || sig_fields[1] != "null") return fail("out_sig=" + (sig_fields.size() >= 2 ? sig_fields[1] : std::string("?")));
 
-  // Verify every access to the 64-bit UAV uses (SV_Position.x, SV_Position.y) and there are no other uses.
   auto is_svpos_axis = [&](const std::string &v, int col) -> bool {
     auto it = def.find(v);
     if (it == def.end()) return false;
@@ -361,8 +319,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   if (!found_bind) return fail("dynamic_or_nonuniform_bind");
   if (!ret_count) return fail("no_ret");
 
-  // Rewrite function body: FBF load in entry block, branchless 64-bit UMax against allocas,
-  // local load for any textureLoad, and SV_Target0 storeOutput before every ret void.
   std::vector<std::string> out;
   out.reserve(L.size() + 64);
   in_fn = false;
@@ -405,7 +361,7 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
       }
       std::smatch m;
       if (std::regex_match(l, m, annot_re) && m[2] == base_name && handles.count(m[1])) {
-        // Keep unnamed SSA numbering intact; matches the patched RawBuffer UAV record (0 runtime uses).
+
         out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " +
                       m[2].str() + ", %dx.types.ResourceProperties { i32 4107, i32 0 })");
         continue;
@@ -453,7 +409,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     out.push_back(l);
   }
 
-  // Rebuild metadata map on `out`.
   std::map<std::string, size_t> onode;
   int max_node = 0;
   for (size_t i = 0; i < out.size(); i++) {
@@ -464,7 +419,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     }
   }
 
-  // 1. Patch old UAV record to RawBuffer + append FBF Texture2D<uint2> SRV record in !dx.resources.
   std::string res_node_id;
   for (const std::string &l : out) {
     std::smatch rm;
@@ -524,7 +478,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     rl.replace(b, 6, "!{" + new_sl);
   }
 
-  // 2. Add SV_Target0 uint2 output signature to !dx.entryPoints -> sigs tuple.
   const std::string idx0_id = "!" + std::to_string(++max_node);
   const std::string umask_id = "!" + std::to_string(++max_node);
   const std::string svt_id = "!" + std::to_string(++max_node);
@@ -545,7 +498,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     sl = sl.substr(0, open + 2) + nb + sl.substr(close);
   }
 
-  // 3. Entry-point flags (inspect UsesViewID, optionally OR EarlyDepthStencil = 0x8).
   uint64_t ep_flags = 0;
   static const std::regex flag_pair_re(R"((i32 0, i64 )(\d+))");
   {
@@ -580,7 +532,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
     }
   }
 
-  // 4. Update !dx.viewIdState for the new 2-component SV_Target0 output.
   for (const std::string &l : out) {
     std::smatch vm;
     if (l.rfind("!dx.viewIdState = !{", 0) == 0 && std::regex_search(l, vm, std::regex(R"(\{(!\d+)\})"))) {
@@ -590,7 +541,7 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
         std::smatch am;
         if (std::regex_match(vl, am, std::regex(R"(^(!\d+) = !\{\[2 x i32\] \[i32 (\d+), i32 0\]\}$)"))) {
           int num_in = std::stoi(am[2]);
-          int extra_vid = (ep_flags & 0x1000000ull) ? 1 : 0; // ViewID
+          int extra_vid = (ep_flags & 0x1000000ull) ? 1 : 0;
           int nmask = num_in + extra_vid;
           std::string nv = am[1].str() + " = !{[" + std::to_string(2 + nmask) + " x i32] [i32 " + std::to_string(num_in) + ", i32 2";
           for (int i = 0; i < nmask; i++) nv += ", i32 3";
@@ -607,7 +558,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   std::string text;
   for (const std::string &l : out) text += l + "\n";
 
-  // 5. Types and declarations.
   auto add_type = [&](const std::string &decl, const std::string &name) {
     if (text.find(name + " = type") != std::string::npos) return true;
     size_t at = text.find("\n%");
@@ -656,18 +606,6 @@ bool try_rewrite_fbf(std::string &ir, const std::vector<std::string> &L,
   return true;
 }
 
-// Rewrites the IR text. Returns the number of atomics replaced, or -1 (with `err`) when the
-// shader uses its 64-bit UAV texture in a way the emulation does not handle.
-//
-// Pixel shaders (D3D12MTL_A64_ROV=1, default): converts the UAV to a RasterizerOrderedByteAddressBuffer
-// (IsROV = true, Metal raster_order_group(0)) so 64-bit InterlockedMax becomes a non-atomic, bit-exact
-// 64-bit load / compare / conditional store (0 atomics, 0 low-word races). When allow_hsr and
-// analyze_hsr_safe() hold, also sets the DXIL EarlyDepthStencil entry-point flag (bit 0x8) so Metal
-// enables hardware TBDR HSR against a memoryless Depth32Float attachment.
-// Compute shaders (and pixel shaders with D3D12MTL_A64_ROV=0): early-z depth load + atomicUMax(hi),
-// followed by default compute single-branch (D3D12MTL_A64_SW_XCHG=1: winner atomicExchange(lo), loser 0;
-// =0 falls back to A64_V2), branch-after-max (D3D12MTL_A64_V2=1: winner atomicExchange(lo), tie atomicUMax(lo),
-// loser 0 atomics), or legacy 3 unconditional atomics (D3D12MTL_A64_V2=0).
 int rewrite(std::string &ir, std::string &err) {
   std::vector<std::string> L = split_lines(ir);
   static const std::regex atomic_re(
@@ -680,9 +618,8 @@ int rewrite(std::string &ir, std::string &err) {
       R"(^  (%[\w.]+) = call %dx\.types\.ResRet\.i32 @dx\.op\.textureLoad\.i32\(i32 66, %dx\.types\.Handle (%[\w.]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^,]+), i32 ([^)]+)\).*)");
   static const std::regex name_re(R"(%[\w.]+)");
 
-  // Which handles annotate which base, where bases are bound, and every use of every name.
   std::map<std::string, std::string> annot_base;
-  std::map<std::string, std::pair<std::string, std::string>> base_bind; // base -> (space, lower)
+  std::map<std::string, std::pair<std::string, std::string>> base_bind;
   std::map<std::string, int> uses;
   std::set<std::string> bases;
   int atomics = 0;
@@ -731,11 +668,11 @@ int rewrite(std::string &ir, std::string &err) {
   std::vector<std::string> out;
   out.reserve(L.size() + atomics * 40);
   int k = 0, pidx = 0;
-  std::map<std::string, std::string> pitch_var; // handle SSA name -> hoisted bytesPerRow SSA value
+  std::map<std::string, std::string> pitch_var;
   static const std::regex label_re(R"(^; <label>:(\d+).*)");
   static const std::regex num_label_re(R"(^(\d+):.*)");
   std::string cur_orig = "0";
-  std::map<std::string, std::string> last_block; // original block number -> block ending with its terminator
+  std::map<std::string, std::string> last_block;
   auto offset = [&](const std::string &p, const std::string &h, const std::string &x, const std::string &y) {
     out.push_back("  " + p + "col = shl i32 " + x + ", 3");
     if (use_compact) {
@@ -763,7 +700,7 @@ int rewrite(std::string &ir, std::string &err) {
     else if (l.compare(0, 10, "; <label>:") == 0 && std::regex_match(l, m, label_re)) cur_orig = m[1];
     else if (!l.empty() && isdigit((unsigned char)l[0]) && std::regex_match(l, m, num_label_re)) cur_orig = m[1];
     if (std::regex_match(l, m, annot_re) && bases.count(m[2])) {
-      // RawBuffer (11) | UAV (bit 12 = 4096) [| IsROV (bit 13 = 8192)]
+
       out.push_back("  " + m[1].str() + " = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle " + m[2].str() +
                     ", %dx.types.ResourceProperties { i32 " + (use_rov ? "12299" : "4107") + ", i32 0 })");
       if (use_compact) {
@@ -789,7 +726,7 @@ int rewrite(std::string &ir, std::string &err) {
       out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
       out.push_back("  " + p + "vh = trunc i64 " + p + "vh64 to i32");
       out.push_back("  " + p + "vl = trunc i64 " + v + " to i32");
-      std::string blk = p.substr(1); // "a64e.N."
+      std::string blk = p.substr(1);
       if (use_rov) {
         out.push_back("  " + p + "ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h +
                       ", i32 " + p + "lo, i32 undef, i8 3, i32 4)");
@@ -808,8 +745,7 @@ int rewrite(std::string &ir, std::string &err) {
         out.push_back(blk + "z:");
         last_block[cur_orig] = blk + "z";
       } else {
-        // D3D12MTL_A64_EARLYZ=1: a plain load of the depth word first; a surface strictly farther than
-        // what it reads skips the atomics. The word only grows, so a stale read can only fail to skip.
+
         if (earlyz) {
           out.push_back("  " + p + "ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h +
                         ", i32 " + p + "hi, i32 undef, i8 1, i32 4)");
@@ -821,8 +757,7 @@ int rewrite(std::string &ir, std::string &err) {
         out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
                       "hi, i32 undef, i32 undef, i32 " + p + "vh)");
         if (use_sw_xchg) {
-          // D3D12MTL_A64_SW_XCHG=1 (compute default; =0 for A64_V2): single branch after atomicUMax(hi);
-          // drops A64_V2's stale-winner re-read and tie-break branch for better Apple7 SIMD convergence.
+
           out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
           out.push_back("  br i1 " + p + "gt, label %" + blk + "t, label %" + blk + "z");
           out.push_back(blk + "t:");
@@ -869,13 +804,13 @@ int rewrite(std::string &ir, std::string &err) {
           }
         }
       }
-      // The original numbered value stays defined (LLVM IR text numbers unnamed values in order).
+
       out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       continue;
     }
     out.push_back(l);
   }
-  // Phis: an edge from a split block now comes from its last part.
+
   if (!last_block.empty())
     for (std::string &l : out) {
       if (l.find(" = phi ") == std::string::npos) continue;
@@ -884,7 +819,7 @@ int rewrite(std::string &ir, std::string &err) {
         for (size_t at = 0; (at = l.find(from, at)) != std::string::npos; at += to.size()) l.replace(at, from.size(), to);
       }
     }
-  // Any other use of the converted handles is not handled.
+
   for (const std::string &l : out) {
     if (l.find("@dx.op.") == std::string::npos || l.find("annotateHandle") != std::string::npos) continue;
     for (const std::string &h : handles)
@@ -896,8 +831,7 @@ int rewrite(std::string &ir, std::string &err) {
       }
   }
 
-  // !dx.resources = !{srvs, uavs, cbvs, samplers}: the UAV records of the converted bindings.
-  std::map<std::string, size_t> node; // "!N" -> line
+  std::map<std::string, size_t> node;
   int max_node = 0;
   for (size_t i = 0; i < out.size(); i++)
     if (out[i].size() > 1 && out[i][0] == '!' && isdigit((unsigned char)out[i][1])) {
@@ -935,9 +869,9 @@ int rewrite(std::string &ir, std::string &err) {
       if (f.size() < 11) continue;
       for (auto &[b, bind] : base_bind) {
         if (!bases.count(b) || f[3] != "i32 " + bind.first || f[4] != "i32 " + bind.second) continue;
-        f[6] = "i32 11"; // ResourceKind::RawBuffer
-        f[9] = use_rov ? "i1 true" : "i1 false"; // IsROV
-        f[10] = "null";  // no element type
+        f[6] = "i32 11";
+        f[9] = use_rov ? "i1 true" : "i1 false";
+        f[10] = "null";
         std::string nb;
         for (size_t i = 0; i < f.size(); i++) nb += (i ? ", " : "") + f[i];
         r = r.substr(0, open + 2) + nb + r.substr(close);
@@ -948,8 +882,6 @@ int rewrite(std::string &ir, std::string &err) {
   }
   if (patched != (int)bases.size()) { err = "UAV record of the 64-bit texture not found"; return -1; }
 
-  // Entry-point shader flags: ROVs (0x10) and/or EarlyDepthStencil (0x8).
-  // Traced strictly from !dx.entryPoints -> entry tuple -> 5th field (props) so unrelated nodes stay untouched.
   const uint64_t add_flags = (use_rov ? 0x10ull : 0ull) | (use_hsr_early ? 0x8ull : 0ull);
   if (add_flags) {
     static const std::regex ep_ref_re(R"(![\d]+)");
@@ -995,7 +927,6 @@ int rewrite(std::string &ir, std::string &err) {
     }
   }
 
-  // Declarations the new code needs.
   std::string attr_rw = "#1", attr_ro = "#2";
   for (const std::string &l : out) {
     if (std::regex_match(l, rm, std::regex(R"(^declare i64 @dx\.op\.atomicBinOp\.i64\(.*\) (#\d+))"))) attr_rw = rm[1];
@@ -1032,9 +963,6 @@ int rewrite(std::string &ir, std::string &err) {
   return atomics;
 }
 
-
-// ---- Typed buffer views that do not start on a 16-byte boundary ----
-// Implemented in safe zero-regex Rust (`rust/dxil-ir-passes`, linked via `libdxil_patch_ffi.a`).
 int rewrite_typed(std::string &ir, std::string &err) {
   DxilRsBuf out_b{}, err_b{};
   int n = dxil_rs_rewrite_typed(ir.data(), ir.size(), &out_b, &err_b);
@@ -1045,11 +973,7 @@ int rewrite_typed(std::string &ir, std::string &err) {
   return n;
 }
 
-// D3D12 logic ops (integer render targets; Metal has none): every SV_Target store to a render
-// target with a logic op reads the target through Metal Shader Converter's framebuffer fetch (a
-// Texture2D<uint> SRV in register space kLogicOpSpace, register = render target index) and stores
-// op(value, target) instead. SM 6.0-6.5 only (createHandle); i32 stores only.
-thread_local const uint32_t *g_logic_ops; // per render target: 0x100 | D3D12_LOGIC_OP, or 0
+thread_local const uint32_t *g_logic_ops;
 
 int rewrite_logic(std::string &ir, std::string &err) {
   const uint32_t *ops = g_logic_ops;
@@ -1063,9 +987,8 @@ int rewrite_logic(std::string &ir, std::string &err) {
   return n;
 }
 
-} // namespace
+}
 
-// ---- SV_CullDistance ----
 int rewrite_cull(std::string &ir, std::string &) {
   DxilRsBuf out_b{};
   int n = dxil_rs_rewrite_cull(ir.data(), ir.size(), &out_b);
@@ -1074,7 +997,6 @@ int rewrite_cull(std::string &ir, std::string &) {
   return n;
 }
 
-// ---- Early returns in pixel shaders of PSOs that write no attachment ----
 int rewrite_ps_returns(std::string &ir, std::string &) {
   DxilRsBuf out_b{};
   int n = dxil_rs_rewrite_ps_returns(ir.data(), ir.size(), &out_b);
@@ -1083,7 +1005,6 @@ int rewrite_ps_returns(std::string &ir, std::string &) {
   return n;
 }
 
-// ---- VSM 32-bit texture UMax early-z guard (D3D12MTL_VSM_EARLYZ) ----
 int rewrite_vsm_earlyz(std::string &ir, std::string &err) {
   (void)err;
   DxilRsBuf out_b{};
@@ -1097,14 +1018,25 @@ bool dxil_uses_cull_distance(const void *code, size_t size) {
   return dxil_rs_uses_cull_distance(code, size);
 }
 
-// True when the container's feature flags (SFI0) ask for 64-bit atomics on typed resources,
-// group shared memory or heap resources.
 bool dxil_uses_i64_atomics(const void *code, size_t size) {
-  return dxil_rs_uses_i64_atomics(code, size);
+  if (dxil_rs_uses_i64_atomics(code, size)) return true;
+  if (!code || size < 32) return false;
+  const auto *b = static_cast<const uint8_t *>(code);
+  if (memcmp(b, "DXBC", 4) != 0) return false;
+  uint32_t n = 0;
+  memcpy(&n, b + 28, 4);
+  for (uint32_t i = 0; i < n && 32 + (size_t)i * 4 + 4 <= size; i++) {
+    uint32_t off = 0;
+    memcpy(&off, b + 32 + i * 4, 4);
+    if ((size_t)off + 16 <= size && memcmp(b + off, "SFI0", 4) == 0) {
+      uint64_t f = 0;
+      memcpy(&f, b + off + 8, 8);
+      return (f & (0x0800ull | 0x8000ull | (1ull << 22) | (1ull << 23) | (1ull << 24) | (1ull << 25) | (1ull << 27) | (1ull << 28))) != 0;
+    }
+  }
+  return false;
 }
 
-// D3D12MTL_ATOMIC64_EMU=1: see the top of this file. Returns false with `err` when the shader
-// cannot be rewritten; *replaced = number of atomics emulated (0: nothing to do, out untouched).
 static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
                       int (*rw)(std::string &, std::string &), const char *dump_env);
 
@@ -1113,6 +1045,21 @@ bool dxil_emulate_i64_atomics(const void *code, size_t size, bool is_ps, bool al
                               uint32_t *fbf_space, uint32_t *fbf_reg, std::string &err) {
   g_a64_opts = {is_ps, allow_hsr, allow_fbf, false, false, 0, 0};
   bool ok = transform(code, size, out, replaced, err, rewrite, "D3D12MTL_DUMP_A64_IR");
+  if (!ok || !*replaced) {
+    std::string buf_err;
+    int buf_n = 0;
+    auto buf_rw = [](std::string &ir, std::string &) -> int { return rewrite_dxil_atomic64_buf(ir); };
+    if (transform(code, size, out, &buf_n, buf_err, buf_rw, "D3D12MTL_DUMP_A64_IR") && buf_n > 0) {
+      if (replaced) *replaced = buf_n;
+      if (hsr_enabled) *hsr_enabled = false;
+      if (fbf_enabled) *fbf_enabled = false;
+      if (fbf_space) *fbf_space = 0;
+      if (fbf_reg) *fbf_reg = 0;
+      g_a64_opts = {};
+      err.clear();
+      return true;
+    }
+  }
   const bool did = ok && *replaced > 0;
   if (hsr_enabled) *hsr_enabled = did && g_a64_opts.hsr_enabled;
   if (fbf_enabled) *fbf_enabled = did && g_a64_opts.fbf_enabled;
@@ -1133,7 +1080,6 @@ bool dxil_emulate_logic_ops(const void *code, size_t size, const uint32_t *ops, 
   return ok;
 }
 
-// D3D12MTL_CULL_TO_CLIP=0 turns it off; it needs libdxcompiler.dylib.
 bool cull_distance_fix() {
   static const bool on = !(getenv("D3D12MTL_CULL_TO_CLIP") && *getenv("D3D12MTL_CULL_TO_CLIP") == '0') && dxc().library;
   return on;
@@ -1143,12 +1089,6 @@ bool dxil_cull_to_clip(const void *code, size_t size, std::vector<uint8_t> *out,
   return transform(code, size, out, replaced, err, rewrite_cull, "D3D12MTL_DUMP_CULL_IR");
 }
 
-// ---- MUL-03: macOS 27.3 Metal compiler miscompilation of 32-bit constant dividends ----
-// On Apple Silicon macOS 27.3, Metal's AIR optimizer miscompiles udiv/urem/sdiv/srem with a
-// non-zero 32-bit constant LHS and variable RHS (e.g. 0xfffffffe / 3 = 0x55555555 instead of
-// 0x55555554; 77 / 1,048,576 wrong results). Wrapping the constant through two back-to-back
-// DXIL Bfrev ops (@dx.op.unary.i32(i32 30, ...)) is identity at runtime and prevents MSC/AIR
-// from constant-folding the dividend back into the broken optimizer pattern (0 / 1,048,576 errors).
 static int rewrite_const_div(std::string &ir, std::string &) {
   DxilRsBuf out_b{};
   int n = dxil_rs_rewrite_const_div(ir.data(), ir.size(), &out_b);
@@ -1157,17 +1097,13 @@ static int rewrite_const_div(std::string &ir, std::string &) {
   return n;
 }
 
-// ---- Phase 2 Upgrade 3: Safe single-pass DXIL IR optimizations before MSC ----
-// 1) Bit-exact IEEE-754 power-of-2 float `fdiv` -> `fmul` reciprocal (zero precision loss).
-// 2) `fast` / `arcp` float `fdiv` by finite normal non-zero constant -> `fmul` reciprocal.
-// 3) Bit-exact power-of-2 `udiv` -> `lshr` and `urem` -> `and` on `i32`.
 static bool parse_llvm_float_const(const std::string &tok, float *out) {
   if (tok.empty()) return false;
   if (tok[0] == '%' || tok[0] == '@' || tok == "undef" || tok == "poison" || tok == "null") return false;
   char *end = nullptr;
   double d = 0.0;
   if (tok.size() > 2 && tok[0] == '0' && (tok[1] == 'x' || tok[1] == 'X')) {
-    if (tok.size() != 18) return false; // LLVM double hex literal is always 0x + 16 hex digits
+    if (tok.size() != 18) return false;
     uint64_t bits = strtoull(tok.c_str() + 2, &end, 16);
     if (!end || *end != '\0') return false;
     memcpy(&d, &bits, 8);
@@ -1216,7 +1152,6 @@ static int rewrite_dxil_opt(std::string &ir) {
       std::string code = line.substr(op_start, code_end - op_start);
       while (!code.empty() && (code.back() == ' ' || code.back() == '\t' || code.back() == '\r')) code.pop_back();
 
-      // Separate trailing LLVM metadata (e.g. `, !dbg !123`)
       std::string md_suffix;
       size_t md_pos = code.find(", !");
       if (md_pos != std::string::npos) {
@@ -1334,12 +1269,14 @@ bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt,
     tl_opt_n = rewrite_dxil_opt(ir);
     tl_cdiv_n = tl_do_cdiv ? rewrite_const_div(ir, e) : 0;
     if (tl_cdiv_n < 0) return -1;
+    const int conf_n = rewrite_dxil_conformance(ir);
+    tl_opt_n += conf_n;
     return tl_opt_n + tl_cdiv_n;
   };
   int total = 0;
   bool ok = transform(code, size, out, &total, err, combined, "D3D12MTL_DUMP_CDIV_IR");
   if (!ok && do_cdiv) {
-    // Safety fallback: if an unexpected IR pattern fails assembly with opt, retry MUL-03 const-div alone.
+
     std::string fallback_err;
     int r = 0;
     if (dxil_fix_const_div(code, size, out, &r, fallback_err)) {
@@ -1353,12 +1290,6 @@ bool dxil_optimize_and_fix_const_div(const void *code, size_t size, bool do_opt,
   return ok;
 }
 
-// ---- Pass-through triangle geometry shader collapse ----
-// Many engines (e.g. UE4's WriteToSliceMainGS for volumetric fog and translucency lighting volumes)
-// attach a trivial GS solely to promote a VS output (such as TEXCOORD1) to SV_RenderTargetArrayIndex
-// or SV_ViewportArrayIndex because D3D12 did not guarantee VS RT/VP array index everywhere.
-// On Apple Silicon (Metal 2.0+), VS outputs [[render_target_array_index]] / [[viewport_array_index]]
-// natively, avoiding MSC's expensive object+mesh GS emulation.
 namespace {
 
 bool ci_eq(const std::string &a, const std::string &b) {
@@ -1517,7 +1448,7 @@ bool parse_sig_list(const MdTable &md, int list_id, std::vector<DxilSigElem> *ou
 struct GsPromo {
   std::string in_name;
   int in_sem_index = 0;
-  int out_sem_kind = 0; // 4 = SV_RenderTargetArrayIndex, 5 = SV_ViewportArrayIndex
+  int out_sem_kind = 0;
   const char *out_name = "";
   int out_interp = 1;
   int comp_type = 0;
@@ -1535,7 +1466,6 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
   auto lines = split_lines(ir);
   MdTable md = parse_md_table(lines);
 
-  // 1. Must be a geometry shader with no resources.
   auto sm_it = md.named.find("dx.shaderModel");
   if (sm_it == md.named.end()) return fail("no_shaderModel");
   auto sm_refs = split_md_fields(sm_it->second);
@@ -1556,7 +1486,6 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
     }
   }
 
-  // 2. Single entry point, no resources, triangle->trianglestrip max 3 verts, stream 0, 1 instance.
   auto ep_it = md.named.find("dx.entryPoints");
   if (ep_it == md.named.end()) return fail("no_entryPoints");
   auto ep_refs = split_md_fields(ep_it->second);
@@ -1571,19 +1500,22 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
   auto props = split_md_fields(md.nodes[props_id]);
   if (props.size() < 2 || (props.size() & 1)) return fail("bad_props");
   bool found_gs_state = false;
+  int vpp = 0;
   for (size_t i = 0; i < props.size(); i += 2) {
     int64_t tag = -1;
     if (!parse_md_int(props[i], "i32", &tag)) return fail("bad_prop_tag");
-    if (tag == 0 || tag == 5) continue; // kDxilShaderFlags, kDxilAutoBindingSpace
-    if (tag == 1) {         // kDxilGSState
+    if (tag == 0 || tag == 5) continue;
+    if (tag == 1) {
       int gsid = -1;
       if (!parse_md_ref(props[i + 1], &gsid) || !md.nodes.count(gsid)) return fail("bad_gs_state_ref");
       auto gs = split_md_fields(md.nodes[gsid]);
       if (gs.size() != 5) return fail("gs_state_len");
       int64_t v[5] = {};
       for (int k = 0; k < 5; k++) if (!parse_md_int(gs[k], "i32", &v[k])) return fail("gs_state_int");
-      // InputPrimitive=3 (Triangle), MaxVertexCount=3, ActiveStreamMask=1, OutputTopology=5 (TriangleStrip), InstanceCount=1
-      if (v[0] != 3 || v[1] != 3 || v[2] != 1 || v[3] != 5 || v[4] != 1)
+
+      if (v[0] == 3 && v[1] == 3 && v[2] == 1 && v[3] == 5 && v[4] == 1) vpp = 3;
+      else if (v[0] == 2 && v[1] == 2 && v[2] == 1 && v[3] == 3 && v[4] == 1) vpp = 2;
+      else
         return fail("gs_state(" + std::to_string(v[0]) + "," + std::to_string(v[1]) + "," +
                     std::to_string(v[2]) + "," + std::to_string(v[3]) + "," + std::to_string(v[4]) + ")");
       found_gs_state = true;
@@ -1593,7 +1525,6 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
   }
   if (!found_gs_state) return fail("no_gs_state");
 
-  // 3. Input/output signatures must match 1-to-1 except optional Arbitrary -> SV_RenderTargetArrayIndex / SV_ViewportArrayIndex.
   auto sigs = split_md_fields(md.nodes[sigs_id]);
   if (sigs.size() != 3 || sigs[2] != "null") return fail("bad_sigs_tuple");
   int in_id = -1, out_id = -1;
@@ -1637,7 +1568,6 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
                 ")->" + out_e->name + "(k" + std::to_string(out_e->sem_kind) + ",i" + std::to_string(out_e->interp) + ")");
   }
 
-  // 4. Function body must be a single basic block strictly copying vertices 0, 1, 2 identically.
   size_t def_line = std::string::npos, end_line = std::string::npos;
   int def_count = 0;
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1668,7 +1598,7 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
     if (size_t semi = l.find(';'); semi != std::string::npos) l.resize(semi);
     l = trim_ws(l);
     if (l.empty()) continue;
-    if (loads.empty() && emit_idx == 0 && l.back() == ':') continue; // optional entry: basic-block label (dxbc2dxil)
+    if (loads.empty() && emit_idx == 0 && l.back() == ':') continue;
     if (saw_ret) return fail("after_ret");
 
     std::smatch m;
@@ -1676,12 +1606,12 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
       int sid = atoi(m[3].str().c_str()), row = atoi(m[4].str().c_str()),
           col = atoi(m[5].str().c_str()), vtx = atoi(m[6].str().c_str());
       auto it = in_by_id.find(sid);
-      if (it == in_by_id.end() || vtx < 0 || vtx > 2 || row < 0 || row >= it->second->rows ||
+      if (it == in_by_id.end() || vtx < 0 || vtx >= vpp || row < 0 || row >= it->second->rows ||
           col < 0 || col >= it->second->cols)
         return fail("bad_load_bounds");
       if (!loads.emplace(m[1].str(), LoadInfo{m[2].str(), sid, row, col, vtx}).second) return fail("dup_load");
     } else if (std::regex_match(l, m, store_re)) {
-      if (emit_idx >= 3 || cut_seen) return fail("store_after_emit");
+      if (emit_idx >= vpp || cut_seen) return fail("store_after_emit");
       int sid = atoi(m[1].str().c_str()), row = atoi(m[2].str().c_str()), col = atoi(m[3].str().c_str());
       auto lit = loads.find(m[5].str());
       if (lit == loads.end()) return fail("store_unknown_val:" + m[5].str());
@@ -1690,24 +1620,24 @@ bool analyze_passthrough_gs(const std::string &ir, GsPassthroughPlan *plan, std:
       if (L.vtx != emit_idx && !(promoted_ids.count(sid) && L.vtx == 0)) return fail("store_vtx_mismatch");
       if (!stores[emit_idx].emplace(sid, row, col).second) return fail("dup_store");
     } else if (l == "call void @dx.op.emitStream(i32 97, i8 0)") {
-      if (emit_idx >= 3 || cut_seen) return fail("emit_overflow");
+      if (emit_idx >= vpp || cut_seen) return fail("emit_overflow");
       emit_idx++;
-    } else if (l == "call void @dx.op.emitThenCutStream(i32 98, i8 0)") {
-      if (emit_idx != 2 || cut_seen) return fail("emit_then_cut_bad");
+    } else if (l == "call void @dx.op.emitThenCutStream(i32 98, i8 0)" || l == "call void @dx.op.emitThenCutStream(i32 99, i8 0)") {
+      if (emit_idx != vpp - 1 || cut_seen) return fail("emit_then_cut_bad");
       emit_idx++;
       cut_seen = true;
-    } else if (l == "call void @dx.op.cutStream(i32 96, i8 0)") {
-      if (emit_idx != 3 || cut_seen) return fail("cut_bad");
+    } else if (l == "call void @dx.op.cutStream(i32 96, i8 0)" || l == "call void @dx.op.cutStream(i32 98, i8 0)") {
+      if (emit_idx != vpp || cut_seen) return fail("cut_bad");
       cut_seen = true;
     } else if (l == "ret void") {
-      if (emit_idx != 3) return fail("ret_emit_idx:" + std::to_string(emit_idx));
+      if (emit_idx != vpp) return fail("ret_emit_idx:" + std::to_string(emit_idx));
       saw_ret = true;
     } else {
       return fail("body_line:" + l.substr(0, 90));
     }
   }
-  if (!saw_ret || emit_idx != 3 || stores[0].empty()) return fail("missing_ret_or_stores");
-  if (stores[0] != stores[1] || stores[0] != stores[2]) return fail("stores_asym");
+  if (!saw_ret || emit_idx != vpp || stores[0].empty()) return fail("missing_ret_or_stores");
+  for (int k = 1; k < vpp; k++) if (stores[0] != stores[k]) return fail("stores_asym");
   for (int sid : promoted_ids)
     if (!stores[0].count({sid, 0, 0})) return fail("promo_not_stored");
   for (const auto &e : gs_out) {
@@ -1760,12 +1690,10 @@ int rewrite_vs_for_passthrough_gs(std::string &ir, std::string &) {
   std::vector<DxilSigElem> vs_out;
   if (!parse_sig_list(md, out_id, &vs_out)) return vfail("vs_parse_out");
 
-  // Reject if VS already writes the promoted system value.
   for (const auto &p : plan->promos)
     for (const auto &v : vs_out)
       if (v.sem_kind == p.out_sem_kind) return vfail("vs_already_has_sv");
 
-  // Every GS input element must match a VS output with identical layout/register so PS linkage matches.
   std::map<size_t, const GsPromo *> vs_promo_at;
   for (const auto &g : plan->gs_in) {
     const GsPromo *promo = nullptr;
@@ -1791,9 +1719,8 @@ int rewrite_vs_for_passthrough_gs(std::string &ir, std::string &) {
   if (vs_promo_at.size() != plan->promos.size()) return vfail("vs_promo_count");
 
   g_gs_vs_matched = true;
-  if (plan->promos.empty()) return 0; // pure identity GS: VS DXIL needs no edits
+  if (plan->promos.empty()) return 0;
 
-  // Allocate fresh metadata nodes so we never mutate nodes shared with the input signature.
   int next_id = md.max_id + 1;
   std::vector<std::string> extra;
   int zero_idx_md = -1;
@@ -1827,7 +1754,6 @@ int rewrite_vs_for_passthrough_gs(std::string &ir, std::string &) {
   int new_sigs = next_id++;
   extra.push_back("!" + std::to_string(new_sigs) + " = !{" + sigs[0] + ", !" + std::to_string(new_out_list) + ", " + sigs[2] + "}");
 
-  // Set SFI0 bit 0x200 (512: VPAndRTArrayIndexFromAnyShaderFeedingRasterizer) in kDxilShaderFlags (tag 0).
   constexpr int64_t kFlagVpRtArrayIdx = 512;
   int new_props = next_id++;
   if (ep[4] == "null") {
@@ -1866,11 +1792,6 @@ int rewrite_vs_for_passthrough_gs(std::string &ir, std::string &) {
   return (int)plan->promos.size();
 }
 
-// ---- 6-face cubemap projection GS -> 6x instanced native VS collapse ----
-// Recognises single-pass cubemap shadow geometry shaders (e.g. UE4 OnePassPointShadowProjection):
-// Triangle -> TriangleStrip(maxvertexcount=18), single CB holding 6 consecutive 4x4 projection
-// matrices, optional conservative frustum culling per face, emitting SV_Position +
-// SV_RenderTargetArrayIndex = 0..5 plus verbatim pass-through attributes.
 struct GsCubemapPlan {
   uint32_t cb_range_id = 0;
   uint32_t cb_reg = 0;
@@ -1878,12 +1799,12 @@ struct GsCubemapPlan {
   uint32_t cb_size = 0;
   uint32_t base_reg = 0;
   uint32_t face_count = 6;
-  bool row_vec = true; // true: pos * M (reg_k = base + 4*f + k, lane = c); false: M * pos (reg_c = base + 4*f + c, lane = k)
+  bool row_vec = true;
   DxilSigElem pos_in;
   DxilSigElem svpos_out;
   DxilSigElem rtidx_out;
-  std::vector<std::pair<DxilSigElem, DxilSigElem>> passthrough; // (gs_in, gs_out) where src != pos_in
-  std::vector<DxilSigElem> pos_copies; // gs_out elements copied verbatim from pos_in[0..cols-1] (e.g. UE4 TEXCOORD7 <- TEXCOORD6.xyz)
+  std::vector<std::pair<DxilSigElem, DxilSigElem>> passthrough;
+  std::vector<DxilSigElem> pos_copies;
 };
 
 bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string *why = nullptr) {
@@ -1891,7 +1812,6 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
   auto lines = split_lines(ir);
   MdTable md = parse_md_table(lines);
 
-  // 1. Must be a geometry shader with triangle -> trianglestrip max 18 verts, stream 0, 1 instance.
   auto sm_it = md.named.find("dx.shaderModel");
   if (sm_it == md.named.end()) return fail("cm_no_sm");
   auto sm_refs = split_md_fields(sm_it->second);
@@ -1935,7 +1855,6 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
   }
   if (!found_gs_state) return fail("cm_no_gs_state");
 
-  // 2. Resources: NO SRVs, UAVs, or samplers; exactly ONE CBV.
   auto res = split_md_fields(md.nodes[res_id]);
   if (res.size() != 4 || res[0] != "null" || res[1] != "null" || res[2] == "null" || res[3] != "null")
     return fail("cm_res_shape");
@@ -1953,7 +1872,6 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
       !parse_md_int(cbf[6], "i32", &cb_sz) || cb_cnt != 1 || cb_sz < 6 * 64)
     return fail("cm_cb_meta");
 
-  // 3. Signatures: SV_Position + SV_RenderTargetArrayIndex + pass-through outputs matching GS inputs.
   auto sigs = split_md_fields(md.nodes[sigs_id]);
   if (sigs.size() != 3 || sigs[2] != "null") return fail("cm_sigs_tuple");
   int in_id = -1, out_id = -1;
@@ -1967,18 +1885,17 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
 
   const DxilSigElem *svpos_out = nullptr, *rtidx_out = nullptr;
   for (const auto &o : gs_out) {
-    if (o.sem_kind == 3) { // SV_Position
+    if (o.sem_kind == 3) {
       if (svpos_out || o.comp_type != 9 || o.rows != 1 || o.cols != 4) return fail("cm_bad_svpos");
       svpos_out = &o;
-    } else if (o.sem_kind == 4) { // SV_RenderTargetArrayIndex
+    } else if (o.sem_kind == 4) {
       if (rtidx_out || (o.comp_type != 4 && o.comp_type != 5) || o.rows != 1 || o.cols != 1) return fail("cm_bad_rtidx");
       rtidx_out = &o;
     }
   }
   if (!svpos_out || !rtidx_out) return fail("cm_missing_svpos_or_rtidx");
-  std::map<int, int> out_src_in_sid; // dynamically derived from storeOutput <- loadInput in GS body
+  std::map<int, int> out_src_in_sid;
 
-  // 4. Parse single function body, tracking SSA linear forms and verifying all 6 face emits.
   size_t def_line = std::string::npos, end_line = std::string::npos;
   int def_count = 0;
   for (size_t i = 0; i < lines.size(); i++) {
@@ -1997,7 +1914,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
   struct CbScalar { uint32_t reg; int lane; };
   struct LinTerm { int sid, col, vtx; uint32_t reg; int lane; };
   struct LinSum { std::vector<LinTerm> terms; };
-  // For frustum-cull branch verification: track clip-space derived values per face.
+
   enum class CullTag { None, ClipCoord, NegW, PlaneDiff, SatPlane, SatProd, CmpBool, MaskInt };
   struct CullVal { CullTag tag = CullTag::None; int face = -1; int vtx = -1; int comp = -1; };
 
@@ -2057,7 +1974,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
     int emit_verts = 0;
     bool cut = false;
     int pos_sid = -1;
-    uint32_t mat_regs[4] = {}; // for row_vec: reg for col 0..3; for col_vec: reg for out c=0..3
+    uint32_t mat_regs[4] = {};
     bool row_vec = true;
     bool mat_set = false;
     std::set<std::tuple<int, int, int>> pt_stores[3];
@@ -2102,7 +2019,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
     if (same_lane) {
       cull_vals[dst] = {CullTag::ClipCoord, cur_face, vtx, lane0};
     } else if (same_reg) {
-      // Column-vector: comp is (reg0 - base) % 4; track comp = -2 (valid clip coord)
+
       cull_vals[dst] = {CullTag::ClipCoord, cur_face, vtx, (int)(reg0 & 3u)};
     }
   };
@@ -2249,7 +2166,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
         return fail("cm_icmp_unknown");
       cull_vals[m[1].str()] = {CullTag::CmpBool, cur_face, -1, -1};
     } else if (std::regex_match(l, m, re_phi_i1)) {
-      // Short-circuit boolean merge (e.g. DXC `&&` in frustum cull): all non-constant incoming values must be CmpBool of cur_face.
+
       static const std::regex re_phi_in(R"(\[\s*([^,\]]+),\s*%[\w.]+\s*\])");
       std::string body = m[2].str();
       bool any_cmp = false;
@@ -2295,7 +2212,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
         if (!pin || pin->comp_type != 9 || pin->rows != 1 || pin->cols != 4) return fail("cm_pos_in_type");
         if (fe.pos_sid >= 0 && fe.pos_sid != psid) return fail("cm_pos_sid_mismatch");
         fe.pos_sid = psid;
-        // Classify row-vector vs col-vector linear form for component `col`:
+
         bool col_seen[4] = {};
         uint32_t regs_by_incol[4] = {};
         bool all_lane_eq_out = true, all_reg_eq = true, all_lane_eq_incol = true;
@@ -2403,7 +2320,7 @@ bool analyze_cubemap_gs(const std::string &ir, GsCubemapPlan *plan, std::string 
     if (!any) return fail("cm_pt_unwritten");
     if (sit_src->second == pos_sid) {
       if (o.comp_type != 9 || o.rows != 1 || o.cols < 1 || o.cols > 4) return fail("cm_pos_copy_shape");
-      // Verify every component 0..cols-1 of this pos_copy output was stored.
+
       for (int c = 0; c < o.cols; c++)
         if (!faces[0].pt_stores[0].count({o.sig_id, 0, c})) return fail("cm_pos_copy_partial");
       plan->pos_copies.push_back(o);
@@ -2469,7 +2386,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   }
   if (!parse_md_ref(sigs[1], &out_id) || !parse_sig_list(md, out_id, &vs_out)) return vfail("cm_vs_parse_out");
 
-  // Record existing SV_InstanceID (if any, rewritten via udiv 6); reject if VS already writes SV_Position/SV_RenderTargetArrayIndex.
   int max_in_sid = -1, max_in_row = -1, existing_inst_sid = -1;
   for (const auto &v : vs_in) {
     if (v.sem_kind == 2) {
@@ -2483,7 +2399,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
     if (v.sem_kind == 3 || v.sem_kind == 4) return vfail("cm_vs_has_svpos_or_rtidx");
   }
 
-  // Match pos_in and every pass-through element in VS output signature.
   auto find_vs_out = [&](const DxilSigElem &g) -> int {
     for (size_t i = 0; i < vs_out.size(); i++) {
       const auto &v = vs_out[i];
@@ -2497,7 +2412,7 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   if (vs_pos_idx < 0) return vfail("cm_vs_missing_pos");
   const int vs_pos_sid = vs_out[vs_pos_idx].sig_id;
 
-  std::map<int, const DxilSigElem *> vs_pt_gs_out; // vs_out index -> gs_out elem
+  std::map<int, const DxilSigElem *> vs_pt_gs_out;
   for (const auto &[gin, gout] : plan->passthrough) {
     int vi = find_vs_out(gin);
     if (vi < 0) return vfail("cm_vs_missing_pt:" + gin.name);
@@ -2507,7 +2422,7 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   for (size_t i = 0; i < vs_out.size(); i++) {
     if ((int)i != vs_pos_idx && !vs_pt_gs_out.count((int)i)) dropped_sids.insert(vs_out[i].sig_id);
   }
-  // Renumber kept VS output elements densely 0..K-1, then pos_copies, then SV_RenderTargetArrayIndex.
+
   std::map<int, int> out_sid_remap;
   int next_out_sid = 0;
   for (size_t i = 0; i < vs_out.size(); i++) {
@@ -2519,7 +2434,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   for (size_t k = 0; k < plan->pos_copies.size(); k++) pos_copy_sids.push_back(next_out_sid++);
   const int rtidx_sid = next_out_sid;
 
-  // Locate single function body and single `ret void`, plus all 4 pos_in stores in the ret basic block.
   size_t def_line = std::string::npos, end_line = std::string::npos, ret_line = std::string::npos;
   int def_count = 0, ret_count = 0;
   for (size_t i = 0; i < lines.size(); i++) {
@@ -2583,7 +2497,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   }
   for (int c = 0; c < 4; c++) if (!pos_seen[c]) return vfail("cm_vs_pos_missing_col");
 
-  // Find or allocate CBV range_id for (plan->cb_reg, g_cm_alt_space).
   int existing_res_id = -1;
   std::string srv_slot = "null", uav_slot = "null", cbv_slot = "null", smp_slot = "null";
   std::vector<std::string> existing_cb_refs;
@@ -2621,7 +2534,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   const int inst_sid = (existing_inst_sid >= 0) ? existing_inst_sid : (max_in_sid + 1);
   const int inst_row = max_in_row + 1;
 
-  // Build fresh metadata nodes.
   int next_id = md.max_id + 1;
   std::vector<std::string> extra;
   auto get_idx_md = [&](const std::vector<int> &indices) -> int {
@@ -2639,7 +2551,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   };
   const int zero_idx_md = get_idx_md({0});
 
-  // Input signature: reuse as-is if SV_InstanceID already exists, else append SV_InstanceID.
   std::string new_in_ref = sigs[0];
   if (existing_inst_sid < 0) {
     int inst_elem_md = next_id++;
@@ -2658,7 +2569,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
     new_in_ref = "!" + std::to_string(new_in_list);
   }
 
-  // Output signature: pass-through outputs (using GS output rows/cols) + SV_Position + pos_copies + SV_RenderTargetArrayIndex.
   std::string new_out_elems;
   auto append_out = [&](int md_id) {
     if (!new_out_elems.empty()) new_out_elems += ", ";
@@ -2717,7 +2627,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   extra.push_back("!" + std::to_string(new_sigs) + " = !{" + new_in_ref + ", !" +
                   std::to_string(new_out_list) + ", " + sigs[2] + "}");
 
-  // Resources metadata: append GS CB if not already present.
   std::string new_res_ref = ep[3];
   std::string cb_ty_name = "%dx.types.d3dmtl_cb_" + std::to_string(plan->cb_size);
   const bool use_addrspace2 = ir.find("addrspace(2)* undef") != std::string::npos;
@@ -2745,7 +2654,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
     new_res_ref = "!" + std::to_string(new_res_id);
   }
 
-  // Set SFI0 bit 0x200 (512: VPAndRTArrayIndexFromAnyShaderFeedingRasterizer).
   constexpr int64_t kFlagVpRtArrayIdx = 512;
   int new_props = next_id++;
   if (ep[4] == "null") {
@@ -2770,7 +2678,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
     extra.push_back("!" + std::to_string(new_props) + " = !{" + joined + "}");
   }
 
-  // Generate projection epilogue right before `ret void`.
   std::string epi;
   epi += "  %d3dmtl_cm_iid = call i32 @dx.op.loadInput.i32(i32 4, i32 " + std::to_string(inst_sid) + ", i32 0, i8 0, i32 undef)\n";
   epi += "  %d3dmtl_cm_face = urem i32 %d3dmtl_cm_iid, 6\n";
@@ -2785,7 +2692,7 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
       epi += "  %d3dmtl_cm_m" + std::to_string(k) + "_" + std::to_string(l) + " = extractvalue %dx.types.CBufRet.f32 %d3dmtl_cm_m" + std::to_string(k) + ", " + std::to_string(l) + "\n";
   }
   for (int c = 0; c < 4; c++) {
-    // Match GS FMA order: ((py * m1) + px * m0) + pz * m2 + pw * m3
+
     auto mref = [&](int row_k, int col_c) -> std::string {
       return plan->row_vec ? ("%d3dmtl_cm_m" + std::to_string(row_k) + "_" + std::to_string(col_c))
                            : ("%d3dmtl_cm_m" + std::to_string(col_c) + "_" + std::to_string(row_k));
@@ -2805,7 +2712,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   }
   epi += "  call void @dx.op.storeOutput.i32(i32 5, i32 " + std::to_string(rtidx_sid) + ", i32 0, i8 0, i32 %d3dmtl_cm_face)\n";
 
-  // Patch !dx.entryPoints and !dx.resources lines.
   lines[md.node_line[ep_id]] = "!" + std::to_string(ep_id) + " = !{" + ep[0] + ", " + ep[1] + ", !" +
                                std::to_string(new_sigs) + ", " + new_res_ref + ", !" + std::to_string(new_props) + "}";
   bool updated_dx_res = false;
@@ -2823,7 +2729,7 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   text.reserve(ir.size() + epi.size() + 1024);
   for (size_t i = 0; i < lines.size(); i++) {
     if (remove_lines.count(i)) continue;
-    // Drop stale !dx.viewIdState since input/output signature counts changed (optional in DXIL 1.0).
+
     if (trim_ws(lines[i]).rfind("!dx.viewIdState = ", 0) == 0) continue;
     if (i == ret_line) text += epi;
     if (auto rw = rewrite_lines.find(i); rw != rewrite_lines.end()) text += rw->second;
@@ -2838,7 +2744,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   }
   for (const std::string &e : extra) { text += e; text += '\n'; }
 
-  // Ensure needed DXIL struct types are declared before `define `.
   auto ensure_type = [&](const std::string &name, const std::string &decl) {
     if (text.find(name + " = type ") != std::string::npos) return;
     size_t at = text.find("\ndefine ");
@@ -2849,7 +2754,6 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   ensure_type("%dx.types.CBufRet.f32", "%dx.types.CBufRet.f32 = type { float, float, float, float }");
   if (need_cb_type) ensure_type(cb_ty_name, cb_ty_name + " = type { [" + std::to_string(plan->cb_size) + " x i8] }");
 
-  // Ensure needed @dx.op.* declarations + attributes are present.
   int max_attr = 10;
   static const std::regex attr_re(R"(attributes #(\d+) =)");
   for (auto it = std::sregex_iterator(text.begin(), text.end(), attr_re); it != std::sregex_iterator(); ++it)
@@ -2884,17 +2788,15 @@ int rewrite_vs_for_cubemap_gs(std::string &ir, std::string &) {
   return 6;
 }
 
-} // namespace
+}
 
 bool dxil_disassemble(const void *code, size_t size, std::string *out);
 
-// D3D12MTL_GS_COLLAPSE=0 turns it off; needs libdxcompiler.dylib.
 bool gs_passthrough_collapse_enabled() {
   static const bool on = env_flag_on("D3D12MTL_GS_COLLAPSE") && dxc().library;
   return on;
 }
 
-// D3D12MTL_GS_CUBEMAP_COLLAPSE=0 turns it off; requires gs_passthrough_collapse_enabled().
 bool gs_cubemap_collapse_enabled() {
   static const bool on = env_flag_on("D3D12MTL_GS_CUBEMAP_COLLAPSE") && gs_passthrough_collapse_enabled();
   return on;
@@ -2965,7 +2867,6 @@ bool dxil_collapse_passthrough_gs(const void *vs_code, size_t vs_size, const voi
   return true;
 }
 
-// D3D12MTL_PS_RETURN_DISCARD=0 turns it off; it needs libdxcompiler.dylib.
 bool ps_return_fix() {
   static const bool on = !(getenv("D3D12MTL_PS_RETURN_DISCARD") && *getenv("D3D12MTL_PS_RETURN_DISCARD") == '0') && dxc().library;
   return on;
@@ -2975,7 +2876,6 @@ bool dxil_ps_returns_to_discards(const void *code, size_t size, std::vector<uint
   return transform(code, size, out, replaced, err, rewrite_ps_returns, "D3D12MTL_DUMP_RET_IR");
 }
 
-// D3D12MTL_VSM_EARLYZ=0 turns it off (default on); needs libdxcompiler.dylib.
 bool vsm_earlyz_enabled() {
   static const bool on = env_flag_on("D3D12MTL_VSM_EARLYZ") && dxc().library;
   return on;
@@ -2985,8 +2885,6 @@ bool dxil_vsm_earlyz(const void *code, size_t size, std::vector<uint8_t> *out, i
   return transform(code, size, out, replaced, err, rewrite_vsm_earlyz, "D3D12MTL_DUMP_VEZ_IR");
 }
 
-// Fast PSV0 pre-filter: true only when the DXIL container declares a Texture2D (kind 2) or
-// Texture2DArray (kind 7) UAV (type 6 = UAVTyped), avoiding disassembly on ~99% of shaders.
 bool dxil_uses_tex_uav(const void *code, size_t size) {
   return dxil_rs_uses_tex_uav(code, size);
 }
@@ -3001,9 +2899,6 @@ struct SoPatchArgs {
 };
 thread_local const SoPatchArgs *g_so_args = nullptr;
 
-// Returns true when `gs_code` is a trivial 1-to-1 point passthrough GS (typical of D3D11
-// CreateGeometryShaderWithStreamOutput / FXC ConstructGSWithSO): point input, maxvertexcount(1),
-// single basic block copying vtx=0 inputs straight to identical-semantic outputs with 1 emitStream(0).
 bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const void *gs_code, size_t gs_size) {
   if (!vs_code || !vs_size || !gs_code || !gs_size) return false;
   std::string gs_ir, vs_ir;
@@ -3028,8 +2923,8 @@ bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const voi
   int ep_id = -1;
   if (ep_refs.size() != 1 || !parse_md_ref(ep_refs[0], &ep_id) || !gmd.nodes.count(ep_id)) return false;
   auto ep = split_md_fields(gmd.nodes[ep_id]);
-  if (ep.size() != 5 || ep[3] != "null") return false; // GS must not access resources to collapse
-  // Check GSState (tag 1 in properties): inputPrim == 1 (Point), maxVertexCount == 1, instanceCount == 1.
+  if (ep.size() != 5 || ep[3] != "null") return false;
+
   int props_id = -1;
   if (!parse_md_ref(ep[4], &props_id) || !gmd.nodes.count(props_id)) return false;
   auto pf = split_md_fields(gmd.nodes[props_id]);
@@ -3060,7 +2955,6 @@ bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const voi
   for (const auto &e : gs_in) in_by_id[e.sig_id] = &e;
   for (const auto &e : gs_out) out_by_id[e.sig_id] = &e;
 
-  // Verify VS outputs cover every GS output semantic/index.
   auto vlines = split_lines(vs_ir);
   MdTable vmd = parse_md_table(vlines);
   auto vep_it = vmd.named.find("dx.entryPoints");
@@ -3082,7 +2976,6 @@ bool dxil_is_passthrough_point_gs(const void *vs_code, size_t vs_size, const voi
     if (!found) return false;
   }
 
-  // Body check: 1 function, only loadInput(vtx=0) -> matching-semantic storeOutput + 1 emitStream(0) + ret void.
   size_t def_line = std::string::npos, end_line = std::string::npos;
   for (size_t i = 0; i < glines.size(); i++) {
     std::string tl = trim_ws(glines[i]);
@@ -3166,7 +3059,6 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   auto sigs = split_md_fields(md.nodes[sigs_id]);
   if (sigs.size() != 3 || sigs[1] == "null") return fail("no output signature");
 
-  // For GS, read maxVertexCount from GSState (property tag 1).
   uint32_t gs_max_verts = 1;
   if (is_gs && ep[4] != "null") {
     int props_id = -1;
@@ -3196,7 +3088,7 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   if (!parse_md_ref(sigs[1], &out_id) || !parse_sig_list(md, out_id, &vs_out)) return fail("bad output signature");
 
   struct SoDst { uint32_t slot, byte_off; };
-  std::map<std::tuple<int, int, int>, std::vector<SoDst>> so_map; // (sig_id, row, col) -> destinations
+  std::map<std::tuple<int, int, int>, std::vector<SoDst>> so_map;
   uint32_t slot_off[D3DMTL_MAX_SO_SLOTS] = {};
   bool slot_active[D3DMTL_MAX_SO_SLOTS] = {};
   for (uint32_t i = 0; i < args->num_entries; i++) {
@@ -3204,7 +3096,7 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
     if (se.stream != 0 || se.output_slot >= D3DMTL_MAX_SO_SLOTS || se.component_count == 0) continue;
     const uint32_t base_off = slot_off[se.output_slot];
     slot_off[se.output_slot] += (uint32_t)se.component_count * 4u;
-    if (se.semantic[0] == '\0') continue; // NULL SemanticName: padding gap
+    if (se.semantic[0] == '\0') continue;
     bool matched = false;
     for (const auto &v : vs_out) {
       if (!ci_eq(v.name, se.semantic)) continue;
@@ -3238,8 +3130,6 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++)
     args->out_strides[s] = (args->strides && args->strides[s]) ? args->strides[s] : slot_off[s];
 
-  // Ensure system inputs exist in input signature:
-  // VS: SV_VertexID (kind 1) and SV_InstanceID (kind 2); GS: SV_PrimitiveID (kind 10).
   int existing_vid_sid = -1, existing_iid_sid = -1, existing_pid_sid = -1;
   int max_in_sid = -1, max_in_row = -1;
   for (const auto &e : vs_in) {
@@ -3253,10 +3143,9 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   const int iid_sid = (!is_gs && existing_iid_sid >= 0) ? existing_iid_sid : (!is_gs ? ++max_in_sid : -1);
   const int pid_sid = (is_gs && existing_pid_sid >= 0) ? existing_pid_sid : (is_gs ? ++max_in_sid : -1);
 
-  // Parse existing !dx.resources.
   std::string srv_slot = "null", uav_slot = "null", cbv_slot = "null", smp_slot = "null";
-  std::vector<std::string> existing_uav_refs, existing_cb_refs;
-  int max_uav_rid = -1, max_cb_rid = -1;
+  std::vector<std::string> existing_srv_refs, existing_uav_refs, existing_cb_refs;
+  int max_srv_rid = -1, max_uav_rid = -1, max_cb_rid = -1;
   if (ep[3] != "null") {
     int res_id = -1;
     if (!parse_md_ref(ep[3], &res_id) || !md.nodes.count(res_id)) return fail("bad resources node");
@@ -3278,11 +3167,14 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
       }
       return true;
     };
-    if (!parse_rids(uav_slot, existing_uav_refs, max_uav_rid) ||
+    if (!parse_rids(srv_slot, existing_srv_refs, max_srv_rid) ||
+        !parse_rids(uav_slot, existing_uav_refs, max_uav_rid) ||
         !parse_rids(cbv_slot, existing_cb_refs, max_cb_rid))
       return fail("bad resource list");
   }
+  const int so_srv_rid = max_srv_rid + 1;
   const int so_cb_rid = max_cb_rid + 1;
+  const bool remap_user_vid = !is_gs && existing_vid_sid >= 0;
   int so_uav_rid[D3DMTL_MAX_SO_SLOTS];
   for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) so_uav_rid[s] = max_uav_rid + 1 + (int)s;
 
@@ -3298,7 +3190,6 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   };
   const int zero_idx_md = get_zero_idx();
 
-  // Build updated input signature list if system inputs were added.
   std::string new_in_ref = sigs[0];
   const bool add_in = is_gs ? (existing_pid_sid < 0) : (existing_vid_sid < 0 || existing_iid_sid < 0);
   if (add_in) {
@@ -3343,15 +3234,29 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   int new_sigs_id = next_id++;
   extra.push_back("!" + std::to_string(new_sigs_id) + " = !{" + new_in_ref + ", " + new_out_ref + ", " + sigs[2] + "}");
 
-  // Build updated !dx.resources (for SM < 6.6).
   std::string new_res_ref = ep[3];
   const std::string cb_ty_name = "%dx.types.d3dmtl_so_cb";
   const std::string uav_ty_name = "%\"struct.RWByteAddressBuffer\"";
+  const std::string srv_ty_name = "%\"struct.ByteAddressBuffer\"";
   const bool use_addrspace2 = ir.find("addrspace(2)* undef") != std::string::npos;
   const std::string cb_ptr_suffix = use_addrspace2 ? " addrspace(2)* undef" : "* undef";
   bool added_res = false;
   if (!sm66) {
     added_res = true;
+    std::string new_srv_ref = srv_slot;
+    if (remap_user_vid) {
+      int s_md = next_id++;
+      extra.push_back("!" + std::to_string(s_md) + " = !{i32 " + std::to_string(so_srv_rid) + ", " +
+                      srv_ty_name + "* undef, !\"D3DMTL_SO_VID\", i32 " + std::to_string(kStreamOutSpace) +
+                      ", i32 0, i32 1, i32 11, i32 0, null}");
+      std::string srvl;
+      for (const std::string &r : existing_srv_refs) { if (!srvl.empty()) srvl += ", "; srvl += r; }
+      if (!srvl.empty()) srvl += ", ";
+      srvl += "!" + std::to_string(s_md);
+      int new_srvl = next_id++;
+      extra.push_back("!" + std::to_string(new_srvl) + " = !{" + srvl + "}");
+      new_srv_ref = "!" + std::to_string(new_srvl);
+    }
     int cb_md = next_id++;
     extra.push_back("!" + std::to_string(cb_md) + " = !{i32 " + std::to_string(so_cb_rid) + ", " +
                     cb_ty_name + cb_ptr_suffix + ", !\"D3DMTL_SO_CB\", i32 " + std::to_string(kStreamOutSpace) +
@@ -3382,12 +3287,11 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
       new_uav_ref = "!" + std::to_string(new_uavl);
     }
     int new_res_id = next_id++;
-    extra.push_back("!" + std::to_string(new_res_id) + " = !{" + srv_slot + ", " + new_uav_ref + ", !" +
+    extra.push_back("!" + std::to_string(new_res_id) + " = !{" + new_srv_ref + ", " + new_uav_ref + ", !" +
                     std::to_string(new_cbl) + ", " + smp_slot + "}");
     new_res_ref = "!" + std::to_string(new_res_id);
   }
 
-  // Set ShaderFlags: EnableRawAndStructuredBuffers (0x10) | UAVsAtEveryStage (0x10000).
   constexpr int64_t kSoFlags = 0x10010ll;
   int new_props = next_id++;
   if (ep[4] == "null") {
@@ -3424,7 +3328,6 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
     }
   }
 
-  // Find function body and insertion point (right after leading allocas in the entry block).
   size_t def_line = std::string::npos, end_line = std::string::npos;
   for (size_t i = 0; i < lines.size(); i++) {
     std::string tl = trim_ws(lines[i]);
@@ -3475,14 +3378,34 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
     else
       pro.push_back("  %d3dmtl_so_idx = add i32 %d3dmtl_so_pid, 0");
   } else {
-    pro.push_back("  %d3dmtl_so_vc = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r3, 0");
+    pro.push_back("  %d3dmtl_so_mv = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r0, 0");
+    pro.push_back("  %d3dmtl_so_vc = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r0, 1");
+    pro.push_back("  %d3dmtl_so_um = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r0, 2");
     pro.push_back("  %d3dmtl_so_idx0 = mul i32 %d3dmtl_so_iid, %d3dmtl_so_vc");
     pro.push_back("  %d3dmtl_so_idx = add i32 %d3dmtl_so_idx0, %d3dmtl_so_vid");
+    pro.push_back("  %d3dmtl_so_vok = icmp ult i32 %d3dmtl_so_idx, %d3dmtl_so_mv");
+    if (remap_user_vid) {
+      if (sm66) {
+        pro.push_back("  %d3dmtl_so_srv0 = call %dx.types.Handle @dx.op.createHandleFromBinding(i32 217, %dx.types.ResBind { i32 0, i32 0, i32 " +
+                      std::to_string(kStreamOutSpace) + ", i8 0 }, i32 0, i1 false)");
+        pro.push_back("  %d3dmtl_so_srv = call %dx.types.Handle @dx.op.annotateHandle(i32 216, %dx.types.Handle %d3dmtl_so_srv0, %dx.types.ResourceProperties { i32 11, i32 0 })");
+      } else {
+        pro.push_back("  %d3dmtl_so_srv = call %dx.types.Handle @dx.op.createHandle(i32 57, i8 0, i32 " +
+                      std::to_string(so_srv_rid) + ", i32 0, i1 false)");
+      }
+      pro.push_back("  %d3dmtl_so_umb = icmp ne i32 %d3dmtl_so_um, 0");
+      pro.push_back("  %d3dmtl_so_vmo0 = shl i32 %d3dmtl_so_vid, 2");
+      pro.push_back("  %d3dmtl_so_vmo = select i1 %d3dmtl_so_umb, i32 %d3dmtl_so_vmo0, i32 0");
+      pro.push_back("  %d3dmtl_so_vmr = call %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32 68, %dx.types.Handle %d3dmtl_so_srv, i32 %d3dmtl_so_vmo, i32 undef)");
+      pro.push_back("  %d3dmtl_so_vmv = extractvalue %dx.types.ResRet.i32 %d3dmtl_so_vmr, 0");
+      pro.push_back("  %d3dmtl_so_user_vid = select i1 %d3dmtl_so_umb, i32 %d3dmtl_so_vmv, i32 %d3dmtl_so_vid");
+    }
   }
+  const std::string sz_reg = is_gs ? "%d3dmtl_so_r0" : "%d3dmtl_so_r3";
   for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
     if (!slot_active[s]) continue;
     std::string ss = std::to_string(s);
-    pro.push_back("  %d3dmtl_so_sz_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r0, " + ss);
+    pro.push_back("  %d3dmtl_so_sz_" + ss + " = extractvalue %dx.types.CBufRet.i32 " + sz_reg + ", " + ss);
     pro.push_back("  %d3dmtl_so_st_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r1, " + ss);
     pro.push_back("  %d3dmtl_so_bb_" + ss + " = extractvalue %dx.types.CBufRet.i32 %d3dmtl_so_r2, " + ss);
     pro.push_back("  %d3dmtl_so_off_" + ss + " = mul i32 %d3dmtl_so_idx, %d3dmtl_so_st_" + ss);
@@ -3499,9 +3422,13 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   }
 
   static const std::regex store_re(
-      R"(^\s*call void @dx\.op\.storeOutput\.(f32|i32)\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), (float|i32) ([^)]+)\))");
-  static const std::regex store_any_re(R"(^\s*call void @dx\.op\.storeOutput\.)");
-  static const std::regex emit_re(R"(^\s*call void @dx\.op\.(?:emitStream|emitThenCutStream)\(i32 (?:97|98), i8 0\))");
+      R"(^\s*(?:tail\s+)?call void @dx\.op\.storeOutput\.(f32|i32)\(i32 5, i32 (\d+), i32 (\d+), i8 (\d+), (float|i32) ([^)]+)\))");
+  static const std::regex store_any_re(R"(^\s*(?:tail\s+)?call void @dx\.op\.storeOutput\.)");
+  const std::regex vid_load_re(remap_user_vid
+      ? (R"(^(\s*)(%[A-Za-z0-9_.$]+)\s*=\s*(?:tail\s+)?call i32 @dx\.op\.loadInput\.i32\(i32 4, i32 )" +
+         std::to_string(existing_vid_sid) + R"(,.*)")
+      : R"(^\x01$)");
+  static const std::regex emit_re(R"(^\s*(?:tail\s+)?call void @dx\.op\.(?:emitStream|emitThenCutStream)\(i32 (?:97|98), i8 \d+\))");
   static const std::regex label_re(R"(^; <label>:(\d+).*)");
   static const std::regex named_label_re(R"(^([A-Za-z0-9_.$]+):(?:\s*;.*)?$)");
 
@@ -3524,7 +3451,11 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
         cur_orig = lm[1];
 
       std::smatch sm;
-      if (std::regex_search(l, sm, store_re)) {
+      if (remap_user_vid && i >= pro_line && l.find("@dx.op.loadInput.i32(") != std::string::npos && std::regex_match(l, sm, vid_load_re)) {
+        out.push_back(sm[1].str() + sm[2].str() + " = add i32 %d3dmtl_so_user_vid, 0");
+        continue;
+      }
+      if (l.find("@dx.op.storeOutput.") != std::string::npos && std::regex_search(l, sm, store_re)) {
         int sid = std::stoi(sm[2]), row = std::stoi(sm[3]), col = std::stoi(sm[4]);
         auto it = so_map.find({sid, row, col});
         if (it != so_map.end()) {
@@ -3538,15 +3469,23 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
             std::string id = std::to_string(n_stores++);
             std::string ss = std::to_string(d.slot);
             std::string base_var = "%d3dmtl_so_base_" + ss;
+            std::string lim_ok = is_gs ? "" : "%d3dmtl_so_vok";
             if (gs_multi_emit) {
               out.push_back("  %d3dmtl_so_el" + id + " = load i32, i32* %d3dmtl_so_ec");
+              out.push_back("  %d3dmtl_so_lm" + id + " = icmp ult i32 %d3dmtl_so_el" + id + ", " + std::to_string(gs_max_verts));
+              lim_ok = "%d3dmtl_so_lm" + id;
               out.push_back("  %d3dmtl_so_eb" + id + " = mul i32 %d3dmtl_so_el" + id + ", %d3dmtl_so_st_" + ss);
               out.push_back("  %d3dmtl_so_ba" + id + " = add i32 " + base_var + ", %d3dmtl_so_eb" + id);
               base_var = "%d3dmtl_so_ba" + id;
             }
             out.push_back("  %d3dmtl_so_o" + id + " = add i32 " + base_var + ", " + std::to_string(d.byte_off));
             out.push_back("  %d3dmtl_so_e" + id + " = add i32 %d3dmtl_so_o" + id + ", 4");
-            out.push_back("  %d3dmtl_so_ok" + id + " = icmp ule i32 %d3dmtl_so_e" + id + ", %d3dmtl_so_sz_" + ss);
+            if (!lim_ok.empty()) {
+              out.push_back("  %d3dmtl_so_bo" + id + " = icmp ule i32 %d3dmtl_so_e" + id + ", %d3dmtl_so_sz_" + ss);
+              out.push_back("  %d3dmtl_so_ok" + id + " = and i1 %d3dmtl_so_bo" + id + ", " + lim_ok);
+            } else {
+              out.push_back("  %d3dmtl_so_ok" + id + " = icmp ule i32 %d3dmtl_so_e" + id + ", %d3dmtl_so_sz_" + ss);
+            }
             out.push_back("  br i1 %d3dmtl_so_ok" + id + ", label %d3dmtl_so_w" + id + ", label %d3dmtl_so_n" + id);
             out.push_back("d3dmtl_so_w" + id + ":");
             out.push_back("  call void @dx.op.bufferStore.i32(i32 69, %dx.types.Handle %d3dmtl_so_u_" + ss +
@@ -3557,9 +3496,9 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
           }
         }
         if (drop_outputs) continue;
-      } else if (drop_outputs && std::regex_search(l, store_any_re)) {
+      } else if (drop_outputs && l.find("@dx.op.storeOutput.") != std::string::npos && std::regex_search(l, store_any_re)) {
         continue;
-      } else if (gs_multi_emit && std::regex_search(l, emit_re)) {
+      } else if (gs_multi_emit && l.find("@dx.op.emit") != std::string::npos && std::regex_search(l, emit_re)) {
         out.push_back(l);
         std::string eid = std::to_string(n_emits++);
         out.push_back("  %d3dmtl_so_ec0_" + eid + " = load i32, i32* %d3dmtl_so_ec");
@@ -3600,9 +3539,12 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
   };
   ensure_type("%dx.types.Handle", "%dx.types.Handle = type { i8* }");
   ensure_type("%dx.types.CBufRet.i32", "%dx.types.CBufRet.i32 = type { i32, i32, i32, i32 }");
+  if (remap_user_vid)
+    ensure_type("%dx.types.ResRet.i32", "%dx.types.ResRet.i32 = type { i32, i32, i32, i32, i32 }");
   if (!sm66) {
     ensure_type(cb_ty_name, cb_ty_name + " = type { [64 x i8] }");
     ensure_type(uav_ty_name, uav_ty_name + " = type { i32 }");
+    if (remap_user_vid) ensure_type(srv_ty_name, srv_ty_name + " = type { i32 }");
   } else {
     ensure_type("%dx.types.ResBind", "%dx.types.ResBind = type { i32, i32, i32, i8 }");
     ensure_type("%dx.types.ResourceProperties", "%dx.types.ResourceProperties = type { i32, i32 }");
@@ -3626,6 +3568,8 @@ int rewrite_stream_out(std::string &ir, std::string &err) {
     ensure_decl("declare i32 @dx.op.loadInput.i32(", "declare i32 @dx.op.loadInput.i32(i32, i32, i32, i8, i32)", need_rn, a_rn);
   ensure_decl("declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(", "declare %dx.types.CBufRet.i32 @dx.op.cbufferLoadLegacy.i32(i32, %dx.types.Handle, i32)", need_ro, a_ro);
   ensure_decl("declare void @dx.op.bufferStore.i32(", "declare void @dx.op.bufferStore.i32(i32, %dx.types.Handle, i32, i32, i32, i32, i32, i32, i8)", need_rw, a_rw);
+  if (remap_user_vid)
+    ensure_decl("declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(", "declare %dx.types.ResRet.i32 @dx.op.bufferLoad.i32(i32, %dx.types.Handle, i32, i32)", need_ro, a_ro);
   if (sm66) {
     ensure_decl("declare %dx.types.Handle @dx.op.createHandleFromBinding(", "declare %dx.types.Handle @dx.op.createHandleFromBinding(i32, %dx.types.ResBind, i32, i1)", need_rn, a_rn);
     ensure_decl("declare %dx.types.Handle @dx.op.annotateHandle(", "declare %dx.types.Handle @dx.op.annotateHandle(i32, %dx.types.Handle, %dx.types.ResourceProperties)", need_rn, a_rn);
@@ -3663,17 +3607,27 @@ bool logic_op_emulation() {
   return on;
 }
 
-// D3D12MTL_TYPED_OFFSET=0 turns the fix off; it also needs libdxcompiler.dylib (without it the
-// shaders cannot be rewritten, and the shader cache must not record them as rewritten).
 bool typed_offset_fix() {
   static const bool on = !(getenv("D3D12MTL_TYPED_OFFSET") && *getenv("D3D12MTL_TYPED_OFFSET") == '0') && dxc().library;
   return on;
 }
 
-// True when the container may access a typed buffer (PSV0 resource kinds; conservative when the
-// container does not record kinds, and for SM 5.x bytecode).
 bool dxil_uses_typed_buffers(const void *code, size_t size) {
-  return dxil_rs_uses_typed_buffers(code, size);
+  if (dxil_rs_uses_typed_buffers(code, size)) return true;
+  const uint8_t *p = static_cast<const uint8_t *>(code);
+  if (!p || size < 32 || memcmp(p, "DXBC", 4) != 0) return false;
+  uint32_t parts = 0;
+  memcpy(&parts, p + 28, 4);
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off = 0;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 16ull <= size && memcmp(p + off, "SFI0", 4) == 0) {
+      uint64_t f = 0;
+      memcpy(&f, p + off + 8, 8);
+      if (f & 0x02000000ull) return true;
+    }
+  }
+  return false;
 }
 
 static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, int *replaced, std::string &err,
@@ -3684,12 +3638,12 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
   void *src = nullptr, *text = nullptr, *src_text = nullptr, *result = nullptr, *container = nullptr;
   bool ok = false;
   do {
-    // CreateBlobWithEncodingFromPinned(pText, size, codePage, IDxcBlobEncoding**)
+
     if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, code, (uint32_t)size, 0, &src) < 0) {
       err = "blob";
       break;
     }
-    // IDxcCompiler::Disassemble(IDxcBlob*, IDxcBlobEncoding**)
+
     if (slot<int32_t (*)(void *, void *, void **)>(d.compiler, 5)(d.compiler, src, &text) < 0 || !text) {
       err = "disassembly failed";
       break;
@@ -3705,14 +3659,14 @@ static bool transform(const void *code, size_t size, std::vector<uint8_t> *out, 
     }
     if (n < 0) break;
     if (n == 0) { ok = true; break; }
-    if (const char *dump = getenv(dump_env)) { // debugging: the rewritten IR text
+    if (const char *dump = getenv(dump_env)) {
       if (FILE *f = fopen(dump, "w")) { fwrite(ir.data(), 1, ir.size(), f); fclose(f); }
     }
     if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(d.library, ir.data(), (uint32_t)ir.size(), 65001, &src_text) < 0) {
       err = "blob";
       break;
     }
-    // IDxcAssembler::AssembleToContainer(IDxcBlob*, IDxcOperationResult**)
+
     if (slot<int32_t (*)(void *, void *, void **)>(d.assembler, 3)(d.assembler, src_text, &result) < 0 || !result) {
       err = "assembler call failed";
       break;
@@ -3745,8 +3699,41 @@ bool dxil_transform_ir(const void *code, size_t size, std::vector<uint8_t> *out,
   return transform(code, size, out, replaced, err, rw, dump_env);
 }
 
-// D3D12MTL_ATOMIC64_EMU=1 (default off).
-// DXIL -> its disassembly text (used to recognise passes by their resource names).
+bool dxil_assemble_ir(const std::string &ir, std::vector<uint8_t> *out, std::string &err) {
+  Dxc &d = dxc();
+  if (!d.library || !d.assembler || !out) { err = "dxcompiler unavailable"; return false; }
+  void *src_text = nullptr, *result = nullptr, *container = nullptr;
+  bool ok = false;
+  do {
+    if (slot<int32_t (*)(void *, const void *, uint32_t, uint32_t, void **)>(d.library, 6)(
+            d.library, ir.data(), (uint32_t)ir.size(), 65001, &src_text) < 0) {
+      err = "blob";
+      break;
+    }
+    if (slot<int32_t (*)(void *, void *, void **)>(d.assembler, 3)(d.assembler, src_text, &result) < 0 || !result) {
+      err = "assembler call failed";
+      break;
+    }
+    int32_t status = -1;
+    slot<int32_t (*)(void *, int32_t *)>(result, 3)(result, &status);
+    if (status < 0) {
+      void *eb = nullptr;
+      slot<int32_t (*)(void *, void **)>(result, 5)(result, &eb);
+      err = "assembly failed: " + (eb ? std::string((const char *)blob_ptr(eb), blob_size(eb)).substr(0, 300) : std::string("?"));
+      release(eb);
+      break;
+    }
+    slot<int32_t (*)(void *, void **)>(result, 4)(result, &container);
+    if (!container) { err = "no container"; break; }
+    out->assign(blob_ptr(container), blob_ptr(container) + blob_size(container));
+    ok = true;
+  } while (false);
+  release(container);
+  release(result);
+  release(src_text);
+  return ok;
+}
+
 bool dxil_disassemble(const void *code, size_t size, std::string *out) {
   Dxc &d = dxc();
   if (!d.library) return false;
@@ -3799,9 +3786,9 @@ bool a64_fbf() {
 bool atomic64_emulation() {
   static const bool on = [] {
     const char *v = getenv("D3D12MTL_ATOMIC64_EMU");
-    return v && (*v == '1' || *v == '2');
+    return !v || *v != '0';
   }();
   return on;
 }
 
-} // namespace d3d12mtl::backend
+}

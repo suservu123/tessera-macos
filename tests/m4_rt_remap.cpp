@@ -1,10 +1,3 @@
-// M4 Metal 4 setColorAttachmentMap: (D3D12MTL_RT_REMAP) & cross-list TBDR DontCare tests:
-//   T1. MRT [RT0, RT1] -> subset [RT1] -> restored [RT0, RT1] in one render pass (no barrier).
-//   T2. Permutation [RT0, RT1] -> [RT1, RT0] in one render pass (no barrier).
-//   T3. Subset [RT0, RT1] -> [RT0] + barrier on dropped RT1 -> sample RT1 into RT0
-//       (verifies pass_dropped_rt_ ends the pass so RT1's tile stores flush before sampling).
-//   T4. Cross-list remapped pass continuation: List 1 draws [RT0, RT1], List 2 draws [RT1].
-//   T5. Cross-list DiscardResource + multi-list will_be_overwritten_before_read() (TBDR DontCare).
 #include "test_common.hpp"
 #include "fullscreen_ps.h"
 #include "fullscreen_vs.h"
@@ -38,13 +31,12 @@ void copy_tex_to_rb(ID3D12GraphicsCommandList *list, ID3D12Resource *tex, ID3D12
   list->CopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
 }
 
-} // namespace
+}
 
 int main() {
   Gpu g;
   HR(g.init());
 
-  // Root signatures: 4 constants (1-RT solid), 8 constants (2-RT mrt2), 1 SRV table (sample).
   D3D12_ROOT_PARAMETER p4 = {};
   p4.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   p4.Constants.Num32BitValues = 4;
@@ -117,7 +109,6 @@ int main() {
 
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, (UINT64)PITCH * H * 2, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Additional command allocators / lists for T4 & T5 multi-list tests.
   ID3D12CommandAllocator *al[3] = {};
   ID3D12GraphicsCommandList *cl[3] = {};
   for (int i = 0; i < 3; i++) {
@@ -163,7 +154,6 @@ int main() {
     list->ResourceBarrier(2, bs);
   };
 
-  // --- T1: MRT [RT0, RT1] -> subset [RT1] -> restored [RT0, RT1] ---
   {
     g.begin();
     g.list->ClearRenderTargetView(rtv(0), black, 0, nullptr);
@@ -181,7 +171,6 @@ int main() {
     g.list->SetGraphicsRoot32BitConstants(0, 8, rg, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
 
-    // Subset [RT1] with NO barrier -> remapped logical 0 -> physical 1
     g.list->OMSetRenderTargets(1, &only1, FALSE, nullptr);
     g.list->RSSetScissorRects(1, &right);
     g.list->SetGraphicsRootSignature(rs1);
@@ -189,7 +178,6 @@ int main() {
     g.list->SetGraphicsRoot32BitConstants(0, 4, blue, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
 
-    // Restore [RT0, RT1] with NO barrier -> back to identity map
     g.list->OMSetRenderTargets(2, both, FALSE, nullptr);
     g.list->RSSetScissorRects(1, &bot_left);
     g.list->SetGraphicsRootSignature(rs2);
@@ -208,7 +196,6 @@ int main() {
           b0.r, b0.g, b0.b, c0.r, c0.g, c0.b, b1.r, b1.g, b1.b, c1.r, c1.g, c1.b);
   }
 
-  // --- T2: Permutation [RT0, RT1] -> [RT1, RT0] ---
   {
     g.begin();
     g.list->ClearRenderTargetView(rtv(0), black, 0, nullptr);
@@ -227,7 +214,6 @@ int main() {
     g.list->RSSetScissorRects(1, &left);
     g.list->DrawInstanced(3, 1, 0, 0);
 
-    // Swap RT order in the SAME render pass
     g.list->OMSetRenderTargets(2, swp, FALSE, nullptr);
     g.list->RSSetScissorRects(1, &right);
     g.list->DrawInstanced(3, 1, 0, 0);
@@ -242,7 +228,6 @@ int main() {
           a0.r, a0.g, a0.b, b0.r, b0.g, b0.b, a1.r, a1.g, a1.b, b1.r, b1.g, b1.b);
   }
 
-  // --- T3: Subset [RT0, RT1] -> [RT0] + barrier on dropped RT1 -> sample RT1 into RT0 ---
   {
     g.begin();
     g.list->ClearRenderTargetView(rtv(0), black, 0, nullptr);
@@ -260,10 +245,8 @@ int main() {
     g.list->SetGraphicsRoot32BitConstants(0, 8, rg, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
 
-    // Drop RT1 logically while staying in the physical [RT0, RT1] pass
     g.list->OMSetRenderTargets(1, &only0, FALSE, nullptr);
 
-    // Barrier on RT1 (dropped from logical list, still physically attached): MUST end pass so RT1 stores flush!
     D3D12_RESOURCE_BARRIER b = transition(rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     g.list->ResourceBarrier(1, &b);
 
@@ -287,7 +270,6 @@ int main() {
           a0.r, a0.g, a0.b, b0.r, b0.g, b0.b);
   }
 
-  // --- T4: Cross-list remapped pass continuation ([RT0, RT1] in list 0 -> [RT1] in list 1) ---
   {
     D3D12_CPU_DESCRIPTOR_HANDLE both[2] = {rtv(0), rtv(1)};
     D3D12_CPU_DESCRIPTOR_HANDLE only1 = rtv(1);
@@ -329,11 +311,9 @@ int main() {
           b0.r, b0.g, b0.b, a1.r, a1.g, a1.b, b1.r, b1.g, b1.b);
   }
 
-  // --- T5: Cross-list DiscardResource + multi-list will_be_overwritten_before_read (TBDR DontCare) ---
   {
     D3D12_CPU_DESCRIPTOR_HANDLE r0 = rtv(0), r1 = rtv(1);
 
-    // List 0: draw RED into RT0, then DiscardResource(RT0)
     al[0]->Reset(); cl[0]->Reset(al[0], nullptr);
     cl[0]->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl[0]->RSSetViewports(1, &vp);
@@ -346,8 +326,6 @@ int main() {
     cl[0]->DiscardResource(rt0, nullptr);
     cl[0]->Close();
 
-    // List 1: bind RT0 (loads DontCare from List 0's discard!) and draw BLUE;
-    // then bind RT1 and draw GREEN (List 2 whole-clears RT1 -> store DontCare via multi-list look-ahead!).
     al[1]->Reset(); cl[1]->Reset(al[1], nullptr);
     cl[1]->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     cl[1]->RSSetViewports(1, &vp);
@@ -363,7 +341,6 @@ int main() {
     cl[1]->DrawInstanced(3, 1, 0, 0);
     cl[1]->Close();
 
-    // List 2: immediately whole-clear RT1 to YELLOW before any read, then read back both RT0 & RT1.
     al[2]->Reset(); cl[2]->Reset(al[2], nullptr);
     cl[2]->ClearRenderTargetView(r1, yellow, 0, nullptr);
     copy_out(cl[2]);

@@ -1,5 +1,3 @@
-// MUL-03 verification shader: 32-bit constant dividends (udiv/urem/sdiv/srem) with variable divisor.
-// On macOS 27.3 Apple Silicon without Bfrev x2 guard, 0xfffffffeu / 3 produces 0x55555555 instead of 0x55555554.
 StructuredBuffer<uint> in_div : register(t0);
 RWStructuredBuffer<uint4> out_res : register(u0);
 

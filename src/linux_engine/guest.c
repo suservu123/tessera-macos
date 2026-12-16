@@ -1,18 +1,3 @@
-/* Tessera on the Linux engine: d3d12.so for x86-64 Linux, the unix library of our PE d3d12.dll in the engine's
- * Linux Wine. SPDX-License-Identifier: LGPL-2.1-or-later
- *
- * Wine calls __wine_unix_call_funcs[code](params) for each call of the PE side. Every entry passes the call to the
- * host plugin (src/linux_engine/host.mm, arm64 macOS, in this same process) through a FEX thunk: the bytes 0F 3F and
- * the SHA-256 of the thunk's name, which FEX turns into a call of the plugin function registered under that hash,
- * with this function's first argument (RDI). The plugin translates the guest pointers in the call's struct.
- *
- * Swap chains are the exception: there is no Cocoa view in the game's process. The engine's window server, wsd,
- * shows frames from shared memory (wsd/PROTOCOL.md): each swap chain has a few memfd buffers attached to its window's
- * wsd window through wineobelisk.so's exported connection; a present has the host copy the back buffer into a free
- * one on the GPU (tessera_present_v1), then puts it in the window's overlay plane over the client area
- * (WSD_PRESENT_REGION). wsd gives a buffer back (EV_RELEASE) once a newer frame replaced it. The game's thread only
- * queues the copy: a present thread waits for the GPU and sends the frame, so the CPU records the next frame while
- * the GPU draws this one (Elden Ring's title: 60 fps, its cap, against 39 with the wait on the game's thread). */
 #define _GNU_SOURCE
 #include <dlfcn.h>
 #include <pthread.h>
@@ -25,21 +10,21 @@
 #include <unistd.h>
 
 #include "d3d12mtl_abi.h"
-#include "tessera_thunk_bytes.h" /* TESSERA_{CALL,PRESENT,RECLAIM}_THUNK_BYTES */
+#include "tessera_thunk_bytes.h"
 #include "wsd_protocol.h"
 
 struct bridge_call {
     uint64_t code, params, ret;
-    uint64_t map, map_len; /* BUFFER_CREATE of a shared buffer: the memory for it (map_len 0 back: unused) */
+    uint64_t map, map_len;
 };
 struct bridge_reclaim {
     uint64_t count;
     uint64_t maps[64][2];
 };
 struct bridge_present {
-    uint64_t op; /* 0 copy and wait for the GPU, 1 copy (fence back), 2 wait for fence, 3 forget the frame at mem */
+    uint64_t op;
     uint64_t queue, texture, mem, size, stride, width, height, ret;
-    uint64_t format; /* the frame's layout as a Metal pixel format: the host copies or converts into it */
+    uint64_t format;
     uint64_t fence;
 };
 
@@ -66,11 +51,8 @@ static uint32_t host_call(uint32_t code, void *params)
     return (uint32_t)call.ret;
 }
 
-/* Shared buffers: the PE side reads and writes them, so they live in this process's (guest) memory. Map one host
- * page (16 KiB) more than the backend's rounded size; the host uses the aligned part. The host returns the mappings of
- * freed buffers (after the GPU is done with them) through tessera_reclaim_v1. */
 #define HOST_PAGE 16384u
-#define TYPED_VIEW_TAIL 256u /* backend.mm's kTypedViewTail */
+#define TYPED_VIEW_TAIL 256u
 
 static void reclaim(void)
 {
@@ -97,7 +79,7 @@ static uint32_t buffer_create(struct d3dmtl_buffer_create *a)
         call.map_len = len;
     }
     tessera_d3d12_thunk(&call);
-    if (m != MAP_FAILED && !call.map_len) munmap(m, len); /* not used (failure, or memory of its own) */
+    if (m != MAP_FAILED && !call.map_len) munmap(m, len);
     return (uint32_t)call.ret;
 }
 
@@ -107,8 +89,6 @@ static void log_line(const char *fmt, const char *detail)
     snprintf(l.text, sizeof(l.text), fmt, detail);
     host_call(D3DMTL_CALL_LOG, &l);
 }
-
-/* ------------------------------------------------------------------ wsd */
 
 static BOOL (*p_send)(UINT type, const void *payload, UINT len, int fd);
 static void (*p_set_release_listener)(void (*)(UINT, UINT, UINT64));
@@ -122,7 +102,7 @@ static BOOL (*p_get_display)(UINT *w, UINT *h, UINT *hz);
 
 struct frame {
     int fd;
-    void *mem;    /* 16 KiB-aligned (the host wraps it without a copy) */
+    void *mem;
     void *reserve; size_t reserve_len;
     uint32_t id;
     int busy;
@@ -135,17 +115,17 @@ struct chain {
     struct frame frames[BUFFERS];
     unsigned next;
     uint64_t presents;
-    uint64_t last_serial;    /* the serial of the frame last sent to wsd */
+    uint64_t last_serial;
     uint64_t last_present_ns;
-    unsigned queued;         /* presents waiting on the present thread */
-    /* statistics (TESSERA_LE_FPS=1 or TESSERA_LE_PROBE): every 5 s */
+    unsigned queued;
+
     uint64_t st_t0, st_last, st_n, st_worst, st_call;
 };
 
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t released = PTHREAD_COND_INITIALIZER;
 static struct chain *chains[MAX_CHAINS];
-static uint64_t done_serial;    /* highest serial wsd showed (WSD_EV_PRESENTED) or dropped (WSD_EV_RELEASE) */
+static uint64_t done_serial;
 static unsigned refresh_hz = 60;
 
 static void on_release(UINT id, UINT shown, UINT64 serial)
@@ -173,8 +153,7 @@ static uint64_t now_ns(void)
     clock_gettime(CLOCK_MONOTONIC, &t);
     return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
 }
-/* Present(sync_interval >= 1): wait until wsd showed the previous frame (FIFO depth 1), at most two refreshes per
- * interval; without presentation events, keep presents sync_interval refreshes apart. */
+
 static void pace(struct chain *c, uint32_t sync_interval)
 {
     const uint64_t period = 1000000000ull / (refresh_hz ? refresh_hz : 60);
@@ -225,14 +204,13 @@ static int bind_wsd(void)
     return bound = 1;
 }
 
-/* MTLPixelFormat of the back buffers -> wsd format (the copy keeps the bytes). */
 static uint32_t wsd_format(uint32_t mtl)
 {
     switch (mtl) {
-    case 80: case 81: return WSD_FMT_BGRA8;   /* BGRA8Unorm(_sRGB) */
-    case 70: case 71: return WSD_FMT_RGBA8;   /* RGBA8Unorm(_sRGB) */
-    case 90: case 94: return WSD_FMT_RGB10A2; /* the back buffers of R10G10B10A2_UNORM are RGB10A2Unorm */
-    default: return WSD_FMT_BGRA8;            /* others (FP16): the host draws them into BGRA8 */
+    case 80: case 81: return WSD_FMT_BGRA8;
+    case 70: case 71: return WSD_FMT_RGBA8;
+    case 90: case 94: return WSD_FMT_RGB10A2;
+    default: return WSD_FMT_BGRA8;
     }
 }
 
@@ -246,7 +224,7 @@ static void free_frames(struct chain *c)
         }
         if (f->mem) {
             struct bridge_present forget = { 3, 0, 0, (uint64_t)(uintptr_t)f->mem, 0, 0, 0, 0, 0, 0, 0 };
-            tessera_present_thunk(&forget); /* texture 0: the host drops its wrapper */
+            tessera_present_thunk(&forget);
             munmap(f->reserve, f->reserve_len);
         }
         if (f->fd >= 0) close(f->fd);
@@ -264,7 +242,7 @@ static int make_frames(struct chain *c)
         uintptr_t aligned;
         f->fd = memfd_create("tessera-frame", MFD_CLOEXEC);
         if (f->fd < 0 || ftruncate(f->fd, (off_t)c->size) != 0) return 0;
-        /* reserve, then map the file at a 16 KiB boundary inside the reservation */
+
         f->reserve_len = c->size + HOST_PAGE;
         f->reserve = mmap(NULL, f->reserve_len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (f->reserve == MAP_FAILED) { f->reserve = NULL; return 0; }
@@ -310,7 +288,7 @@ static uint32_t chain_create(struct d3dmtl_swapchain_create *a)
 static uint32_t chain_resize(struct d3dmtl_swapchain_resize *a)
 {
     struct chain *c = (struct chain *)(uintptr_t)a->swapchain;
-    const uint32_t w = a->width ? a->width : c->width, h = a->height ? a->height : c->height; /* 0: keep */
+    const uint32_t w = a->width ? a->width : c->width, h = a->height ? a->height : c->height;
     const uint32_t fmt = a->layer_format ? wsd_format(a->layer_format) : c->format;
     if (w == c->width && h == c->height && fmt == c->format) return D3DMTL_OK;
     drain(c);
@@ -337,7 +315,6 @@ static uint32_t chain_destroy(struct d3dmtl_handle_arg *a)
     return D3DMTL_OK;
 }
 
-/* The present thread: waits for each queued frame's copy on the GPU, then hands the frame to wsd, in order. */
 struct present_job {
     struct chain *c;
     struct frame *f;
@@ -387,7 +364,6 @@ static int async_present(void)
     return on;
 }
 
-/* until the present thread sent this chain's frames (before its buffers change) */
 static void drain(struct chain *c)
 {
     pthread_mutex_lock(&lock);
@@ -438,7 +414,7 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
         }
         if (f || pthread_cond_timedwait(&released, &lock, &until)) break;
     }
-    if (!f) { /* wsd kept all three: reuse the oldest (after the present thread let go of it) */
+    if (!f) {
         while (c->queued >= BUFFERS - 1) pthread_cond_wait(&released, &lock);
         f = &c->frames[c->next];
         c->next = (c->next + 1) % BUFFERS;
@@ -466,7 +442,6 @@ static uint32_t chain_present(struct d3dmtl_swapchain_present *a)
     return D3DMTL_OK;
 }
 
-/* hands a finished frame to wsd */
 static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, UINT h)
 {
     struct timespec until;
@@ -485,7 +460,7 @@ static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, U
     p_send(WSD_PRESENT_REGION, &r, sizeof(r), -1);
     if (++c->presents == 1) log_line("Linux engine: first frame presented %s", "through wsd");
     if (getenv("TESSERA_LE_PROBE") && access("/home/user/shot", F_OK) == 0) {
-        /* touch <home>/shot: this frame, a quarter of its size, goes to <home>/frame-<n>.ppm */
+
         char name[64];
         snprintf(name, sizeof(name), "/home/user/frame-%llu.ppm", (unsigned long long)c->presents);
         unlink("/home/user/shot");
@@ -503,7 +478,7 @@ static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, U
         }
     }
     if (getenv("TESSERA_LE_PROBE") && (c->presents <= 2 || c->presents % 120 == 0)) {
-        /* what wsd got: the centre pixel (memory order) and the mean of a 16x16 grid, every 120th frame */
+
         char px[96];
         const uint8_t *m = f->mem, *mid = m + (size_t)(c->height / 2) * c->stride + (size_t)(c->width / 2) * 4;
         unsigned sum[3] = {0, 0, 0};
@@ -517,9 +492,6 @@ static void send_frame(struct chain *c, struct frame *f, int x, int y, UINT w, U
         log_line("Linux engine: frame %s", px);
     }
 }
-
-
-/* ------------------------------------------------------------- entries */
 
 static NTSTATUS forward(uint32_t code, void *params)
 {

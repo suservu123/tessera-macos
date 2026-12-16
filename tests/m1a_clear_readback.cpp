@@ -1,13 +1,3 @@
-// M1a acceptance test, native macOS build (no Wine): an ordinary D3D12 program.
-//
-//  1. Creates a device, direct queue, allocator, command list, fence.
-//  2. Frame A: clears a 64x64 RGBA8 render target, barriers it to COPY_SOURCE, copies it to a
-//     readback buffer laid out by GetCopyableFootprints; also uploads a pattern through an
-//     UPLOAD buffer -> DEFAULT buffer -> READBACK buffer.
-//  3. Frame B: reuses the allocator and list after the fence, clears to another colour.
-//  4. Checks every pixel / byte, and that recording a command list made ZERO backend calls.
-//
-// Exit 0 on success. Prints one line per check.
 #ifdef _WIN32
 #include <windows.h>
 #include <directx/d3d12.h>
@@ -26,8 +16,6 @@
 
 #include "debug_calls.hpp"
 
-// MSVC returns structs from COM methods through a hidden pointer; mingw's headers spell that
-// out as a RetVal parameter (and d3d12.dll is built to match). Same call on both builds:
 static D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap *h) {
 #if defined(_WIN32) && !defined(_MSC_VER)
   D3D12_CPU_DESCRIPTOR_HANDLE r;
@@ -99,7 +87,6 @@ int main() {
   ID3D12Fence *fence = nullptr;
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
 
-  // Render target
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;

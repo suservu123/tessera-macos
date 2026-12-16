@@ -1,5 +1,3 @@
-// M4 late vertex stages (D3D12MTL_LATE_VERTEX): a slow compute shader writes a full-screen
-// triangle's positions; a later render pass reads them in its vertex shader and draws green.
 RWStructuredBuffer<float4> pos_out : register(u0);
 StructuredBuffer<float4> pos_in : register(t0);
 cbuffer C : register(b0) { uint iterations; uint last; };
@@ -7,7 +5,7 @@ cbuffer C : register(b0) { uint iterations; uint last; };
 [numthreads(64, 1, 1)] void cs_main(uint id : SV_DispatchThreadID) {
   float x = id * 1e-6f;
   for (uint i = 0; i < iterations; i++) x = frac(x * 1.0001f + 0.37f);
-  if (id >= last - 2 && id <= last) { // the last threads: written when the whole dispatch is nearly done
+  if (id >= last - 2 && id <= last) {
     id = last - id;
     float2 uv = float2((id << 1) & 2, id & 2);
     pos_out[id] = float4(uv * float2(2, -2) + float2(-1, 1), x * 1e-9f, 1);

@@ -1,4 +1,3 @@
-// M3 formats test, part 7: typed texture UAV stores (UE's post-processing compute passes).
 RWTexture2D<float4> o : register(u0);
 
 [numthreads(8, 8, 1)]

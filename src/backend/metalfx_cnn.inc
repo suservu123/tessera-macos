@@ -1,30 +1,24 @@
-// d3d12mtl: DXM-SR, the pass after MetalFX's temporal upscale.
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// v4 (dxm_clean_sr_v4): gated detail gain on mid-contrast texture + VSM stipple denoise + hard halo clamp, in mu-law
-// luma v = log2(150 * Y + 1) * 0.0813755. v5 (dxm_clean_sr_v5, default): v4 plus a learned sep8 luma CNN residual.
-
 namespace {
 
 struct DxmCnnParams {
-  float strength; // v5 residual strength (D3D12MTL_MFX_NN, default 1)
-  float crisp;    // gated detail gain on mid-contrast texture (D3D12MTL_MFX_CRISP, default 0.5)
-  uint32_t pad[2]; // pad[0]: colour encoding (0 linear, 1 sRGB, 2 ST.2084 PQ); pad[1]: 1 = high-upscale (>=2x) stipple boost
+  float strength;
+  float crisp;
+  uint32_t pad[2];
 };
 static_assert(sizeof(DxmCnnParams) == 16, "DxmCnnParams ABI");
 
 struct DxmSrV2Params {
-  float strength;        // neural dv_detail scale (default 1.0)
-  float temporal_weight; // max temporal accumulation blend (default 0.65)
-  float denoise_weight;  // context-guided spatial denoise scale (default 1.0)
-  float chroma_weight;   // YCoCg temporal chroma stabilization scale (default 0.85)
-  float mv_scale_x;      // motion vector -> normalized UV delta X
-  float mv_scale_y;      // motion vector -> normalized UV delta Y
-  float scale_norm;      // clamp((scale_ratio - 1.0) / 2.0, 0, 1): 0=DLAA, 0.25=Q, 0.36=Bal, 0.5=P, 1.0=UP
-  uint32_t mv_dim;       // DRS active motion/reactive dims: (mv_w & 0xFFFF) | (mv_h << 16), 0 = full texture
-  uint32_t color_enc;    // 0 linear, 1 sRGB, 2 PQ10
-  uint32_t flags;        // bit0:Hist, bit1:Motion, bit2:DeepReuse, bit3:SpecGuard, bit4:Reactive, bit5:CtxReused
-  float hist_exp_ratio;  // cur_pre_exposure / prev_pre_exposure clamped [0.125, 8.0]
+  float strength;
+  float temporal_weight;
+  float denoise_weight;
+  float chroma_weight;
+  float mv_scale_x;
+  float mv_scale_y;
+  float scale_norm;
+  uint32_t mv_dim;
+  uint32_t color_enc;
+  uint32_t flags;
+  float hist_exp_ratio;
   uint32_t pad1;
 };
 static_assert(sizeof(DxmSrV2Params) == 48, "DxmSrV2Params ABI");
@@ -44,11 +38,8 @@ static constexpr uint32_t kDxmSrV2FlagSpecGuard    = 1u << 3;
 static constexpr uint32_t kDxmSrV2FlagHasReactive  = 1u << 4;
 static constexpr uint32_t kDxmSrV2FlagCtxReused    = 1u << 5;
 
-// DXM-SR v5 luma CNN (sep8: 3x3 1->8, 2x [dw3x3 + pw 8x8], 1x1 8->1), DxmV5W layout, fp16 bits.
-// Trained with MLX on E33 MetalFX-vs-native pairs with render noise (tools/sr/train5.py); regenerate with
-// tools/sr/gen_v5_weights.py.
 #include "metalfx_v5_weights.inc"
-// DXM-SR Next weights (MS2L-C8 0.65 ms + V2 TNR Context & Temporal Refiner ~0.895 ms).
+
 #include "metalfx_next_weights.inc"
 
 NSString *const kDxmFastCnnSource = @R"(
@@ -1330,7 +1321,6 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   id<MTLTexture> t_mfx2 = [d->mtl newTextureWithDescriptor:td];
   id<MTLTexture> t_cnn  = [d->mtl newTextureWithDescriptor:td];
 
-  // Compact 4 B/px RG11B10Float ping-pong history (RGB linear HDR [0..65024], halves history VRAM & bandwidth).
   MTLTextureDescriptor *htd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG11B10Float
                                                                                  width:w
                                                                                 height:h
@@ -1385,4 +1375,4 @@ DxmCnnState *dxm_cnn_for(Device *d, Queue *q, MTLPixelFormat fmt, NSUInteger w, 
   return st;
 }
 
-} // namespace
+}

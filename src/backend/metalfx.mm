@@ -1,7 +1,6 @@
-// d3d12mtl Metal 4 backend — MetalFX upscaling, DXM-SR CNN/Next, temporal denoiser, and FXAA.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #include "backend.hpp"
 #include "dxmfsr.hpp"
+#include "metalfx_async.hpp"
 #import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 
@@ -27,7 +26,7 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
   const int sr_next = (int)live_value("D3D12MTL_MFX_NEXT", 3.0);
   const bool use_ms2l = nn > 0.0f && sr_next >= 1 && cnn->pso_ms2l && cnn->weights_ms2l;
   const bool v5 = !use_ms2l && nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
-  // parameters: a ring of slots in one shared buffer (presents in flight stay far below its size)
+
   static std::mutex &lock = *new std::mutex;
   static id<MTLBuffer> buf;
   static uint32_t slot = 0;
@@ -66,7 +65,6 @@ bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
   return true;
 }
 
-// -dxm-aa (D3D12MTL_AA, live): FXAA on the game's image (in -> out, same size and format), before MetalFX's spatial scaler.
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
   const double amount = live_value("D3D12MTL_AA", 0.0);
   if (amount <= 0.0) return false;
@@ -86,7 +84,7 @@ bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
       d->commit_residency();
     }
     DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
-    pp->strength = (float)std::min(amount, 1.0); // sub-pixel amount (1 = FXAA's 0.75 x 1.33 quality default)
+    pp->strength = (float)std::min(amount, 1.0);
     pp->crisp = 0;
     pp->pad[0] = in.pixelFormat == MTLPixelFormatRGBA16Float ? 1u : 0u;
     pp->pad[1] = 0;
@@ -107,13 +105,10 @@ bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 
 static bool use_m3_mfx_bridge(Device *d) {
   if (const char *e = getenv("D3D12MTL_MFX_M3_BRIDGE")) return e[0] != '0';
-  // On Apple9 (M3, !Apple10), Metal 4's MTL4FXTemporalScaler submits Neural Engine work
-  // synchronously inside preCommit; bridging classic MTLFXTemporalScaler via MTLSharedEvent avoids the stall.
+
   return d && d->apple_family == 9;
 }
 
-// MetalFX temporal upscale (used by our NGX/DLSS replacement, src/ngx_metalfx). MetalFX encodes its
-// own encoders; a fence orders them after everything before and the queue barrier of the next encoder orders what follows.
 MetalfxReplayResult metalfx_encode_upscale(
     Device *d, Queue *q, id<MTL4CommandBuffer> __strong *io_cb, const d3dmtl_cmd_metalfx_upscale *c,
     uint64_t (^alloc_upload)(uint64_t bytes, uint64_t align, void **cpu_out),
@@ -144,11 +139,10 @@ MetalfxReplayResult metalfx_encode_upscale(
   const NSUInteger out_off_y = has_off ? std::min<NSUInteger>(c->out_off_y, output.height > 1 ? output.height - 1 : 0) : 0;
   const bool exposure_ok = exposure && exposure.pixelFormat == MTLPixelFormatR16Float;
   if (!exposure_ok) exposure = nil;
-  // MetalFX auto exposure (D3D12MTL_MFX_AE=1, live) blacks out whole frames now and then: E33's paused parry
-  // tutorial, ~1 frame in 3. Off by default: exposure 1 without a texture.
+
   const bool auto_exposure = live_value("D3D12MTL_MFX_AE", 0.0) > 0.0 &&
                              ((c->flags & D3DMTL_MFX_AUTO_EXPOSURE) || !exposure_ok);
-  // Scalers are kept per configuration (formats, sizes).
+
   struct Key {
     MTLPixelFormat cf, df, mf, rf, of;
     NSUInteger iw, ih, ow, oh;
@@ -156,24 +150,35 @@ MetalfxReplayResult metalfx_encode_upscale(
     bool operator==(const Key &o) const { return !memcmp(this, &o, sizeof(*this)); }
   } key;
   memset(&key, 0, sizeof(key));
-  // Clamp scaler dimensions to the active viewport and texture bounds:
-  // - Lies of P may pass c->out_h=1120 for a 1728x1117 output texture (output.height wins).
-  // - Stellar Blade passes c->out_h=1117 and a 1728x1117 dilated motion texture with a 1728x1120
-  //   pooled output texture; sizing the scaler to 1120 violates MetalFX's outputResolutionMotionVectors
-  //   contract (motion.height < outputHeight) and stretches Y.
-  const bool disp_mv = (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0;
+
+  const NSUInteger color_avail_w = color.width - color_off_x;
+  const NSUInteger color_avail_h = color.height - color_off_y;
+  const NSUInteger depth_avail_w = depth.width - depth_off_x;
+  const NSUInteger depth_avail_h = depth.height - depth_off_y;
+  const NSUInteger mv_avail_w = motion.width - mv_off_x;
+  const NSUInteger mv_avail_h = motion.height - mv_off_y;
   const NSUInteger out_avail_w = output.width - out_off_x;
   const NSUInteger out_avail_h = output.height - out_off_y;
   NSUInteger out_w = (c->out_w && c->out_w < out_avail_w) ? c->out_w : out_avail_w;
   NSUInteger out_h = (c->out_h && c->out_h < out_avail_h) ? c->out_h : out_avail_h;
-  if (disp_mv) {
-    out_w = std::min<NSUInteger>(out_w, motion.width - mv_off_x);
-    out_h = std::min<NSUInteger>(out_h, motion.height - mv_off_y);
+  const NSUInteger req_in_w = c->render_w ? std::min<NSUInteger>(c->render_w, color_avail_w) : color_avail_w;
+  const NSUInteger req_in_h = c->render_h ? std::min<NSUInteger>(c->render_h, color_avail_h) : color_avail_h;
+  bool disp_mv = (c->flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0;
+  if (!disp_mv && mv_avail_w >= out_w && mv_avail_h >= out_h &&
+      (mv_avail_w > req_in_w || mv_avail_h > req_in_h) && (out_w > req_in_w || out_h > req_in_h)) {
+    disp_mv = true;
+  } else if (disp_mv && (mv_avail_w < out_w || mv_avail_h < out_h) &&
+             mv_avail_w >= req_in_w && mv_avail_h >= req_in_h) {
+    disp_mv = false;
   }
-  const NSUInteger max_in_w = std::min<NSUInteger>({color.width - color_off_x, depth.width - depth_off_x, out_w,
-                                                    disp_mv ? (color.width - color_off_x) : (motion.width - mv_off_x)});
-  const NSUInteger max_in_h = std::min<NSUInteger>({color.height - color_off_y, depth.height - depth_off_y, out_h,
-                                                    disp_mv ? (color.height - color_off_y) : (motion.height - mv_off_y)});
+  if (disp_mv) {
+    out_w = std::min<NSUInteger>(out_w, mv_avail_w);
+    out_h = std::min<NSUInteger>(out_h, mv_avail_h);
+  }
+  const NSUInteger max_in_w = std::min<NSUInteger>({color_avail_w, depth_avail_w, out_w,
+                                                    disp_mv ? color_avail_w : mv_avail_w});
+  const NSUInteger max_in_h = std::min<NSUInteger>({color_avail_h, depth_avail_h, out_h,
+                                                    disp_mv ? color_avail_h : mv_avail_h});
   if (!max_in_w || !max_in_h || !out_w || !out_h) return {};
   key = {color.pixelFormat, depth.pixelFormat, motion.pixelFormat,
          reactive ? reactive.pixelFormat : MTLPixelFormatInvalid, output.pixelFormat,
@@ -184,20 +189,12 @@ MetalfxReplayResult metalfx_encode_upscale(
   const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : max_in_h, max_in_h);
   const float scale_ratio = (float)out_w / (float)std::max<NSUInteger>(1, in_w);
 
-  // DXM-SR paths. D3D12MTL_MFX_SR (live, default 1; 0 off). D3D12MTL_MFX_NN (live, default 1; 0 = v4).
-  // D3D12MTL_MFX_NEXT (live, default 3):
-  //   3 = MetalFX + V4.2 TNR + Auto Bayer De-dither (default; every-frame ctx, optional D3D12MTL_SR_V2_DR=1)
-  //   2 = MetalFX + V4.2 TNR Exact every-frame
-  //   1 = MetalFX + MS2L-C8 single-pass
-  //   0 = MetalFX + legacy v5 (or v4 when D3D12MTL_MFX_NN=0)
-  // At 1:1 native DLAA (in == out), MetalFX Temporal AA already renders at native resolution; skip the
-  // redundant neural super-resolution pass unless D3D12MTL_MFX_DLAA_SR=1.
   const bool is_native_dlaa = (in_w == out_w && in_h == out_h);
   const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0 &&
                      (!is_native_dlaa || live_value("D3D12MTL_MFX_DLAA_SR", 0.0) > 0.0);
   float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
   float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-  if (scale_ratio < 1.45f) { // smooth ramp from 0.35 on 1.0x DLAA up to 1.0 at >= 1.45x Quality
+  if (scale_ratio < 1.45f) {
     const float gain = 0.35f + 0.65f * std::clamp((scale_ratio - 1.0f) / 0.45f, 0.0f, 1.0f);
     sr_crisp *= gain;
     sr_nn *= gain;
@@ -208,11 +205,9 @@ MetalfxReplayResult metalfx_encode_upscale(
                          ? dxm_cnn_for(d, q, output.pixelFormat, out_w, out_h, &cnn_sc, &cnn_args)
                          : nullptr;
 
-  // Never destroyed: game threads may still present while the process exits.
   static std::mutex &lock = *new std::mutex;
-  static auto &scalers = *new std::vector<std::pair<Key, id<MTL4FXTemporalScaler>>>;
   static auto &m3_scalers = *new std::vector<std::pair<Key, id<MTLFXTemporalScaler>>>;
-  // Ring of 4 fences so 3+ in-flight frames never clobber an active MetalFX/SR fence on the GPU.
+
   static id<MTLFence> fences[4];
   static uint32_t fence_slot = 0;
   static id<MTLFence> pre_fences[4];
@@ -324,7 +319,7 @@ MetalfxReplayResult metalfx_encode_upscale(
       td.reactiveMaskTextureFormat = key.rf;
     }
     if (@available(macOS 27.0, *)) {
-      td.outputResolutionMotionVectorsEnabled = key.dmv;   // DLSS from Unreal: dilated, output-size vectors
+      td.outputResolutionMotionVectorsEnabled = key.dmv;
       td.jitteredMotionVectorsEnabled = key.jmv;
     }
     return td;
@@ -440,48 +435,43 @@ MetalfxReplayResult metalfx_encode_upscale(
   }
 
   if (!used_m3_bridge && !used_dxmfsr) {
-    id<MTL4FXTemporalScaler> sc = nil;
+    MfxAsyncKey akey{(uint64_t)key.cf, (uint64_t)key.df, (uint64_t)key.mf, (uint64_t)key.rf, (uint64_t)key.of,
+                     (uint64_t)key.iw, (uint64_t)key.ih, (uint64_t)key.ow, (uint64_t)key.oh,
+                     key.ae, key.dmv, key.jmv};
+    MfxAcquireResult acq = metalfx_acquire_async_or_spatial(d, akey, ^MTLFXTemporalScalerDescriptor *(bool allow_reactive) {
+      MTLFXTemporalScalerDescriptor *td = make_scaler_desc();
+      if (!allow_reactive) td.reactiveMaskTextureEnabled = NO;
+      return td;
+    });
     {
       std::lock_guard<std::mutex> g(lock);
-      for (auto &e : scalers)
-        if (e.first == key) sc = e.second;
-      if (!sc) {
-        MTLFXTemporalScalerDescriptor *td = make_scaler_desc();
-        sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
-        if (!sc && key.rf != MTLPixelFormatInvalid) {
-          td.reactiveMaskTextureEnabled = NO;
-          reactive = nil;
-          key.rf = MTLPixelFormatInvalid;
-          sc = [td newTemporalScalerWithDevice:d->mtl compiler:d->compiler];
-        }
-        BERR("MetalFX: temporal scaler %lux%lu -> %lux%lu, formats colour %lu depth %lu motion %lu reactive %lu output %lu, auto exposure %d, "
-             "motion texture %lux%lu, output-size motion %d, jittered motion %d: %s",
-             (unsigned long)key.iw, (unsigned long)key.ih, (unsigned long)key.ow, (unsigned long)key.oh, (unsigned long)key.cf,
-             (unsigned long)key.df, (unsigned long)key.mf, (unsigned long)key.rf, (unsigned long)key.of, key.ae, (unsigned long)motion.width,
-             (unsigned long)motion.height, key.dmv, key.jmv, sc ? "ok" : "FAILED");
-        if (!sc) return res;
-        auto missing = [](id<MTLTexture> t, MTLTextureUsage want) { return (t.usage & want) != want; };
-        if (missing(color, sc.colorTextureUsage) || missing(depth, sc.depthTextureUsage) || missing(motion, sc.motionTextureUsage) ||
-            missing(output, sc.outputTextureUsage))
-          BERR("MetalFX: texture usage missing (colour %#lx/%#lx depth %#lx/%#lx motion %#lx/%#lx output %#lx/%#lx)",
-               (unsigned long)color.usage, (unsigned long)sc.colorTextureUsage, (unsigned long)depth.usage,
-               (unsigned long)sc.depthTextureUsage, (unsigned long)motion.usage, (unsigned long)sc.motionTextureUsage,
-               (unsigned long)output.usage, (unsigned long)sc.outputTextureUsage);
-        // Window size changes (alt-tab, fullscreen, DLSS preset switch) make new scalers; keep only 2.
-        if (scalers.size() >= 2) scalers.erase(scalers.begin());
-        scalers.push_back({key, sc});
-      }
       if (!cur_fence_signaled) {
         for (int fi = 0; fi < 4; fi++)
           if (!fences[fi]) fences[fi] = [d->mtl newFence];
         cur_fence = fences[fence_slot++ & 3u];
       }
     }
-
-    configure_scaler_common(sc, mfx_dst, mfx_dst_ox, mfx_dst_oy);
-    sc.fence = cur_fence;
-    if (!cur_fence_signaled) signal_fence(cur_fence);
-    [sc encodeToCommandBuffer:cb];
+    if (acq.temporal) {
+      if (acq.reactive_dropped) {
+        reactive = nil;
+        key.rf = MTLPixelFormatInvalid;
+      }
+      configure_scaler_common(acq.temporal, mfx_dst, mfx_dst_ox, mfx_dst_oy);
+      if (acq.first_temporal_frame) acq.temporal.reset = YES;
+      acq.temporal.fence = cur_fence;
+      if (!cur_fence_signaled) signal_fence(cur_fence);
+      [acq.temporal encodeToCommandBuffer:cb];
+    } else if (acq.spatial_fallback) {
+      acq.spatial_fallback.colorTexture = mfx_color;
+      acq.spatial_fallback.outputTexture = mfx_dst;
+      acq.spatial_fallback.inputContentWidth = in_w;
+      acq.spatial_fallback.inputContentHeight = in_h;
+      acq.spatial_fallback.fence = cur_fence;
+      if (!cur_fence_signaled) signal_fence(cur_fence);
+      [acq.spatial_fallback encodeToCommandBuffer:cb];
+    } else {
+      return res;
+    }
   }
   if (fg_capture_enabled())
     fg_capture_record_upscale(d, q, cb, c, depth, motion, in_w, in_h, out_w, out_h);
@@ -592,7 +582,7 @@ MetalfxReplayResult metalfx_encode_upscale(
       cnn_sc->mfx_slot++;
       if (mark_ts) mark_ts(run_ctx ? "DXM-SR-v2-TNR" : "DXM-SR-v2-DeepReuse");
     } else {
-      // Invalidate V2 temporal history if user switches live between modes.
+
       cnn_sc->v2_has_hist = false;
       cnn_sc->v2_has_ctx = false;
 
@@ -600,8 +590,8 @@ MetalfxReplayResult metalfx_encode_upscale(
       uint64_t p_va = alloc_upload(sizeof(DxmCnnParams), 16, (void **)&pp);
       pp->strength = sr_nn;
       pp->crisp = sr_crisp;
-      pp->pad[0] = 0u; // linear pre-tonemap HDR scene colour
-      pp->pad[1] = scale_ratio >= 1.95f ? 1u : 0u; // extra shadow-stipple suppression at Performance / UltraPerf
+      pp->pad[0] = 0u;
+      pp->pad[1] = scale_ratio >= 1.95f ? 1u : 0u;
 
       const bool direct_write = (out_off_x == 0 && out_off_y == 0) && (output.usage & MTLTextureUsageShaderWrite) != 0;
       id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
@@ -634,7 +624,6 @@ MetalfxReplayResult metalfx_encode_upscale(
   return res;
 }
 
-// DLSS ray reconstruction: MetalFX's temporal denoised scaler.
 bool metalfx_encode_denoise(
     Device *d, Queue *q, id<MTL4CommandBuffer> cb, const d3dmtl_cmd_metalfx_denoise *c,
     void (^signal_fence)(id<MTLFence> fence)) {
@@ -648,7 +637,7 @@ bool metalfx_encode_denoise(
                    spec_hit = tex(c->specular_hit_distance), strength_mask = tex(c->denoise_strength_mask),
                    trans_overlay = tex(c->transparency_overlay);
     if (!color || !depth || !motion || !diffuse || !specular || !normal || !rough || !output) return false;
-    // MUL-08: validate depth/motion bounds match color dimensions before creating MetalFX denoiser.
+
     if (depth.width < color.width || depth.height < color.height ||
         motion.width < color.width || motion.height < color.height ||
         diffuse.width < color.width || diffuse.height < color.height ||
@@ -734,7 +723,7 @@ bool metalfx_encode_denoise(
         d->denoisers.push_back({key, sc});
       }
     }
-    // GAP-D-05 / G8: 4-fence ring for DLSS Ray Reconstruction so back-to-back in-flight frames never alias one MTLFence.
+
     id<MTLFence> fence = nil;
     {
       std::lock_guard<std::mutex> g(d->denoise_lock);
@@ -775,4 +764,4 @@ bool metalfx_encode_denoise(
   return false;
 }
 
-} // namespace d3d12mtl::backend
+}

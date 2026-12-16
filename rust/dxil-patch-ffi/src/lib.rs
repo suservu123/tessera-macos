@@ -1,6 +1,3 @@
-//! Unified C-ABI static library bridging `dxil-patch-rs` (`#![forbid(unsafe_code)]`) and
-//! `dxil-ir-passes` (`#![forbid(unsafe_code)]`) into `d3d12.so` and `libd3d12mtl.dylib`.
-
 use std::ffi::{c_char, c_int, c_void};
 use std::mem::ManuallyDrop;
 
@@ -30,7 +27,7 @@ fn slice_from_raw<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if ptr.is_null() || len == 0 || len > isize::MAX as usize {
         &[]
     } else {
-        // SAFETY: caller guarantees `[ptr .. ptr + len]` is valid for the duration of the FFI call.
+
         unsafe { std::slice::from_raw_parts(ptr, len) }
     }
 }
@@ -57,13 +54,9 @@ fn call_seam_rewrite(
     (n2, Some(exact))
 }
 
-/// Frees a buffer previously populated by one of the `dxil_rs_rewrite_*` functions.
-///
-/// # Safety
-/// `buf` must be null or point to a `DxilRsBuf` returned by this library and not yet freed.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_buf_free(buf: *mut DxilRsBuf) {
-    // SAFETY: checked for null; reconstructs the Vec allocated by `set_from_vec` and clears fields.
+
     unsafe {
         let Some(b) = buf.as_mut() else {
             return;
@@ -95,8 +88,6 @@ pub extern "C" fn dxil_rs_uses_typed_buffers(code: *const c_void, size: usize) -
     dxil_patch_rs::port::dxil_seam_uses_typed_buffers(slice_from_raw(code.cast::<u8>(), size)) != 0
 }
 
-/// # Safety
-/// `out_ir` must be null or a valid writable `DxilRsBuf` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_cull(
     ir: *const c_char,
@@ -122,8 +113,6 @@ pub unsafe extern "C" fn dxil_rs_rewrite_cull(
     }
 }
 
-/// # Safety
-/// `out_ir` must be null or a valid writable `DxilRsBuf` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_const_div(
     ir: *const c_char,
@@ -143,8 +132,6 @@ pub unsafe extern "C" fn dxil_rs_rewrite_const_div(
     n
 }
 
-/// # Safety
-/// `out_ir` must be null or a valid writable `DxilRsBuf` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_ps_returns(
     ir: *const c_char,
@@ -167,8 +154,6 @@ pub unsafe extern "C" fn dxil_rs_rewrite_ps_returns(
     n
 }
 
-/// # Safety
-/// `out_ir` must be null or a valid writable `DxilRsBuf` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_vsm_earlyz(
     ir: *const c_char,
@@ -191,8 +176,6 @@ pub unsafe extern "C" fn dxil_rs_rewrite_vsm_earlyz(
     n
 }
 
-/// # Safety
-/// `out_ir` and `out_err` must each be null or a valid writable `DxilRsBuf` pointer.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_typed(
     ir: *const c_char,
@@ -228,8 +211,6 @@ pub unsafe extern "C" fn dxil_rs_rewrite_typed(
     }
 }
 
-/// # Safety
-/// `ops8` must be null or point to 8 `uint32_t` elements; `out_ir` and `out_err` must be null or valid.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dxil_rs_rewrite_logic(
     ir: *const c_char,

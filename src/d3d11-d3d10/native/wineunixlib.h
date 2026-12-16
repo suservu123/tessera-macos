@@ -10,4 +10,4 @@ extern const THUNKCALLBACK __wine_unix_call_funcs[];
 
 #define WINE_UNIX_CALL(code, args) __wine_unix_call_funcs[code]((args))
 
-#endif /* __WINE_WINE_UNIXLIB_H */
+#endif

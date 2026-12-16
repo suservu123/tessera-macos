@@ -1,5 +1,3 @@
-// M3 formats test, part 8: wave intrinsics as UE5's TSR uses them (WaveSize 32, a 32-thread group,
-// lanes exchanging values with WaveReadLaneAt).
 RWStructuredBuffer<uint4> o : register(u0);
 
 [WaveSize(32)]

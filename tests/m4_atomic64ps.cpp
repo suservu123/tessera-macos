@@ -1,7 +1,3 @@
-// M4 64-bit atomic max from a pixel shader (Nanite's hardware rasteriser), emulated on M1
-// (D3D12MTL_ATOMIC64=1 D3D12MTL_ATOMIC64_EMU=1): the depth (high word) must be exact. 64
-// instances of a triangle cover a 16x8 target (no render targets), each pixel of each instance
-// does InterlockedMax with (depth << 32 | instance + 1); depths tie often. 20 runs.
 #include "test_common.hpp"
 #include "atomic64ps_ps66.h"
 #include "atomic64ps_vs.h"

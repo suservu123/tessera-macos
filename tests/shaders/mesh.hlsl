@@ -1,14 +1,12 @@
-// M2 3D test: vertex buffers through an input layout, a constant buffer with a transform,
-// indexed draws, depth testing, alpha blending.
 cbuffer Frame : register(b0) {
   float4x4 mvp;
-  float4 tint; // multiplied into the vertex colour (alpha used for blending)
+  float4 tint;
 };
 
 struct VSIn {
   float3 pos : POSITION;
   float4 col : COLOR0;
-  float2 offset : TEXCOORD3; // second vertex buffer (per instance)
+  float2 offset : TEXCOORD3;
 };
 
 struct VSOut {

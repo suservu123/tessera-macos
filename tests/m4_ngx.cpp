@@ -1,12 +1,3 @@
-// M4 DLSS -> MetalFX (x86-64 Windows build only): our NGX core (src/ngx_metalfx, nvngx.dll next to
-// this program) and the signature filter of our dxgi.dll (src/dxgi/ngx_trust.hpp).
-//  1. WinVerifyTrust looked up with GetProcAddress accepts our nvngx.dll and still rejects another
-//     unsigned file (this program).
-//  2. Capability parameters: DLSS available, through the C accessors, the MSVC-ordered vtable a game
-//     calls, and the old two-byte parameter codes ("#\x01").
-//  3. The optimal-settings callback gives the DLSS render scale (Quality: 2/3).
-//  4. CreateFeature + EvaluateFeature on 64x64 -> 128x128 textures: MetalFX writes the output (a flat
-//     colour comes out as that colour), with output-resolution motion vectors as Unreal sends them.
 #include "test_common.hpp"
 
 #include <dxgi1_6.h>
@@ -34,8 +25,6 @@ typedef NgxResult(__cdecl *PFN_GetUI)(void *, const char *, unsigned *);
 typedef NgxResult(__cdecl *PFN_GetPtr)(void *, const char *, void **);
 typedef NgxResult(__cdecl *PFN_Callback)(void *);
 
-// The game's view of NVSDK_NGX_Parameter: MSVC reverses each overload group, so Get(int*) is slot 11
-// (Get: void*, D3D12, D3D11, int, uint, double, float, ull = slots 8..15).
 typedef NgxResult (*PFN_VGetI)(void *self, const char *, int *);
 static NgxResult vtable_get_i(void *params, const char *name, int *out) {
   void **vtbl = *(void ***)params;
@@ -43,8 +32,8 @@ static NgxResult vtable_get_i(void *params, const char *name, int *out) {
 }
 
 int main() {
-  SetEnvironmentVariableA("D3D12MTL_NGX_SIGNED_FILE", "test"); // the signature filter is on only when the Steam tool put our core in
-  // 1. The signature filter (dxgi.dll installs it when the program loads it or makes a factory).
+  SetEnvironmentVariableA("D3D12MTL_NGX_SIGNED_FILE", "test");
+
   IDXGIFactory1 *factory = nullptr;
   HR(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory));
   wchar_t self[MAX_PATH], dir[MAX_PATH], ngx_path[MAX_PATH];
@@ -55,7 +44,7 @@ int main() {
   auto wvt = (LONG(WINAPI *)(HWND, GUID *, LPVOID))(void *)GetProcAddress(LoadLibraryW(L"wintrust.dll"), "WinVerifyTrust");
   CHECK(wvt != nullptr, "WinVerifyTrust found");
   if (wvt) {
-    GUID action = {0xaac56b, 0xcd44, 0x11d0, {0x8c, 0xc2, 0x0, 0xc0, 0x4f, 0xc2, 0x95, 0xee}}; // WINTRUST_ACTION_GENERIC_VERIFY_V2
+    GUID action = {0xaac56b, 0xcd44, 0x11d0, {0x8c, 0xc2, 0x0, 0xc0, 0x4f, 0xc2, 0x95, 0xee}};
     auto verify = [&](const wchar_t *path) {
       WINTRUST_FILE_INFO fi = {sizeof(fi), path, nullptr, nullptr};
       WINTRUST_DATA wd = {};
@@ -75,7 +64,6 @@ int main() {
     CHECK(other != 0, "another unsigned file still fails it (%#lx)", (unsigned long)other);
   }
 
-  // 2. The NGX core.
   HMODULE ngx = LoadLibraryW(ngx_path);
   CHECK(ngx != nullptr, "nvngx.dll loads");
   if (!ngx) return finish("m4_ngx");
@@ -119,7 +107,6 @@ int main() {
   vtable_get_i(caps, "SuperSampling.NeedsUpdatedDriver", &needs_driver);
   CHECK(needs_driver == 0, "no driver update needed (%d)", needs_driver);
 
-  // 3. Optimal settings: 1728x1117 at Quality (2) -> 1152x745.
   void *cb = nullptr;
   Parameter_GetVoidPointer(caps, "DLSSOptimalSettingsCallback", &cb);
   CHECK(cb != nullptr, "optimal settings callback");
@@ -134,7 +121,6 @@ int main() {
     CHECK(w == 1152 && h == 745, "Quality render size %ux%u (1152x745)", w, h);
   }
 
-  // 4. A feature, evaluated on real textures.
   const UINT IW = 64, IH = 64, OW = 128, OH = 128;
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   auto tex = [&](UINT w, UINT h, DXGI_FORMAT f, D3D12_RESOURCE_FLAGS flags, D3D12_RESOURCE_STATES st) -> ID3D12Resource * {
@@ -166,7 +152,7 @@ int main() {
   Parameter_SetUI(params, "OutWidth", OW);
   Parameter_SetUI(params, "OutHeight", OH);
   Parameter_SetI(params, "PerfQualityValue", 0);
-  Parameter_SetI(params, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 3) | (1 << 6)); // HDR, inverted depth, auto exposure
+  Parameter_SetI(params, "DLSS.Feature.Create.Flags", (1 << 0) | (1 << 3) | (1 << 6));
   NgxHandle *h = nullptr;
   g.begin();
   CHECK(D3D12_CreateFeature(g.list, 1, params, &h) == kNgxOk && h, "create DLSS feature");
@@ -212,7 +198,7 @@ int main() {
   if (h) {
     uint16_t *m = nullptr;
     HR(readback->Map(0, nullptr, (void **)&m));
-    // Centre pixel, half floats.
+
     const uint16_t *px = (const uint16_t *)((const uint8_t *)m + (OH / 2) * fp.Footprint.RowPitch) + (OW / 2) * 4;
     for (int c = 0; c < 4; c++) {
       uint16_t v = px[c];
@@ -226,8 +212,6 @@ int main() {
     CHECK(D3D12_ReleaseFeature(h) == kNgxOk, "release");
   }
 
-  // 5. DLSS-G 3x multi-frame generation (feature 11): index 1 has OutputReal, index 2 has OutputReal = nullptr
-  //    (Streamline's 3x sequence in Expedition 33), plus pixel-space MvecScale (1.0, 1.0).
   void *fg_params = nullptr;
   NgxHandle *fgh = nullptr;
   CHECK(D3D12_AllocateParameters(&fg_params) == kNgxOk && fg_params, "FG parameters");
@@ -261,8 +245,6 @@ int main() {
     D3D12_DestroyParameters(fg_params);
   }
 
-  // 6. RG11B10Float HDR specular puddle with +Inf (Cyberpunk 2077 wet-alley SSR reflections + reactive mask):
-  //    neither MetalFX nor DXM-SR v5 may turn the +Inf puddle core black (0*Inf = NaN -> 0) or produce Inf/NaN rings.
   {
     ID3D12Resource *c11 = tex(IW, IH, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
     ID3D12Resource *o11 = tex(OW, OH, DXGI_FORMAT_R11G11B10_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -286,8 +268,8 @@ int main() {
       uint8_t *rrow = rmm + y * rfp.Footprint.RowPitch;
       for (UINT x = 0; x < IW; x++) {
         bool puddle = (x >= 26 && x < 38 && y >= 26 && y < 38);
-        row[x] = puddle ? 0xF83E07C0u : 0x781E03C0u; // +Inf puddle core surrounded by 1.0f linear stone
-        rrow[x] = puddle ? 0xFFu : 0x10u;            // high current-color bias on reflective puddle
+        row[x] = puddle ? 0xF83E07C0u : 0x781E03C0u;
+        rrow[x] = puddle ? 0xFFu : 0x10u;
       }
     }
     up_c->Unmap(0, nullptr);
@@ -377,7 +359,6 @@ int main() {
     rb_o->Release(); up_r->Release(); up_c->Release(); rm->Release(); o11->Release(); c11->Release();
   }
 
-  // 7. DLSS Ray Reconstruction (feature 13) -> MetalFX temporal denoised scaler
   {
     int rr_avail = 0;
     Parameter_GetI(caps, "SuperSamplingDenoising.Available", &rr_avail);
@@ -414,9 +395,8 @@ int main() {
     rr_mv->Release(); rr_out->Release(); rgh->Release(); norm->Release(); spec->Release(); diff->Release();
   }
 
-  // 8. Quality / Balanced / DLAA presets (PerfQualityValue = 2, 1, 5) -> DLSS 4 ViT + 512 KB LUT tier
   {
-    const int kQuals[3] = {2 /* Quality */, 1 /* Balanced */, 5 /* DLAA */};
+    const int kQuals[3] = {2  , 1  , 5  };
     const UINT kInW[3]  = {85, 74, 128};
     for (int qi = 0; qi < 3; ++qi) {
       UINT qw = kInW[qi];

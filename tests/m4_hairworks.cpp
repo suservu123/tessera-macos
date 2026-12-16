@@ -1,8 +1,3 @@
-// M4 HairWorks feature test:
-//  1. DXGI_FORMAT_R32G32B32_FLOAT / UINT typed buffer SRV/UAV (aligned + unaligned offsets) + RGBA32F regression check.
-//  2. Combined VS + HS + DS + GS + PS (isoline tessellation + GS ribbon expansion + Buffer<float3> in DS).
-//  3. VS-only Stream Output (D3D12_STREAM_OUTPUT_DESC + SOSetTargets + DrawInstanced with no RTV/DSV/viewport,
-//     startVertex == 0 and startVertex > 0, plus 64-bit BufferFilledSizeLocation writeback).
 #include "test_common.hpp"
 
 #include <cmath>
@@ -40,7 +35,7 @@ static int test_rgb32(Gpu &g) {
   HR(g.dev->CreateComputePipelineState(&cpd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
   constexpr UINT N = 8;
-  // Allocate plenty of room for unaligned first-element offsets + coalesced tid+1 loads.
+
   ID3D12Resource *src_f3_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 32 * 12, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *src_f4_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 32 * 16, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *src_u3_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 32 * 12, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -145,7 +140,7 @@ static int test_rgb32(Gpu &g) {
       UINT fi = f3_first + i;
       float ex = fi * 10.0f + 1.0f, ey = fi * 10.0f + 2.0f, ez = fi * 10.0f + 3.0f;
       if (!near_f(got_f4[i * 4 + 0], ex) || !near_f(got_f4[i * 4 + 1], ey) || !near_f(got_f4[i * 4 + 2], ez)) bad++;
-      // t1 check (either RGB32 -> w=1.0, or RGBA32F -> exact 4 components)
+
       UINT b4i = f4_first + i;
       float bx = f4_as_rgb32 ? (b4i * 10.0f + 1.0f) : (b4i * 100.0f + 1.0f);
       float by = f4_as_rgb32 ? (b4i * 10.0f + 2.0f) : (b4i * 100.0f + 2.0f);
@@ -153,13 +148,13 @@ static int test_rgb32(Gpu &g) {
       float bw = f4_as_rgb32 ? 1.0f : (b4i * 100.0f + 4.0f);
       const float *b = got_f4 + (8 + i) * 4;
       if (!near_f(b[0], bx) || !near_f(b[1], by) || !near_f(b[2], bz) || !near_f(b[3], bw)) bad++;
-      // coalesced second load on t0 (src_f3[tid + 1]) + branchless 1-comp t3 (src_f1[tid])
+
       UINT fi2 = f3_first + i + 1;
       const float *a2 = got_f4 + (16 + i) * 4;
       float es1 = (f1_first + i) * 5.0f + 0.25f;
       if (!near_f(a2[0], fi2 * 10.0f + 1.0f) || !near_f(a2[1], fi2 * 10.0f + 2.0f) ||
           !near_f(a2[2], fi2 * 10.0f + 3.0f) || !near_f(a2[3], es1)) bad++;
-      // coalesced second load on t1 (src_f4[tid + 1])
+
       UINT b4i2 = f4_first + i + 1;
       float b2x = f4_as_rgb32 ? (b4i2 * 10.0f + 1.0f) : (b4i2 * 100.0f + 1.0f);
       float b2y = f4_as_rgb32 ? (b4i2 * 10.0f + 2.0f) : (b4i2 * 100.0f + 2.0f);
@@ -167,11 +162,11 @@ static int test_rgb32(Gpu &g) {
       float b2w = f4_as_rgb32 ? 1.0f : (b4i2 * 100.0f + 4.0f);
       const float *b2 = got_f4 + (24 + i) * 4;
       if (!near_f(b2[0], b2x) || !near_f(b2[1], b2y) || !near_f(b2[2], b2z) || !near_f(b2[3], b2w)) bad++;
-      // t2 uint3 check
+
       UINT ui = u3_first + i;
       uint32_t ux = ui * 10 + 1, uy = ui * 10 + 2, uz = ui * 10 + 3;
       if (got_u4[i * 4 + 0] != ux || got_u4[i * 4 + 1] != uy || got_u4[i * 4 + 2] != uz || got_u4[i * 4 + 3] != ux + uy + uz) bad++;
-      // u0 RWBuffer<float3> check
+
       const float *df = got_f3 + (dst_first + i) * 3;
       if (!near_f(df[0], ex * 2.0f + 0.5f) || !near_f(df[1], ey * 2.0f + 1.5f) || !near_f(df[2], ez * 2.0f + 2.5f)) bad++;
     }
@@ -242,8 +237,7 @@ static int test_tess_gs(Gpu &g) {
   ID3D12DescriptorHeap *sheap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&sh, __uuidof(ID3D12DescriptorHeap), (void **)&sheap));
 
-  // RGB32 offset buffer: shift ribbon up by +0.25 in Y (from y=-0.25 to y=0.0, center row!).
-  float off_data[6] = {99.0f, 99.0f, 99.0f, 0.0f, 0.25f, 0.0f}; // use first=1 (unaligned!)
+  float off_data[6] = {99.0f, 99.0f, 99.0f, 0.0f, 0.25f, 0.0f};
   ID3D12Resource *off_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(off_data), D3D12_RESOURCE_STATE_GENERIC_READ);
   void *m = nullptr;
   HR(off_buf->Map(0, nullptr, &m));
@@ -256,7 +250,6 @@ static int test_tess_gs(Gpu &g) {
   sd.Buffer = {1, 1, 0, D3D12_BUFFER_SRV_FLAG_NONE};
   g.dev->CreateShaderResourceView(off_buf, &sd, cpu_start(sheap));
 
-  // Horizontal 2-point isoline at y = -0.25; +0.25 from RGB32 SRV moves it to y = 0.0; GS expands half_w = 0.25 -> y in [-0.25, +0.25].
   float verts[2][2] = {{-0.8f, -0.25f}, {0.8f, -0.25f}};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);
   HR(vb->Map(0, nullptr, &m));
@@ -308,7 +301,6 @@ static int test_tess_gs(Gpu &g) {
         mid[0], mid[1], mid[2], mid[3], left[1], right[1], top[1], bot[1]);
   rb->Unmap(0, nullptr);
 
-  // Also test 0-byte VS output (EmptyVS) + HS + DS + GS + PS (exact NVIDIA HairWorks pattern).
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd0 = pd;
   pd0.VS = {hairworks_tessgs0_vs, hairworks_tessgs0_vs_len};
   pd0.HS = {hairworks_tessgs0_hs, hairworks_tessgs0_hs_len};
@@ -421,7 +413,7 @@ static int test_stream_out(Gpu &g) {
   auto run_so = [&](ID3D12PipelineState *use_pso, UINT count, UINT start_v, bool xform_gs, const char *label) -> int {
     const float consts[4] = {2.0f, 3.0f, 4.0f, 10.0f};
     g.begin();
-    // Intentionally NO OMSetRenderTargets and NO RSSetViewports (exact HairWorks pattern).
+
     g.list->SetPipelineState(use_pso);
     g.list->SetGraphicsRootSignature(root);
     g.list->SetGraphicsRoot32BitConstants(0, 4, consts, 0);

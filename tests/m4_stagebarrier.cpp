@@ -1,12 +1,3 @@
-// M4 Phase 3 barrier scoping, stage barriers, and compute ClearUAV tests:
-//   1. ClearUAV (2D R32Uint zero & non-zero, 2D RGBA16F non-zero, 3D RGBA16F non-zero, buffer)
-//      followed by UAV barrier and readback.
-//   2. Dispatch -> UAV barrier -> Blit ClearUAV (buffer) WAW safety.
-//   3. Intra-compute Fragment-only barrier skipped while Dispatch->Dispatch & Blit->Dispatch chains stay exact.
-//   4. Independent Render 1 (Red -> RT0) -> (no barrier) -> Compute 1 -> (no barrier) -> Render 2 (Green -> RT0).
-//   5. Dependent Compute (ClearUAV Blue) -> (UAV -> PIXEL_SHADER_RESOURCE, frag_only) -> Render samples Blue.
-//   6. Dependent Render (Red -> RT1) -> (no barrier) -> Compute (indep A) -> (mid-compute RT1->SRV) -> Compute reads RT1.
-//   7. Cross-command-list L0 (Render Red -> RT0) -> L1 (Compute indep, then Render Blue -> RT0) in one submit.
 #include "test_common.hpp"
 #include "fullscreen_ps.h"
 #include "fullscreen_vs.h"
@@ -31,8 +22,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // Root signatures & PSOs
-  // 1) listinc_cs: b0 (2 uints), u0 (src), u1 (dst)
   D3D12_ROOT_PARAMETER crp[3] = {};
   crp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   crp[0].Constants = {0, 0, 2};
@@ -47,7 +36,6 @@ int main() {
   ID3D12PipelineState *cs_inc = nullptr;
   HR(g.dev->CreateComputePipelineState(&cpd, __uuidof(ID3D12PipelineState), (void **)&cs_inc));
 
-  // 2) uavread_cs: t0 (SRV table), u0 (root UAV)
   D3D12_DESCRIPTOR_RANGE srv_rng = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
   D3D12_ROOT_PARAMETER urp[2] = {};
   urp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -60,7 +48,6 @@ int main() {
   ID3D12PipelineState *cs_uavread = nullptr;
   HR(g.dev->CreateComputePipelineState(&cpd, __uuidof(ID3D12PipelineState), (void **)&cs_uavread));
 
-  // 3) fullscreen solid draw: b0 (4 floats)
   D3D12_ROOT_PARAMETER frp = {};
   frp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   frp.Constants = {0, 0, 4};
@@ -80,7 +67,6 @@ int main() {
   ID3D12PipelineState *pso_solid = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&gpd, __uuidof(ID3D12PipelineState), (void **)&pso_solid));
 
-  // 4) texture sample draw: t0 (SRV table) + static point sampler s0
   D3D12_STATIC_SAMPLER_DESC ss = {};
   ss.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
   ss.AddressU = ss.AddressV = ss.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
@@ -96,7 +82,6 @@ int main() {
   ID3D12PipelineState *pso_tex = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&gpd, __uuidof(ID3D12PipelineState), (void **)&pso_tex));
 
-  // Descriptor heaps
   D3D12_DESCRIPTOR_HEAP_DESC rhd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 4};
   ID3D12DescriptorHeap *rtv_heap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&rhd, __uuidof(ID3D12DescriptorHeap), (void **)&rtv_heap));
@@ -113,7 +98,6 @@ int main() {
   auto cpu_at = [&](ID3D12DescriptorHeap *hp, UINT i) { D3D12_CPU_DESCRIPTOR_HANDLE h = cpu_start(hp); h.ptr += (SIZE_T)i * srv_inc; return h; };
   auto gpu_at = [&](ID3D12DescriptorHeap *hp, UINT i) { D3D12_GPU_DESCRIPTOR_HANDLE h = gpu_start(hp); h.ptr += (UINT64)i * srv_inc; return h; };
 
-  // Resources
   D3D12_HEAP_PROPERTIES hp_def = {D3D12_HEAP_TYPE_DEFAULT};
   const UINT W = 64, H = 64;
   auto make_tex2d = [&](DXGI_FORMAT fmt, UINT w, UINT h, D3D12_RESOURCE_FLAGS fl, D3D12_RESOURCE_STATES st) -> ID3D12Resource * {
@@ -135,8 +119,7 @@ int main() {
   g.dev->CreateRenderTargetView(rt0, nullptr, rtv_at(0));
   g.dev->CreateRenderTargetView(rt1, nullptr, rtv_at(1));
 
-  // UAVs (slot 0: tex_u32, slot 1: tex_f16, slot 2: tex_u8, slot 3: tex_3d, slot 4: bufA)
-  const UINT N = 16384; // large enough to stress compute overlap & WAW
+  const UINT N = 16384;
   ID3D12Resource *bufA = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   ID3D12Resource *bufB = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   ID3D12Resource *bufOut = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64 * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -166,7 +149,6 @@ int main() {
   g.dev->CreateUnorderedAccessView(bufA, nullptr, &uvd, cpu_at(cpu_heap, 4));
   g.dev->CreateUnorderedAccessView(bufA, nullptr, &uvd, cpu_at(srv_heap, 4));
 
-  // SRVs: slot 8 = tex_u8, slot 9 = rt1
   D3D12_SHADER_RESOURCE_VIEW_DESC svd = {};
   svd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
   svd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
@@ -179,7 +161,6 @@ int main() {
   D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
   const float red[4] = {1, 0, 0, 1}, green[4] = {0, 1, 0, 1}, blue[4] = {0, 0, 1, 1};
 
-  // ---- Test 1: Compute ClearUAV (R32Uint zero/non-zero, RGBA16F 2D & 3D non-zero) + UAV barrier ----
   {
     g.begin();
     ID3D12DescriptorHeap *heaps[1] = {srv_heap};
@@ -235,7 +216,6 @@ int main() {
     CHECK(bad_u32 == 0 && bad_f16 == 0 && bad_3d == 0, "ClearUAV CS textures: bad u32=%u f16=%u 3d=%u", bad_u32, bad_f16, bad_3d);
   }
 
-  // ---- Test 2 & 3: Intra-compute Fragment-only barrier skipped + Dispatch->Dispatch chain + Dispatch->UAV->Blit ClearUAV WAW ----
   {
     uint32_t *up_p = nullptr;
     HR(up->Map(0, nullptr, (void **)&up_p));
@@ -258,7 +238,7 @@ int main() {
       g.list->SetComputeRootUnorderedAccessView(1, (step & 1 ? bufB : bufA)->GetGPUVirtualAddress());
       g.list->SetComputeRootUnorderedAccessView(2, (step & 1 ? bufA : bufB)->GetGPUVirtualAddress());
       g.list->Dispatch(N / 64, 1, 1);
-      // Interleave a Fragment-only transition (no-op inside compute) and a true UAV barrier!
+
       D3D12_RESOURCE_BARRIER fb = transition(rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &fb);
       D3D12_RESOURCE_BARRIER ub = uav_barrier(nullptr);
@@ -266,7 +246,7 @@ int main() {
       fb = transition(rt1, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
       g.list->ResourceBarrier(1, &fb);
     }
-    // Copy step-6 result from bufA -> rb[0..N*4), then Dispatch writes bufA, UAV barrier, Blit ClearUAV overwrites bufA!
+
     b = transition(bufA, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
     g.list->ResourceBarrier(1, &b);
     g.list->CopyBufferRegion(rb, 0, bufA, 0, N * 4);
@@ -294,7 +274,7 @@ int main() {
     for (UINT i = 0; i < N; i++) {
       uint32_t idx = i;
       uint32_t want = (idx + 1u);
-      // 6 steps, each reverses index: after 6 steps idx is back to i!
+
       for (UINT s = 0; s < 6; s++) want = cpu_step(want, s + 1u);
       if (m[i] != want) bad_chain++;
       if (m[N + i] != 0x5A5A5A5Au) bad_waw++;
@@ -303,12 +283,11 @@ int main() {
     CHECK(bad_chain == 0 && bad_waw == 0, "compute chain + WAW Blit ClearUAV: bad_chain=%u bad_waw=%u", bad_chain, bad_waw);
   }
 
-  // ---- Test 4, 5, 6: Render1->(no bar)->Compute->(no bar)->Render2(same RT0), frag_only Compute->Render, and mid-compute RT->SRV ----
   {
     g.begin();
     ID3D12DescriptorHeap *heaps[1] = {srv_heap};
     g.list->SetDescriptorHeaps(1, heaps);
-    // Test 4: Render 1 draws Red into RT0 -> no barrier -> Compute runs listinc -> no barrier -> Render 2 draws Green into same RT0!
+
     D3D12_CPU_DESCRIPTOR_HANDLE r0 = rtv_at(0), r1 = rtv_at(1);
     g.list->SetGraphicsRootSignature(fs_root);
     g.list->SetPipelineState(pso_solid);
@@ -318,7 +297,7 @@ int main() {
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
-    // Independent Compute (no barrier!)
+
     UINT k[2] = {7u, N};
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
@@ -326,14 +305,13 @@ int main() {
     g.list->SetComputeRootUnorderedAccessView(1, bufA->GetGPUVirtualAddress());
     g.list->SetComputeRootUnorderedAccessView(2, bufB->GetGPUVirtualAddress());
     g.list->Dispatch(N / 64, 1, 1);
-    // Render 2 draws Green into SAME RT0 (no barrier!) — must still wait for Render 1!
+
     g.list->SetGraphicsRootSignature(fs_root);
     g.list->SetPipelineState(pso_solid);
     g.list->OMSetRenderTargets(1, &r0, FALSE, nullptr);
     g.list->SetGraphicsRoot32BitConstants(0, 4, green, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
 
-    // Copy RT0 out to rb[0]
     D3D12_RESOURCE_BARRIER b = transition(rt0, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
     g.list->ResourceBarrier(1, &b);
     D3D12_TEXTURE_COPY_LOCATION d0 = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}}, s0 = {rt0, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {}};
@@ -342,7 +320,6 @@ int main() {
     b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.list->ResourceBarrier(1, &b);
 
-    // Test 5: Compute clears tex_u8 to Blue -> UAV -> PIXEL_SHADER_RESOURCE (frag_only!) -> Render samples Blue into RT0
     g.list->ClearUnorderedAccessViewFloat(gpu_at(srv_heap, 2), cpu_at(cpu_heap, 2), tex_u8, blue, 0, nullptr);
     b = transition(tex_u8, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     g.list->ResourceBarrier(1, &b);
@@ -362,7 +339,6 @@ int main() {
     b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.list->ResourceBarrier(1, &b);
 
-    // Test 6: Render draws Red into RT1 -> (no barrier) -> Compute indep dispatch -> (mid-compute barrier RT1->SRV!) -> Compute uavread reads RT1 into bufOut!
     g.list->SetGraphicsRootSignature(fs_root);
     g.list->SetPipelineState(pso_solid);
     g.list->OMSetRenderTargets(1, &r1, FALSE, nullptr);
@@ -370,14 +346,14 @@ int main() {
     g.list->RSSetScissorRects(1, &sc);
     g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
-    // Independent compute opens WITHOUT a barrier!
+
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
     g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
     g.list->SetComputeRootUnorderedAccessView(1, bufA->GetGPUVirtualAddress());
     g.list->SetComputeRootUnorderedAccessView(2, bufB->GetGPUVirtualAddress());
     g.list->Dispatch(N / 64, 1, 1);
-    // Mid-compute barrier transitions RT1 -> NON_PIXEL_SHADER_RESOURCE!
+
     b = transition(rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     g.list->ResourceBarrier(1, &b);
     g.list->SetComputeRootSignature(uavread_root);
@@ -412,7 +388,6 @@ int main() {
     CHECK(bad_t4 == 0 && bad_t5 == 0 && bad_t6 == 0, "stage barriers T4=%u T5=%u T6=%u", bad_t4, bad_t5, bad_t6);
   }
 
-  // ---- Test 7: Cross-command-list producer barrier (L0 Render Red -> L1 Compute indep + Render Blue on same RT0) ----
   {
     ID3D12CommandAllocator *alloc2 = nullptr;
     ID3D12GraphicsCommandList *list2 = nullptr;
@@ -441,7 +416,7 @@ int main() {
     list2->SetComputeRootUnorderedAccessView(1, bufA->GetGPUVirtualAddress());
     list2->SetComputeRootUnorderedAccessView(2, bufB->GetGPUVirtualAddress());
     list2->Dispatch(N / 64, 1, 1);
-    // No barrier between Compute and Render in L1: Render must STILL wait for L0's Render!
+
     list2->SetGraphicsRootSignature(fs_root);
     list2->SetPipelineState(pso_solid);
     list2->OMSetRenderTargets(1, &r0, FALSE, nullptr);
@@ -473,7 +448,6 @@ int main() {
     rb->Unmap(0, nullptr);
     CHECK(bad_t7 == 0, "cross-list producer barrier T7: bad=%u", bad_t7);
 
-    // ---- Test 8: list_merge() compute continuation after overlapping Render -> Compute in L0 ----
     D3D12_CPU_DESCRIPTOR_HANDLE r1 = rtv_at(1);
     g.begin();
     g.list->SetGraphicsRootSignature(fs_root);
@@ -484,7 +458,7 @@ int main() {
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
-    // Independent compute in L0 (overlaps Render, kept open into L1 via list_merge!)
+
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
     g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
@@ -497,7 +471,7 @@ int main() {
     HR(list2->Reset(alloc2, nullptr));
     ID3D12DescriptorHeap *heaps8[1] = {srv_heap};
     list2->SetDescriptorHeaps(1, heaps8);
-    // L1 continues L0's compute encoder; must wait for L0's Render on rt1 before reading rt1!
+
     D3D12_RESOURCE_BARRIER b8 = transition(rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     list2->ResourceBarrier(1, &b8);
     list2->SetComputeRootSignature(uavread_root);
@@ -525,9 +499,6 @@ int main() {
     alloc2->Release();
   }
 
-  // ---- Test 9 (Track C-1): Compute UAV barrier + Fragment transition -> Render (D3D12MTL_FRAG_ONLY_FIX) ----
-  // ---- Test 10 (Track C-2): Open Compute -> ExecuteIndirect(pCountBuffer) -> Render (D3D12MTL_FUSE_EI_PREPASS) ----
-  // ---- Test 11 (Track D): DiscardResource (Load DontCare) + look-ahead ClearRTV (Store DontCare vs read) ----
   {
     ID3D12Resource *ei_args = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_STATE_COPY_DEST);
     ID3D12Resource *ei_cnt  = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -552,7 +523,7 @@ int main() {
     ID3D12DescriptorHeap *heaps[1] = {srv_heap};
     g.begin();
     g.list->SetDescriptorHeaps(1, heaps);
-    // Restore rt0 from T7's COPY_SOURCE -> RENDER_TARGET and upload EI buffers
+
     D3D12_RESOURCE_BARRIER init_b[1] = {transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)};
     g.list->ResourceBarrier(1, init_b);
     g.list->CopyBufferRegion(ei_args, 0, up, 0, 16);
@@ -563,7 +534,6 @@ int main() {
     };
     g.list->ResourceBarrier(2, ei_b);
 
-    // T9: Compute dispatch + UAV barrier (would previously pollute pending_before_!) + ClearUAV Green + PIXEL_SHADER_RESOURCE
     UINT k[2] = {5u, N};
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
@@ -594,7 +564,6 @@ int main() {
     b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.list->ResourceBarrier(1, &b);
 
-    // T10: Open Compute encoder -> Render pass starting with count-buffered ExecuteIndirect (fused into open compute!)
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
     g.list->SetComputeRoot32BitConstants(0, 2, k, 0);
@@ -615,7 +584,6 @@ int main() {
     b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.list->ResourceBarrier(1, &b);
 
-    // T11: DiscardResource (Load DontCare) -> Draw Red -> ClearRTV Blue immediately after (Store DontCare look-ahead) -> Draw Blue preserved on readback
     g.list->DiscardResource(rt0, nullptr);
     g.list->SetGraphicsRootSignature(fs_root);
     g.list->SetPipelineState(pso_solid);
@@ -651,8 +619,6 @@ int main() {
     ei_args->Release();
   }
 
-  // ---- Test 12: ExecuteIndirect(DISPATCH) batching RAW/WAR + concurrent burst ----
-  // ---- Test 13: frag_only late_pass_ + mid-pass non-target barrier keeps render pass open (KEEP_LATE_PASS) ----
   {
     ID3D12Resource *ei_dargs = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 512, D3D12_RESOURCE_STATE_COPY_DEST);
     ID3D12Resource *t12_src = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 24 * 64 * 4, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -691,8 +657,7 @@ int main() {
 
     g.list->SetComputeRootSignature(cs_root);
     g.list->SetPipelineState(cs_inc);
-    // 16 rounds of RAW (blit->EI with no app barrier) + WAR (EI->blit zeroing args with no app barrier),
-    // using a distinct 16-byte slot per round to avoid unbarriered Blit-to-Blit WAW across rounds.
+
     for (UINT r = 0; r < 16; r++) {
       const UINT64 slot = (UINT64)r * 16;
       g.list->CopyBufferRegion(ei_dargs, slot, up, 8192, 12);
@@ -703,7 +668,7 @@ int main() {
       g.list->ExecuteIndirect(dsig, 1, ei_dargs, slot, nullptr, 0);
       g.list->CopyBufferRegion(ei_dargs, slot, up, 8224, 12);
     }
-    // 8 back-to-back direct indirect dispatches sharing args_buf concurrently (offset 256)
+
     g.list->CopyBufferRegion(ei_dargs, 256, up, 8192, 12);
     D3D12_RESOURCE_BARRIER ab = transition(ei_dargs, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT);
     g.list->ResourceBarrier(1, &ab);
@@ -718,7 +683,6 @@ int main() {
     g.list->ResourceBarrier(1, &rb12);
     g.list->CopyBufferRegion(rb, 0, t12_dst, 0, 24 * 64 * 4);
 
-    // T13: Compute + UAV barrier + ClearUAV(green) -> frag_only late_pass_ Render (left half green) -> mid-pass UAV barrier -> right half red
     D3D12_CPU_DESCRIPTOR_HANDLE r0 = rtv_at(0);
     D3D12_RESOURCE_BARRIER rt_b = transition(rt0, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
     g.list->ResourceBarrier(1, &rt_b);
@@ -745,7 +709,7 @@ int main() {
     g.list->SetPipelineState(pso_tex);
     g.list->SetGraphicsRootDescriptorTable(0, gpu_at(srv_heap, 8));
     g.list->DrawInstanced(3, 1, 0, 0);
-    // Mid-pass non-target barrier while late_pass_ has unsynced_compute_ == true: must keep pass open!
+
     g.list->ResourceBarrier(1, &ub13);
     g.list->RSSetScissorRects(1, &sc_r);
     g.list->SetGraphicsRootSignature(fs_root);
@@ -788,7 +752,6 @@ int main() {
     ei_dargs->Release();
   }
 
-  // ---- Test 14: Layered 3D RTV clear (D3D12MTL_LAYERED_CLEAR) ----
   {
     D3D12_RESOURCE_DESC d3r = {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 32, 32, 16, 1, DXGI_FORMAT_R16G16B16A16_FLOAT, {1, 0},
                                D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -804,7 +767,7 @@ int main() {
     g.begin();
     const float c_init[4] = {1.0f, 0.0f, 0.5f, 1.0f};
     const float c_final[4] = {0.25f, 0.5f, 0.75f, 1.0f};
-    // Two consecutive layered clears test defer() replacement + single layered flush on COPY_SOURCE transition.
+
     g.list->ClearRenderTargetView(rtv_at(2), c_init, 0, nullptr);
     g.list->ClearRenderTargetView(rtv_at(2), c_final, 0, nullptr);
     D3D12_RESOURCE_BARRIER b14 = transition(rt_3d, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);

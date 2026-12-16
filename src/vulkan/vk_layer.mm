@@ -1,8 +1,3 @@
-// VK_LAYER_TESSERA_metal4 — Khronos Vulkan Layer bridging KosmicKrisp (Metal 4) into Tessera's
-// Apple Silicon P-core QoS, GPU identity override, persistent disk VkPipelineCache, and zero-copy
-// Metal 4 Post-Processing / Presentation Engine (FXAA, MetalFX Spatial + DXM-SR, ANR FG 2x/3x,
-// HDR10 PQ->EDR, Metal HUD, Present Watchdog).
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -55,14 +50,6 @@ static const char *gpu_name_override() {
   return (v && *v) ? v : nullptr;
 }
 
-// Guard against macOS 27.3 Apple AGX Metal 4 compiler abort:
-//   "AGX: second-level indirections not handled in EI uniform ABI"
-// KosmicKrisp (_kk_new_render_pipeline) speculatively compiles graphics pipelines with
-// MTL4RenderPipelineDescriptor.supportIndirectCommandBuffers = Enabled (1) and relies on Metal
-// returning nil + NSError so it can clear pipeline->supports_icb and recompile with Disabled (0).
-// On macOS 27.3 AGX calls exit(1) instead of returning nil. Returning nil cleanly here triggers
-// KosmicKrisp's built-in non-ICB fallback with accurate supports_icb tracking.
-// Controlled by TESSERA_VK_NO_ICB (default 1; set 0 to disable).
 using NewRpsImp = void *(*)(id, SEL, id, id, NSError *__autoreleasing *);
 static std::atomic<NewRpsImp> g_orig_new_rps{nullptr};
 static std::atomic<uint64_t> g_icb_bypass_count{0};
@@ -337,8 +324,6 @@ static void destroy_virtual_swapchain(VirtualSwapchain *sc) {
   delete sc;
 }
 
-// ---- Hooked Instance Functions ----
-
 static VkResult VKAPI_CALL hook_CreateInstance(const VkInstanceCreateInfo *pCreateInfo,
                                                const VkAllocationCallbacks *pAllocator, VkInstance *pInstance) {
   VkLayerInstanceCreateInfo *chain = (VkLayerInstanceCreateInfo *)pCreateInfo->pNext;
@@ -519,7 +504,6 @@ static VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice pd, const VkDevice
       if (!strcmp(e.extensionName, "VK_EXT_external_memory_metal")) pd_has_ext_metal = true;
   }
 
-  // Transparently enable VK_EXT_external_memory_metal so post-chain virtual swapchain works on any app.
   VkDeviceCreateInfo mod_ci = *pCreateInfo;
   std::vector<const char *> enabled_exts;
   if (pCreateInfo->enabledExtensionCount && pCreateInfo->ppEnabledExtensionNames) {
@@ -598,7 +582,6 @@ static VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice pd, const VkDevice
     D->GetDeviceQueue(*pDevice, D->primary_qf, 0, &D->primary_queue);
   }
 
-  // Initialize persistent disk VkPipelineCache keyed by app name + KosmicKrisp driver UUID.
   uint8_t uuid[16] = {};
   if (I && I->GetPhysicalDeviceProperties) {
     VkPhysicalDeviceProperties props = {};
@@ -615,8 +598,6 @@ static VkResult VKAPI_CALL hook_CreateDevice(VkPhysicalDevice pd, const VkDevice
   }
   return VK_SUCCESS;
 }
-
-// ---- Hooked Device Functions ----
 
 static void VKAPI_CALL hook_DestroyDevice(VkDevice device, const VkAllocationCallbacks *pAllocator) {
   DeviceData *D = nullptr;
@@ -763,7 +744,6 @@ static VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const VkSwap
     VirtualSlot &s = sc->slots[i];
     s.copy_cmd = cmds[i];
 
-    // 1. Optimal KosmicKrisp VkImage for full-speed Vulkan rendering
     VkImageCreateInfo ici = {
         VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, nullptr, 0, VK_IMAGE_TYPE_2D, pCreateInfo->imageFormat,
         {sc->width, sc->height, 1}, 1, std::max<uint32_t>(1u, pCreateInfo->imageArrayLayers), VK_SAMPLE_COUNT_1_BIT,
@@ -784,7 +764,6 @@ static VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const VkSwap
       return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
 
-    // 2. Companion VK_EXT_external_memory_metal buffer -> zero-copy MTLHeap -> MTLBuffer -> linear MTLTexture
     VkExternalMemoryBufferCreateInfo emb = {VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO, nullptr,
                                             VK_EXTERNAL_MEMORY_HANDLE_TYPE_MTLBUFFER_BIT_EXT};
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, &emb, 0, buf_size,
@@ -843,7 +822,6 @@ static VkResult VKAPI_CALL hook_CreateSwapchainKHR(VkDevice device, const VkSwap
       return VK_ERROR_INITIALIZATION_FAILED;
     }
 
-    // 3. Pre-record GPU image->buffer copy command buffer for this slot
     VkCommandBufferBeginInfo cbi = {VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, nullptr, 0, nullptr};
     D->BeginCommandBuffer(s.copy_cmd, &cbi);
     VkImageMemoryBarrier to_src = {
@@ -1071,9 +1049,8 @@ static VkResult VKAPI_CALL hook_QueuePresentKHR(VkQueue queue, const VkPresentIn
   return overall;
 }
 
-} // namespace
+}
 
-// ---- Exported Khronos Layer Entry Points ----
 extern "C" {
 
 __attribute__((visibility("default")))
@@ -1145,7 +1122,6 @@ PFN_vkVoidFunction VKAPI_CALL vkGetInstanceProcAddr(VkInstance instance, const c
   if (!strcmp(pName, "vkCreateDevice")) return (PFN_vkVoidFunction)hook_CreateDevice;
   if (!strcmp(pName, "vkGetDeviceProcAddr")) return (PFN_vkVoidFunction)vkGetDeviceProcAddr;
 
-  // Device-level functions queried via vkGetInstanceProcAddr
   if (PFN_vkVoidFunction dev_fn = vkGetDeviceProcAddr(nullptr, pName)) return dev_fn;
 
   InstanceData *I = find_instance(instance);
@@ -1157,7 +1133,7 @@ VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInter
   if (!pVersionStruct || pVersionStruct->sType != LAYER_NEGOTIATE_INTERFACE_STRUCT) {
     return VK_ERROR_INITIALIZATION_FAILED;
   }
-  // Pin ObjC/Metal dylib in memory so Vulkan loader dlclose() never unmaps ObjC runtime metadata or blocks.
+
   static std::once_flag pin_once;
   std::call_once(pin_once, [] {
     Dl_info info = {};
@@ -1174,4 +1150,4 @@ VkResult VKAPI_CALL vkNegotiateLoaderLayerInterfaceVersion(VkNegotiateLayerInter
   return VK_SUCCESS;
 }
 
-} // extern "C"
+}

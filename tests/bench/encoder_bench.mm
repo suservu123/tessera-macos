@@ -1,6 +1,3 @@
-// Cost of encoders and barriers on this GPU (Metal 4): 200 small compute dispatches as separate encoders
-// (no barrier, full queue barrier, dispatch->dispatch queue barrier) or as ONE encoder with in-encoder
-// barriers. Build: clang++ -std=c++17 -fobjc-arc -framework Metal -framework Foundation tests/bench/encoder_bench.mm -o build/encoder_bench
 #import <Metal/Metal.h>
 #include <cstdio>
 #include <mach/mach_time.h>
@@ -33,7 +30,7 @@ int main() {
   id<MTLSharedEvent> ev = [d newSharedEvent];
   uint64_t val = 0;
   for (NSUInteger tc : threads) {
-    for (int mode = 0; mode < 4; mode++) { // 0 no barrier, 1 full queue barrier, 2 dispatch->dispatch queue barrier
+    for (int mode = 0; mode < 4; mode++) {
       double best = 1e9;
       for (int rep = 0; rep < 6; rep++) {
         [al reset];

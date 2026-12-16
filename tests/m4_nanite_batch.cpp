@@ -1,12 +1,3 @@
-// M4 OpenBatch / CB_BATCH + Nanite request filter (nanite_mgr() != 0) safety & merging test:
-// Exercises the exact Expedition 33 path in-process via D3D12MTL_NANITE_MGR pointing at a mock
-// NaniteStreamingManager table matching nanite.mm's layout, verifying:
-//   T1. Multi-submit OpenBatch with a Nanite readback copy defuses out-of-range page requests
-//       before the CPU fence wakes while preserving valid requests.
-//   T2. Batched signals + cross-queue ID3D12CommandQueue::Wait ordering with no deadlock.
-//   T3. Same-queue self-wait after a Nanite-filtered signal (skip_self_wait fast path).
-//   T4. 20-frame pipelined stress (3-slot ring) where prior frames' Nanite listeners remain
-//       in flight while new frames submit multiple command lists + Nanite readback copies.
 #include "test_common.hpp"
 
 #include <cstddef>
@@ -15,11 +6,6 @@
 
 namespace {
 
-// Exact memory layout read via vm_read_overwrite() by src/backend/nanite.mm:
-//   mgr + 0x10: Entry *table
-//   mgr + 0x18: uint32_t table_size
-//   Entry (24 bytes): { FResources *res, uint32_t id, uint32_t base, uint64_t more }
-//   FResources + 0x70: uint32_t page_count
 struct FakeFResources {
   uint8_t pad0[0x70] = {};
   uint32_t page_count = 0;
@@ -45,21 +31,21 @@ struct FakeMgr {
 static_assert(offsetof(FakeMgr, table_ptr) == 0x10, "NaniteMgr table_ptr offset");
 static_assert(offsetof(FakeMgr, table_size) == 0x18, "NaniteMgr table_size offset");
 
-constexpr UINT64 kNaniteBufSize = 6144 * 12; // 73728 bytes: >= 65536 and divisible by 12
-constexpr UINT64 kDataBufSize = 1 << 18;     // 256 KB GPU data copy payload
+constexpr UINT64 kNaniteBufSize = 6144 * 12;
+constexpr UINT64 kDataBufSize = 1 << 18;
 constexpr uint32_t kResId = 1u;
 constexpr uint32_t kResPages = 16u;
 
 void fill_nanite_payload(uint32_t *w, uint32_t prio_seed) {
   memset(w, 0, kNaniteBufSize);
-  w[0] = 2u; // 2 requests
+  w[0] = 2u;
   w[1] = 0u;
   w[2] = 0u;
-  // Request 0 (valid): page 2, num 1 => 2 + 1 <= 16 -> MUST NOT be defused.
+
   w[3] = kResId;
   w[4] = (2u << 3) | 1u;
   w[5] = 0x1000u + prio_seed;
-  // Request 1 (implausible): page 500, num 1 => 501 > 16 -> MUST be defused to 0xffffffffu.
+
   w[6] = kResId;
   w[7] = (500u << 3) | 1u;
   w[8] = 0x2000u + prio_seed;
@@ -76,10 +62,10 @@ bool check_nanite_defused(ID3D12Resource *rb, uint32_t *out_valid_id = nullptr, 
   return v0 == kResId && v1 == 0xffffffffu;
 }
 
-} // namespace
+}
 
 int main() {
-  // Keep mock Nanite manager structs alive until after g.release() drains the queue.
+
   FakeFResources fres;
   fres.page_count = kResPages;
   fres.root_pages = 1;
@@ -99,7 +85,6 @@ int main() {
   HR(g.init());
   ID3D12Device *dev = g.dev;
 
-  // Separate direct allocators/lists so we can submit multiple command lists without resetting in-flight ones.
   constexpr int kLists = 8;
   ID3D12CommandAllocator *allocs[kLists] = {};
   ID3D12GraphicsCommandList *lists[kLists] = {};
@@ -110,7 +95,6 @@ int main() {
     lists[i]->Close();
   }
 
-  // Secondary compute queue for T2 cross-queue wait.
   D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_COMPUTE};
   ID3D12CommandQueue *qb = nullptr;
   ID3D12CommandAllocator *ab = nullptr;
@@ -122,7 +106,6 @@ int main() {
   lb->Close();
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence), (void **)&fb));
 
-  // Buffers for T1/T2/T3.
   ID3D12Resource *n_up = make_buffer(dev, D3D12_HEAP_TYPE_UPLOAD, kNaniteBufSize, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *n_gpu = make_buffer(dev, D3D12_HEAP_TYPE_DEFAULT, kNaniteBufSize, D3D12_RESOURCE_STATE_COMMON);
   ID3D12Resource *n_rb = make_buffer(dev, D3D12_HEAP_TYPE_READBACK, kNaniteBufSize, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -146,7 +129,6 @@ int main() {
 
   UINT64 vb = 0;
 
-  // --- T1: 6 consecutive submits in OpenBatch with Nanite readback copy ---
   {
     fill_nanite_payload(n_upp, 1u);
     const uint32_t pat = 0xA11CE001u;
@@ -155,7 +137,7 @@ int main() {
     submit_copy(0, d_gpu, d_up, kDataBufSize);
     submit_copy(1, n_gpu, n_up, kNaniteBufSize);
     submit_copy(2, d_gpu, d_up, kDataBufSize);
-    submit_copy(3, n_rb, n_gpu, kNaniteBufSize); // triggers nanite_note_copy() inside OpenBatch
+    submit_copy(3, n_rb, n_gpu, kNaniteBufSize);
     submit_copy(4, d_gpu, d_up, kDataBufSize);
     submit_copy(5, d_rb, d_gpu, kDataBufSize);
     g.flush();
@@ -169,7 +151,6 @@ int main() {
     CHECK(n_ok && d_ok, "T1 multi-submit OpenBatch + Nanite defusal (valid=%#x bad=%#x data=%d)", v0, v1, (int)d_ok);
   }
 
-  // --- T2: Batched signal + cross-queue Wait ordering + no deadlock ---
   {
     fill_nanite_payload(n_upp, 2u);
     const uint32_t pat = 0xB22CE002u;
@@ -179,12 +160,11 @@ int main() {
     submit_copy(1, d_gpu, d_up, kDataBufSize);
     submit_copy(2, n_rb, n_gpu, kNaniteBufSize);
     const UINT64 v_mid = ++g.value;
-    g.queue->Signal(g.fence, v_mid); // batched while OpenBatch is open
+    g.queue->Signal(g.fence, v_mid);
     submit_copy(3, d_gpu, d_up, kDataBufSize);
     const UINT64 v_end = ++g.value;
     g.queue->Signal(g.fence, v_end);
 
-    // Queue B waits on v_mid and copies d_gpu -> d_rb
     ab->Reset();
     lb->Reset(ab, nullptr);
     lb->CopyBufferRegion(d_rb, 0, d_gpu, 0, kDataBufSize);
@@ -208,7 +188,6 @@ int main() {
     CHECK(n_ok && d_ok, "T2 batched signal + cross-queue wait + Nanite defusal (valid=%#x bad=%#x data=%d)", v0, v1, (int)d_ok);
   }
 
-  // --- T3: Same-queue self-wait after Nanite-filtered signal ---
   {
     fill_nanite_payload(n_upp, 3u);
     const uint32_t pat = 0xC33CE003u;
@@ -218,7 +197,7 @@ int main() {
     submit_copy(1, n_rb, n_gpu, kNaniteBufSize);
     const UINT64 v_self = ++g.value;
     g.queue->Signal(g.fence, v_self);
-    g.queue->Wait(g.fence, v_self); // same-queue self-wait fast path
+    g.queue->Wait(g.fence, v_self);
     submit_copy(2, d_gpu, d_up, kDataBufSize);
     submit_copy(3, d_rb, d_gpu, kDataBufSize);
     g.flush();
@@ -232,7 +211,6 @@ int main() {
     CHECK(n_ok && d_ok, "T3 same-queue self-wait after Nanite signal (valid=%#x bad=%#x data=%d)", v0, v1, (int)d_ok);
   }
 
-  // --- T4: 20-frame back-to-back pipelined stress (3-slot ring, pv->inflight > 0) ---
   {
     constexpr int kRing = 3;
     constexpr int kFrames = 20;
@@ -266,7 +244,7 @@ int main() {
 
     for (int f = 0; f < kFrames; f++) {
       const int s = f % kRing;
-      verify_slot(s); // wait for frame f - kRing before reusing slot s (leaves f - 1 in flight!)
+      verify_slot(s);
       fill_nanite_payload(ring_upp[s], 100u + (uint32_t)f);
 
       auto sub = [&](int k, ID3D12Resource *dst, ID3D12Resource *src, UINT64 sz) {
@@ -279,7 +257,6 @@ int main() {
         g.queue->ExecuteCommandLists(1, cl);
       };
 
-      // 4 consecutive submits per frame -> merges in OpenBatch even while frame f - 1's Nanite listener is in flight.
       sub(0, ring_gpu[s], ring_up[s], kNaniteBufSize);
       sub(1, d_gpu, d_up, kDataBufSize);
       sub(2, ring_rb[s], ring_gpu[s], kNaniteBufSize);

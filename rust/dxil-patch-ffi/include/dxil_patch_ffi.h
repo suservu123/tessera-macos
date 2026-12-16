@@ -1,5 +1,3 @@
-// Unified C ABI for Rust DXIL container inspectors & LLVM IR passes.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #ifndef DXIL_PATCH_FFI_H
 #define DXIL_PATCH_FFI_H
 
@@ -36,4 +34,4 @@ int dxil_rs_rewrite_logic(const char *ir, size_t ir_len, const uint32_t *ops8,
 }
 #endif
 
-#endif // DXIL_PATCH_FFI_H
+#endif

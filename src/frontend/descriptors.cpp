@@ -1,18 +1,12 @@
-// d3d12mtl — CBV/SRV/UAV/sampler descriptors. SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// Descriptors are Metal Shader Converter IRDescriptorTableEntry values (24 bytes), written
-// straight into the heap (CPU memory, or the shared MTLBuffer of a shader-visible heap):
-//   buffer view  {gpuVA, 0, size}                    (IRDescriptorTableSetBuffer)
-//   texture      {0, MTLResourceID, minLOD float}    (IRDescriptorTableSetTexture)
-//   sampler      {MTLResourceID, 0, lodBias float}   (IRDescriptorTableSetSampler)
-// Only samplers and texture views that differ from the whole texture cross to the backend
-// (once per distinct sampler/view); buffer and whole-texture descriptors are plain writes.
 #include "frontend.hpp"
+#include "desc_sidecar.hpp"
+#include "feedback.hpp"
 #include "view_validate.hpp"
 #include "../common/formats.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <map>
 #include <string>
 #include <mutex>
@@ -42,7 +36,7 @@ uint32_t float_bits(float f) {
 void write_buffer(d3dmtl_descriptor *d, uint64_t va, uint64_t size) {
   d->gpu_va = va;
   d->texture_view_id = 0;
-  d->metadata = size & 0xffffffffull; // kIRBufSizeMask at kIRBufSizeOffset 0
+  d->metadata = size & 0xffffffffull;
 }
 
 void write_texture(d3dmtl_descriptor *d, uint64_t resource_id, float min_lod) {
@@ -51,8 +45,6 @@ void write_texture(d3dmtl_descriptor *d, uint64_t resource_id, float min_lod) {
   d->metadata = float_bits(min_lod);
 }
 
-// Buffer SRV/UAV: structured (stride), raw (R32_TYPELESS, 4-byte elements) or typed
-// (Buffer<T>: a texture-buffer view, as MSC's IRDescriptorTableSetBufferView encodes it).
 void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT64 first, UINT num, UINT stride, bool raw,
                        bool writable) {
   if (stride || raw) {
@@ -84,44 +76,41 @@ void write_buffer_view(d3dmtl_descriptor *d, Resource *r, DXGI_FORMAT fmt, UINT6
   }
   uint64_t id = 0;
   uint32_t elem_off = 0;
-  if (!r->typed_view(view_mtl, elem_bytes, view_first, view_num, writable, &id, &elem_off, rgb32)) return;
+  uint32_t extra_flags = 0;
+  if (fmt == DXGI_FORMAT_B8G8R8X8_UNORM || fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB) extra_flags |= D3DMTL_BUF_VIEW_ALPHA_ONE;
+  if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM) extra_flags |= D3DMTL_BUF_VIEW_B4G4R4A4;
+  if (!r->typed_view(view_mtl, elem_bytes, view_first, view_num, writable, &id, &elem_off, rgb32, extra_flags)) return;
   const uint32_t d3d_bytes = rgb32 ? 12u : elem_bytes;
   d->gpu_va = r->GetGPUVirtualAddress() + first * d3d_bytes;
   d->texture_view_id = id;
-  // As metal_irconverter_runtime.h's IRDescriptorTableGetBufferMetadata encodes it. MSC 4.0.3
-  // does not seem to apply the element offset (tests/m3_formats saw reads from the aligned
-  // start), so views whose first element is not 16-byte aligned read shifted data: logged.
-  // The backend encodes the offset (and RGB32 emulation bit) in the view's width instead and
-  // rewritten shaders decode it (D3D12MTL_TYPED_OFFSET=0: off).
+
   d->metadata = ((uint64_t)num * d3d_bytes & 0xffffffffull) | ((uint64_t)(elem_off & 0xff) << 32) | (1ull << 63);
 }
 
 uint32_t view_format(Resource *r, DXGI_FORMAT f) {
-  // Stencil SRVs read the stencil plane: an X32_Stencil8 view (the backend swizzles the value
-  // into G, where D3D puts it). Without this, UE's CustomStencil read depth bits as stencil and
-  // post-process materials masked by it turned characters into black/white noise.
+
   if ((f == DXGI_FORMAT_X32_TYPELESS_G8X24_UINT || f == DXGI_FORMAT_X24_TYPELESS_G8_UINT) &&
       r->mtl_format() == mtlfmt::Depth32Float_Stencil8)
     return mtlfmt::X32_Stencil8;
-  // Depth textures are otherwise read as themselves (Metal cannot view them in a colour format).
+
+  if (f == DXGI_FORMAT_R32G32B32_FLOAT) return mtlfmt::RGBA32Float;
+  if (f == DXGI_FORMAT_R32G32B32_UINT) return mtlfmt::RGBA32Uint;
+  if (f == DXGI_FORMAT_R32G32B32_SINT) return mtlfmt::RGBA32Sint;
   if (f == DXGI_FORMAT_UNKNOWN || is_depth_format(r->mtl_format())) return r->mtl_format();
   uint32_t m = format_info(f).mtl;
   return m ? m : r->mtl_format();
 }
 
-} // namespace
+}
 
 void STDMETHODCALLTYPE Device::CreateConstantBufferView(const D3D12_CONSTANT_BUFFER_VIEW_DESC *desc,
                                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
+  sidecar_clear_slot(dest);
   if (!desc) { memset(d, 0, sizeof(*d)); return; }
   write_buffer(d, desc->BufferLocation, desc->SizeInBytes);
 }
 
-// Shaders are converted with IRCompatibilityFlagForceTextureArray (shader.mm): HLSL can read an
-// array view through a Texture2D declaration and the reverse, and Metal returns garbage when the
-// view type does not match the shader. So every 1D/2D view is a 2D-array view, cubes are cube
-// arrays and multisampled textures multisampled arrays.
 uint32_t array_view_type(uint32_t type) {
   switch (type) {
   case mtltex::Type1D: case mtltex::Type1DArray: case mtltex::Type2D: case mtltex::Type2DArray: return mtltex::Type2DArray;
@@ -134,9 +123,10 @@ uint32_t array_view_type(uint32_t type) {
 void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, const D3D12_SHADER_RESOURCE_VIEW_DESC *desc,
                                                         D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
-  memset(d, 0, sizeof(*d)); // null descriptor
+  memset(d, 0, sizeof(*d));
+  sidecar_clear_slot(dest);
   if (desc && desc->ViewDimension == D3D12_SRV_DIMENSION_RAYTRACING_ACCELERATION_STRUCTURE) {
-    d->gpu_va = desc->RaytracingAccelerationStructure.Location; // MSC reads the AS header at this address
+    d->gpu_va = desc->RaytracingAccelerationStructure.Location;
     return;
   }
   if (!res) return;
@@ -145,8 +135,11 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
 
   if (r->is_buffer()) {
     if (!desc || desc->ViewDimension != D3D12_SRV_DIMENSION_BUFFER) return;
+    const bool is_raw = (desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW) != 0;
     write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
-                      desc->Buffer.StructureByteStride, desc->Buffer.Flags & D3D12_BUFFER_SRV_FLAG_RAW, false);
+                      desc->Buffer.StructureByteStride, is_raw, false);
+    const uint32_t stride = is_raw ? 4u : (desc->Buffer.StructureByteStride ? desc->Buffer.StructureByteStride : std::max<uint32_t>(1u, format_info(desc->Format).bytes));
+    sidecar_write_buffer_srv(dest, r, desc->Buffer.FirstElement, desc->Buffer.NumElements, stride);
     return;
   }
 
@@ -160,9 +153,9 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
       D3D12MTL_ERR("SRV component mapping %#x (format %u) is ignored", key.first, key.second);
     }
   }
-  uint32_t lvl0 = 0, nlvl = rd.MipLevels, sl0 = 0, nsl = r->array_size();
+  uint32_t lvl0 = 0, nlvl = rd.MipLevels, sl0 = 0, nsl = r->array_size(), plane = 0;
   DXGI_FORMAT resolved_srv_fmt = DXGI_FORMAT_UNKNOWN;
-  if (!validate_texture_srv(r, desc, lvl0, nlvl, sl0, nsl, resolved_srv_fmt)) {
+  if (!validate_texture_srv(r, desc, lvl0, nlvl, sl0, nsl, resolved_srv_fmt, &plane)) {
     D3D12MTL_ERR("CreateShaderResourceView: invalid texture SRV refused (res fmt %u, view fmt %u)",
                  rd.Format, desc ? desc->Format : 0);
     return;
@@ -172,7 +165,8 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
   float min_lod = 0;
   if (desc) {
     auto clamp_lod = [&](UINT most, float clamp) {
-      min_lod = std::max(0.0f, clamp - (float)most);
+      const float q = std::floor(clamp * 256.0f + 0.5f) / 256.0f;
+      min_lod = std::max(0.0f, q - (float)most);
     };
     switch (desc->ViewDimension) {
     case D3D12_SRV_DIMENSION_TEXTURE1D: type = mtltex::Type1D; clamp_lod(desc->Texture1D.MostDetailedMip, desc->Texture1D.ResourceMinLODClamp); break;
@@ -187,11 +181,39 @@ void STDMETHODCALLTYPE Device::CreateShaderResourceView(ID3D12Resource *res, con
     default: return;
     }
   }
+  uint32_t swizzle = 0;
+  const bool clamped_empty = nlvl > 0 && min_lod > (float)(nlvl - 1);
+  const bool force_x_alpha = resolved_srv_fmt == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                             resolved_srv_fmt == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB ||
+                             resolved_srv_fmt == DXGI_FORMAT_R32G32B32_FLOAT ||
+                             resolved_srv_fmt == DXGI_FORMAT_R32G32B32_UINT ||
+                             resolved_srv_fmt == DXGI_FORMAT_R32G32B32_SINT;
+  const bool is_b4g4r4a4 = resolved_srv_fmt == DXGI_FORMAT_B4G4R4A4_UNORM;
+  const UINT comp_map = desc ? desc->Shader4ComponentMapping : D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  if (clamped_empty) {
+    swizzle = 0x1000u | 4u | (4u << 3) | (4u << 6) | (4u << 9);
+    min_lod = 0.0f;
+  } else if (force_x_alpha || is_b4g4r4a4 || comp_map != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING) {
+    static constexpr uint32_t kB4G4R4A4Map[4] = {1u, 2u, 3u, 0u};
+    uint32_t packed = 0;
+    for (int i = 0; i < 4; i++) {
+      uint32_t c = (comp_map >> (i * 3)) & 7u;
+      if (force_x_alpha && c == 3u) c = 5u;
+      else if (is_b4g4r4a4 && c < 4u) c = kB4G4R4A4Map[c];
+      packed |= (c << (i * 3));
+    }
+    swizzle = packed | 0x1000u;
+  }
+  uint32_t zero_mips = 0;
+  if (!clamped_empty && nlvl >= 2 && min_lod >= 1.0f) {
+    zero_mips = std::min<uint32_t>(nlvl - 1u, (uint32_t)std::floor(min_lod));
+  }
   type = array_view_type(type);
   const bool need_obj_view = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
-  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl, need_obj_view)) {
+  if (uint64_t id = r->view_id(fmt, type, lvl0, nlvl, sl0, nsl, need_obj_view, swizzle, zero_mips, plane)) {
     write_texture(d, id, min_lod);
-    if (peek_enabled()) dbg_note_srv(id, {need_obj_view ? r->last_view_ : r->handle(), need_obj_view ? 0u : lvl0, need_obj_view ? 0u : sl0});
+    sidecar_write_srv(dest, r, desc, resolved_srv_fmt, lvl0, nlvl, sl0, nsl, min_lod);
+    if (peek_enabled()) dbg_note_srv(id, {need_obj_view ? r->last_view_ : r->plane_handle(plane), need_obj_view ? 0u : lvl0, need_obj_view ? 0u : sl0});
     if (trace_enabled()) {
       char info[200];
       snprintf(info, sizeof(info), "texture %p h%#llx %llux%ux%u dim %u res fmt %u view fmt %u (mtl %u) mapping %#x mips %u@%u view dim %u type %u slices %u@%u",
@@ -213,6 +235,7 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
                                                          D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
   memset(d, 0, sizeof(*d));
+  sidecar_clear_slot(dest);
   {
     std::lock_guard<std::mutex> g(uav_lock);
     uav_table.erase(dest.ptr);
@@ -230,18 +253,14 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     if (!raw && !structured && !format_info(desc->Format).mtl) return;
     write_buffer_view(d, r, desc->Format, desc->Buffer.FirstElement, desc->Buffer.NumElements,
                       desc->Buffer.StructureByteStride, raw, true);
-    // UAV counter (append/consume buffers, IncrementCounter/DecrementCounter): Metal Shader Converter
-    // reads the counter as element textureViewOffsetInElements of an R32Uint texture buffer bound as
-    // the descriptor's texture view (metal_irconverter_runtime.h, IRRuntimeCreateAppendBufferView).
-    // D3D12 keeps it in another buffer at CounterOffsetInBytes (4096-aligned): a one-element R32Uint
-    // view of that buffer goes into the descriptor.
+
     if (counter && desc->Buffer.StructureByteStride) {
       auto *cr = static_cast<Resource *>(counter);
       uint64_t id = 0;
       uint32_t eo = 0;
       if (cr->is_buffer() && cr->typed_view(mtlfmt::R32Uint, 4, desc->Buffer.CounterOffsetInBytes / 4, 1, true, &id, &eo)) {
         d->texture_view_id = id;
-        d->metadata = (d->metadata & 0xffffffffull) | ((uint64_t)(eo & 0xff) << 32); // not a typed buffer
+        d->metadata = (d->metadata & 0xffffffffull) | ((uint64_t)(eo & 0xff) << 32);
       } else {
         D3D12MTL_ERR("UAV counter: no view of the counter buffer at offset %llu", (unsigned long long)desc->Buffer.CounterOffsetInBytes);
       }
@@ -259,13 +278,14 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
     u.format = typed ? desc->Format : DXGI_FORMAT_UNKNOWN;
     u.offset = desc->Buffer.FirstElement * elem;
     u.size = (uint64_t)desc->Buffer.NumElements * elem;
+    u.elem_stride = elem;
     remember_uav(dest, u);
     return;
   }
 
-  uint32_t type = r->texture_type(), lvl = 0, sl0 = 0, nsl = r->array_size();
+  uint32_t type = r->texture_type(), lvl = 0, sl0 = 0, nsl = r->array_size(), plane = 0;
   DXGI_FORMAT resolved_uav_fmt = DXGI_FORMAT_UNKNOWN;
-  if (!validate_texture_uav(r, desc, lvl, sl0, nsl, resolved_uav_fmt)) {
+  if (!validate_texture_uav(r, desc, lvl, sl0, nsl, resolved_uav_fmt, &plane)) {
     D3D12MTL_ERR("CreateUnorderedAccessView: invalid texture UAV refused (res fmt %u, view fmt %u)",
                  r->desc().Format, desc ? desc->Format : 0);
     return;
@@ -283,11 +303,11 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
   }
   type = array_view_type(type);
   const bool need_obj_uav = peek_enabled() && getenv_any("D3D12MTL_PEEK_VIEWS") != nullptr;
-  if (uint64_t id = r->view_id(fmt, type, lvl, 1, sl0, nsl, need_obj_uav)) {
+  const uint32_t view_sl0 = type == mtltex::Type3D ? 0u : sl0;
+  const uint32_t view_nsl = type == mtltex::Type3D ? 1u : nsl;
+  if (uint64_t id = r->view_id(fmt, type, lvl, 1, view_sl0, view_nsl, need_obj_uav, 0, 0, plane)) {
     write_texture(d, id, 0);
-    // A texture kept in a buffer (64-bit atomic emulation): the descriptor also carries the buffer,
-    // which the rewritten shaders reach as a raw buffer through the same binding. The size in the
-    // metadata reads as a ~1e-38 min-LOD clamp on the texture side.
+
     if (r->atomic_buffer_va()) {
       d->gpu_va = r->atomic_buffer_va();
       d->metadata = r->atomic_buffer_size() & 0xffffffffull;
@@ -296,22 +316,52 @@ void STDMETHODCALLTYPE Device::CreateUnorderedAccessView(ID3D12Resource *res, ID
       const auto &rd = r->desc();
       char info[200];
       snprintf(info, sizeof(info), "UAV of texture %p (handle %#llx) %llux%u res fmt %u view fmt %u level %u", (void *)r,
-               (unsigned long long)r->handle(), (unsigned long long)rd.Width, rd.Height, rd.Format, fmt, lvl);
+               (unsigned long long)r->plane_handle(plane), (unsigned long long)rd.Width, rd.Height, rd.Format, fmt, lvl);
       dbg_note_texture(id, info);
     }
-    if (peek_enabled()) dbg_note_uav(id, {need_obj_uav ? r->last_view_ : r->handle(), need_obj_uav ? 0u : lvl, need_obj_uav ? 0u : sl0});
+    if (peek_enabled()) dbg_note_uav(id, {need_obj_uav ? r->last_view_ : r->plane_handle(plane), need_obj_uav ? 0u : lvl, need_obj_uav ? 0u : sl0});
   }
   UavInfo u;
   u.format = desc && desc->Format != DXGI_FORMAT_UNKNOWN ? desc->Format : r->desc().Format;
   u.level = lvl;
   u.first_slice = sl0;
   u.num_slices = nsl;
+  u.plane = plane;
+  remember_uav(dest, u);
+}
+
+void STDMETHODCALLTYPE Device::CreateSamplerFeedbackUnorderedAccessView(
+    ID3D12Resource *pTargetedResource, ID3D12Resource *pFeedbackResource,
+    D3D12_CPU_DESCRIPTOR_HANDLE dest) {
+  d3dmtl_descriptor *d = slot(dest);
+  memset(d, 0, sizeof(*d));
+  sidecar_clear_slot(dest);
+  {
+    std::lock_guard<std::mutex> g(uav_lock);
+    uav_table.erase(dest.ptr);
+  }
+  if (!pFeedbackResource) return;
+  auto *fb = static_cast<Resource *>(pFeedbackResource);
+  if (!fb->is_feedback_map()) return;
+  const FeedbackLayout fl = compute_feedback_layout(fb->desc(), fb->feedback_region());
+  const bool paired = (pTargetedResource != nullptr);
+  if (paired && fb->atomic_buffer_va()) {
+    write_buffer(d, fb->atomic_buffer_va(), fb->feedback_buf_size());
+  }
+  sidecar_write_feedback_uav_raw(dest, fl.width, fl.height, fl.slices, fl.mips, fl.rw, fl.rh, fl.grid_x, fl.grid_y,
+                                 fl.slice_words, fl.encoded_offset, fl.is_used, paired);
+  UavInfo u = {};
+  u.format = fb->desc().Format;
+  u.offset = 0;
+  u.size = fb->feedback_buf_size();
+  u.elem_stride = 4;
   remember_uav(dest, u);
 }
 
 void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   d3dmtl_descriptor *d = slot(dest);
   memset(d, 0, sizeof(*d));
+  sidecar_clear_slot(dest);
   if (!desc) return;
   d3dmtl_sampler_create a = {};
   a.device = handle();
@@ -332,26 +382,47 @@ void STDMETHODCALLTYPE Device::CreateSampler(const D3D12_SAMPLER_DESC *desc, D3D
   }
   d->gpu_va = a.resource_id;
   d->metadata = float_bits(desc->MipLODBias);
+  sidecar_write_sampler(dest, desc);
+}
+
+static void copy_uav_entries(SIZE_T dst_ptr, SIZE_T src_ptr, UINT count, UINT inc) {
+  std::lock_guard<std::mutex> g(uav_lock);
+  for (UINT i = 0; i < count; i++) {
+    const uint64_t sp = static_cast<uint64_t>(src_ptr + (SIZE_T)i * inc);
+    const uint64_t dp = static_cast<uint64_t>(dst_ptr + (SIZE_T)i * inc);
+    auto it = uav_table.find(sp);
+    if (it != uav_table.end()) uav_table[dp] = it->second;
+    else uav_table.erase(dp);
+  }
 }
 
 void STDMETHODCALLTYPE Device::CopyDescriptorsSimple(UINT n, D3D12_CPU_DESCRIPTOR_HANDLE dst, D3D12_CPU_DESCRIPTOR_HANDLE src,
                                                      D3D12_DESCRIPTOR_HEAP_TYPE type) {
-  memcpy(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr),
-         (size_t)n * DescriptorHeap::increment(type));
+  const UINT inc = DescriptorHeap::increment(type);
+  memcpy(reinterpret_cast<void *>(dst.ptr), reinterpret_cast<const void *>(src.ptr), (size_t)n * inc);
+  if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+    if (n > 0) sidecar_copy_slots(dst.ptr, src.ptr, n, inc);
+  }
+  if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && n > 0) copy_uav_entries(dst.ptr, src.ptr, n, inc);
 }
 
 void STDMETHODCALLTYPE Device::CopyDescriptors(UINT ndst, const D3D12_CPU_DESCRIPTOR_HANDLE *dst_starts,
                                                const UINT *dst_sizes, UINT nsrc,
                                                const D3D12_CPU_DESCRIPTOR_HANDLE *src_starts, const UINT *src_sizes,
                                                D3D12_DESCRIPTOR_HEAP_TYPE type) {
-  // Walk both range lists one descriptor at a time (ranges may split differently).
+
   UINT inc = DescriptorHeap::increment(type);
   UINT di = 0, doff = 0, si = 0, soff = 0;
   while (di < ndst && si < nsrc) {
     UINT dsize = dst_sizes ? dst_sizes[di] : 1, ssize = src_sizes ? src_sizes[si] : 1;
     UINT n = std::min(dsize - doff, ssize - soff);
-    memcpy(reinterpret_cast<void *>(dst_starts[di].ptr + (SIZE_T)doff * inc),
-           reinterpret_cast<const void *>(src_starts[si].ptr + (SIZE_T)soff * inc), (size_t)n * inc);
+    const SIZE_T dp = dst_starts[di].ptr + (SIZE_T)doff * inc;
+    const SIZE_T sp = src_starts[si].ptr + (SIZE_T)soff * inc;
+    memcpy(reinterpret_cast<void *>(dp), reinterpret_cast<const void *>(sp), (size_t)n * inc);
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV || type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+      if (n > 0) sidecar_copy_slots(dp, sp, n, inc);
+    }
+    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV && n > 0) copy_uav_entries(dp, sp, n, inc);
     doff += n;
     soff += n;
     if (doff == dsize) { di++; doff = 0; }
@@ -367,13 +438,10 @@ bool find_uav(uint64_t cpu_address, UavInfo *out) {
   return true;
 }
 
-// ---- debug registries (D3D12MTL_TRACE_PS) ----
 namespace {
-std::map<uint64_t, std::pair<uint64_t, const uint8_t *>> dbg_memory; // GPU address -> (size, CPU pointer)
-} // namespace
+std::map<uint64_t, std::pair<uint64_t, const uint8_t *>> dbg_memory;
+}
 
-// getenv that also sees variables set after a Windows process started (the PE side's getenv
-// reads the CRT's copy). Returns a pointer to static storage per name (debug use only).
 const char *getenv_any(const char *name) {
   if (const char *v = std::getenv(name)) return v;
 #ifdef _WIN32
@@ -442,7 +510,7 @@ bool dbg_srv(uint64_t id, DbgUav *out) {
   *out = it->second;
   return true;
 }
-// A destroyed texture's views must not be peeked later (its handle is freed; view ids are reused).
+
 void dbg_forget_texture(d3dmtl_handle h) {
   std::lock_guard<std::mutex> g(dbg_lock);
   for (auto *m : {&dbg_srvs, &dbg_uavs})
@@ -466,4 +534,4 @@ const D3D12_SAMPLER_DESC *dbg_sampler(uint64_t id) {
   return it == dbg_samplers.end() ? nullptr : &it->second;
 }
 
-} // namespace d3d12mtl
+}

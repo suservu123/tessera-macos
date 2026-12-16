@@ -1,10 +1,3 @@
-// d3d12core.dll for Tessera (Agility SDK 619, GAP-A-02 / MUL-01).
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// IMPORTANT (MUL-01): Every export MUST be a real executable C thunk, NEVER a PE .def forwarder
-// string (e.g. "D3D12GetInterface=d3d12.D3D12GetInterface"). Games such as God of War Ragnarok
-// parse the PE Export Address Table directly and jump to the RVA; a PE forwarder string would
-// jump into ASCII bytes and crash immediately.
 #include <windows.h>
 #include <d3d12.h>
 
@@ -24,7 +17,6 @@ template <typename Fn> static Fn resolve(const char *name) {
 
 extern "C" {
 
-// Exported Agility SDK version symbol (619).
 __declspec(dllexport) extern const UINT D3D12SDKVersion = 619;
 
 HRESULT WINAPI D3D12GetInterface(REFCLSID rclsid, REFIID riid, void **ppvDebug) {
@@ -85,4 +77,4 @@ BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
   return TRUE;
 }
 
-} // extern "C"
+}

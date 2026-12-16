@@ -1,4 +1,3 @@
-// M2 texture test: a full-screen triangle that samples t0 with s0 (point filtering).
 Texture2D<float4> tex : register(t0);
 SamplerState samp : register(s0);
 

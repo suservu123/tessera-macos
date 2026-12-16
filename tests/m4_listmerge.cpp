@@ -1,8 +1,3 @@
-// M4 command lists in one ExecuteCommandLists continue one compute encoder (2026-11-29): the list
-// boundary must still order everything. 8 lists with no barriers between them: a copy initialises the
-// buffer in list 0, each list runs a read-modify-write dispatch over all of it, the last copies it to a
-// readback buffer. Each dispatch reads the other buffer in reverse order (tests/shaders/listinc.hlsl),
-// so any overlap between lists changes the result.
 #include "test_common.hpp"
 #include "listinc_cs.h"
 
@@ -43,7 +38,7 @@ int main() {
   ud.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
   ud.Buffer.NumElements = N;
   ud.Buffer.StructureByteStride = 4;
-  // Tables: [buf, buf2] at 0 (buf -> buf2) and [buf2, buf] at 2 (buf2 -> buf)
+
   const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   ID3D12Resource *order[4] = {buf, buf2, buf2, buf};
   for (UINT d = 0; d < 4; d++) {
@@ -59,8 +54,7 @@ int main() {
     HR(g.dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs[l], nullptr, __uuidof(ID3D12GraphicsCommandList),
                                 (void **)&lists[l]));
     ID3D12GraphicsCommandList *c = lists[l];
-    // Buffers decay to COMMON between lists and are promoted on first use: no barrier between lists.
-    // Inside a list the copy and the dispatch need theirs.
+
     if (l == 0) {
       c->CopyBufferRegion(buf, 0, init, 0, bytes);
       D3D12_RESOURCE_BARRIER b = transition(buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

@@ -1,14 +1,3 @@
-// M4 render passes through barriers (D3D12MTL_PASS_BARRIER_KEEP): a pass goes on through a barrier
-// that names none of its targets. In one command list, K times:
-//   1. pass P draws green into Z[k] (sampled later);
-//   2. barrier Z[k] RENDER_TARGET -> PIXEL_SHADER_RESOURCE (a bound target: P ends);
-//   3. pass Q draws red into the left half of X[k];
-//   4. barrier U RENDER_TARGET <-> PIXEL_SHADER_RESOURCE (U is not bound: Q goes on);
-//   5. the right half of X[k] samples Z[k] (green) in the same pass;
-//   6. barrier X[k] RENDER_TARGET -> PIXEL_SHADER_RESOURCE, X[k] sampled into the left half of Y[k]
-//      (a bound target: Q ends, its stores are seen).
-// A second list starts with barriers on X[k] (targets not yet known: the pass of the list before
-// may go on) and copies X[k] and Y[k] out. X[k] must be red | green, Y[k]'s left half red.
 #include "test_common.hpp"
 #include "fullscreen_ps.h"
 #include "fullscreen_vs.h"
@@ -102,7 +91,7 @@ int main() {
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     for (UINT k = 0; k < K; k++) {
       D3D12_CPU_DESCRIPTOR_HANDLE xr = rtv(3 * k), yr = rtv(3 * k + 1), zr = rtv(3 * k + 2);
-      // 1. P: green into Z
+
       g.list->OMSetRenderTargets(1, &zr, FALSE, nullptr);
       g.list->RSSetViewports(1, &vp);
       g.list->RSSetScissorRects(1, &full);
@@ -110,18 +99,18 @@ int main() {
       g.list->SetPipelineState(solid);
       g.list->SetGraphicsRoot32BitConstants(0, 4, green, 0);
       g.list->DrawInstanced(3, 1, 0, 0);
-      // 2. Z becomes a shader resource (bound: the pass ends)
+
       D3D12_RESOURCE_BARRIER b = transition(z[k], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &b);
-      // 3. Q: red into X's left half
+
       g.list->OMSetRenderTargets(1, &xr, FALSE, nullptr);
       g.list->RSSetScissorRects(1, &left);
       g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
       g.list->DrawInstanced(3, 1, 0, 0);
-      // 4. a barrier on U, not bound (the pass goes on)
+
       b = transition(u, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &b);
-      // 5. X's right half samples Z
+
       g.list->SetGraphicsRootSignature(troot);
       g.list->SetPipelineState(sample);
       g.list->SetGraphicsRootDescriptorTable(0, srv_gpu(2 * k));
@@ -129,7 +118,7 @@ int main() {
       g.list->DrawInstanced(3, 1, 0, 0);
       b = transition(u, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
       g.list->ResourceBarrier(1, &b);
-      // 6. X sampled into Y's left half (X bound: the pass ends)
+
       b = transition(x[k], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &b);
       g.list->OMSetRenderTargets(1, &yr, FALSE, nullptr);
@@ -141,7 +130,6 @@ int main() {
     }
     g.submit_and_wait();
 
-    // read back: the list starts with barriers (bound targets not known yet)
     g.begin();
     for (UINT k = 0; k < K; k++) {
       ID3D12Resource *src_res[2] = {x[k], y[k]};

@@ -1,10 +1,3 @@
-// M4 AAA Features Test:
-//   1. Variable Rate Shading (VRS) Tier 1 (OPTIONS6, RSSetShadingRate, RSSetShadingRateImage)
-//   2. GPU SetPredication (Draw + Compute, EQUAL_ZERO & NOT_EQUAL_ZERO with GPU-written predicate)
-//   3. CopyTiles (64 KiB tiles: buffer <-> reserved buffer & reserved 2D texture)
-//   4. ExecuteIndirect with VERTEX_BUFFER_VIEW + INDEX_BUFFER_VIEW arguments
-//   5. ClearDepthStencilView with partial sub-rect
-//   6. CreateSharedHandle / OpenSharedHandle / OpenSharedHandleByName
 #include "test_common.hpp"
 #include "listinc_cs.h"
 #include "mesh_ps.h"
@@ -25,7 +18,6 @@ int main() {
   ID3D12GraphicsCommandList5 *list5 = nullptr;
   HR(g.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList5), (void **)&list5));
 
-  // ---- 1. VRS Tier 1 (OPTIONS6 + RSSetShadingRate) ----
   {
     D3D12_FEATURE_DATA_D3D12_OPTIONS6 opt6 = {};
     HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS6, &opt6, sizeof(opt6)));
@@ -92,7 +84,6 @@ int main() {
     }
   };
 
-  // Simple triangle PSO (4 root constants tint)
   D3D12_ROOT_PARAMETER tri_p = {};
   tri_p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   tri_p.Constants = {0, 0, 4};
@@ -120,7 +111,6 @@ int main() {
   const float red[4] = {1, 0, 0, 1};
   const float blue[4] = {0, 0, 1, 1};
 
-  // VRS Tier 1 draw test (2x2 -> 1x1)
   {
     g.begin();
     g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
@@ -141,11 +131,10 @@ int main() {
     CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0, "Test 1b: VRS 2x2 draw pixel=(%u,%u,%u)", px[0], px[1], px[2]);
   }
 
-  // ---- 2. GPU SetPredication (Draw + Compute, GPU-written predicate values) ----
   {
     ID3D12Resource *pred_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_STATE_COMMON);
     const D3D12_GPU_VIRTUAL_ADDRESS pva = pred_buf->GetGPUVirtualAddress();
-    // Write 0 at offset 0 (8 bytes), 1 at offset 8 (8 bytes) on the GPU!
+
     D3D12_WRITEBUFFERIMMEDIATE_PARAMETER wip[4] = {
         {pva + 0, 0u}, {pva + 4, 0u}, {pva + 8, 1u}, {pva + 12, 0u},
     };
@@ -161,7 +150,6 @@ int main() {
     g.list->SetGraphicsRootSignature(tri_root);
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
 
-    // EQUAL_ZERO on 0 -> SKIPPED (stays black)
     g.list->SetPredication(pred_buf, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
     g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
     g.list->DrawInstanced(3, 1, 0, 0);
@@ -172,7 +160,6 @@ int main() {
     CHECK(px[0] == 0 && px[1] == 0 && px[2] == 0, "Test 2a: SetPredication EQUAL_ZERO(0) skipped draw: (%u,%u,%u)",
           px[0], px[1], px[2]);
 
-    // EQUAL_ZERO on 1 -> DRAWN (green), then NOT_EQUAL_ZERO on 1 -> SKIPPED (stays green)
     g.begin();
     g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     g.list->RSSetViewports(1, &vp);
@@ -192,7 +179,6 @@ int main() {
     CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0,
           "Test 2b: SetPredication EQUAL_ZERO(1) ran & NOT_EQUAL_ZERO(1) skipped: (%u,%u,%u)", px[0], px[1], px[2]);
 
-    // NOT_EQUAL_ZERO on 0 -> DRAWN (blue)
     g.begin();
     g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
     g.list->RSSetViewports(1, &vp);
@@ -209,7 +195,6 @@ int main() {
     CHECK(px[0] == 0 && px[1] == 0 && px[2] == 255, "Test 2c: SetPredication NOT_EQUAL_ZERO(0) ran: (%u,%u,%u)",
           px[0], px[1], px[2]);
 
-    // Compute Dispatch predication (listinc_cs: b0={k,n}, u0=src, u1=dst)
     D3D12_ROOT_PARAMETER cp[3] = {};
     cp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     cp[0].Constants = {0, 0, 2};
@@ -245,7 +230,7 @@ int main() {
     g.list->SetComputeRoot32BitConstants(0, 2, kn, 0);
     g.list->SetComputeRootUnorderedAccessView(1, csrc->GetGPUVirtualAddress());
     g.list->SetComputeRootUnorderedAccessView(2, cdst->GetGPUVirtualAddress());
-    // Skip dispatch via EQUAL_ZERO(0)
+
     g.list->SetPredication(pred_buf, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
     g.list->Dispatch(1, 1, 1);
     g.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
@@ -263,7 +248,7 @@ int main() {
     g.list->SetComputeRoot32BitConstants(0, 2, kn, 0);
     g.list->SetComputeRootUnorderedAccessView(1, csrc->GetGPUVirtualAddress());
     g.list->SetComputeRootUnorderedAccessView(2, cdst->GetGPUVirtualAddress());
-    // Run dispatch via EQUAL_ZERO(1)
+
     g.list->SetPredication(pred_buf, 8, D3D12_PREDICATION_OP_EQUAL_ZERO);
     g.list->Dispatch(1, 1, 1);
     g.list->SetPredication(nullptr, 0, D3D12_PREDICATION_OP_EQUAL_ZERO);
@@ -279,7 +264,6 @@ int main() {
     crb->Release(); cup->Release(); cdst->Release(); csrc->Release(); cs_pso->Release(); cs_root->Release(); pred_buf->Release();
   }
 
-  // ---- 3. CopyTiles (buffer <-> reserved buffer AND reserved 2D texture) ----
   {
     const UINT64 kTile = 65536;
     D3D12_HEAP_DESC hdesc = {};
@@ -321,7 +305,6 @@ int main() {
     for (UINT i = 0; i < kTile / 4; i++) u[i] = 0xA5000000u ^ (i * 2654435761u);
     tup->Unmap(0, nullptr);
 
-    // 3a: CopyTiles on reserved buffer
     g.begin();
     g.list->CopyTiles(tbuf, &tc0, &ts1, tup, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
     auto tb = transition(tbuf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
@@ -335,7 +318,6 @@ int main() {
     trb->Unmap(0, nullptr);
     CHECK(buf_ok, "Test 3a: CopyTiles reserved buffer roundtrip");
 
-    // 3b: CopyTiles on reserved 2D texture (128x128 RGBA8 = 1 tile)
     D3D12_TILE_REGION_SIZE ts_box = {1, TRUE, 1, 1, 1};
     g.begin();
     g.list->CopyTiles(ttex, &tc0, &ts_box, tup, 0, D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE);
@@ -352,7 +334,6 @@ int main() {
     trb->Release(); tup->Release(); ttex->Release(); tbuf->Release(); theap->Release();
   }
 
-  // ---- 4 & 5: Mesh PSO for ExecuteIndirect(VBV+IBV) AND ClearDepthStencilView(rects) ----
   {
     D3D12_ROOT_PARAMETER mp = {};
     mp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -385,7 +366,6 @@ int main() {
     ID3D12PipelineState *mpso = nullptr;
     HR(g.dev->CreateGraphicsPipelineState(&mpd, __uuidof(ID3D12PipelineState), (void **)&mpso));
 
-    // Full-screen quad at z = 0.5, bright green
     const MeshVertex verts[4] = {
         {-1.f,  1.f, 0.5f, 0.f, 1.f, 0.f, 1.f},
         { 1.f,  1.f, 0.5f, 0.f, 1.f, 0.f, 1.f},
@@ -404,7 +384,6 @@ int main() {
     HR(ib->Map(0, nullptr, &m)); memcpy(m, indices, sizeof(indices)); memcpy((uint8_t *)m + 128, inst_off, sizeof(inst_off)); ib->Unmap(0, nullptr);
     HR(cb->Map(0, nullptr, &m)); memcpy(m, &frame, sizeof(frame)); cb->Unmap(0, nullptr);
 
-    // ---- Test 4: ExecuteIndirect with VERTEX_BUFFER_VIEW + INDEX_BUFFER_VIEW ----
     D3D12_INDIRECT_ARGUMENT_DESC ei_args[4] = {};
     ei_args[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
     ei_args[0].VertexBuffer.Slot = 0;
@@ -440,7 +419,7 @@ int main() {
     g.list->SetGraphicsRootSignature(mroot);
     g.list->SetGraphicsRootConstantBufferView(0, cb->GetGPUVirtualAddress());
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
-    // Note: intentionally NOT calling IASetVertexBuffers / IASetIndexBuffer!
+
     g.list->ExecuteIndirect(csig, 1, arg_buf, 0, nullptr, 0);
     g.submit_and_wait();
     uint8_t px[4] = {};
@@ -448,7 +427,6 @@ int main() {
     CHECK(px[0] == 0 && px[1] == 255 && px[2] == 0,
           "Test 4: ExecuteIndirect VBV+IBV draw pixel=(%u,%u,%u)", px[0], px[1], px[2]);
 
-    // ---- Test 5: ClearDepthStencilView with partial sub-rect ----
     D3D12_RECT left_half = {0, 0, (LONG)(W / 2), (LONG)H};
     g.begin();
     g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
@@ -473,9 +451,20 @@ int main() {
     arg_buf->Release(); csig->Release(); cb->Release(); ib->Release(); vb->Release(); mpso->Release(); mroot->Release();
   }
 
-  // ---- 6. CreateSharedHandle / OpenSharedHandle / OpenSharedHandleByName ----
   {
-    ID3D12Resource *sbuf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 4096, D3D12_RESOURCE_STATE_COMMON);
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+    D3D12_RESOURCE_DESC rd = {};
+    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    rd.Width = 4096;
+    rd.Height = 1;
+    rd.DepthOrArraySize = 1;
+    rd.MipLevels = 1;
+    rd.SampleDesc.Count = 1;
+    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    ID3D12Resource *sbuf = nullptr;
+    HR(g.dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_SHARED, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr,
+                                      __uuidof(ID3D12Resource), (void **)&sbuf));
     HANDLE h1 = nullptr, h2 = nullptr;
     HR(g.dev->CreateSharedHandle(sbuf, nullptr, GENERIC_ALL, L"TesseraSharedBufTest", &h1));
     HR(g.dev->OpenSharedHandleByName(L"TesseraSharedBufTest", GENERIC_ALL, &h2));

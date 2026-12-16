@@ -1,21 +1,3 @@
-// M4 deferred clears (a clear becomes the next render pass's load action).
-//  1. ClearRenderTargetView red, then a draw into the left half only (viewport): left = tint,
-//     right = red (the clear must survive where nothing is drawn).
-//  2. ClearRenderTargetView blue, then CopyTextureRegion (no draw): blue (pending clear flushed).
-//  3. ClearDepthStencilView 0 then a draw at z = 0 with LESS: nothing passes, colour stays the
-//     red clear; ClearDepthStencilView 1: the draw passes.
-//  4. Two clears of the same target before a draw: the second wins.
-//  5. A clear with a rect changes only the rect.
-//  6. A clear whose rect covers the whole target (deferred like a rect-less clear), then a draw.
-//  7. Clears of three targets (two of one size, one smaller) flushed by a copy: each keeps its own
-//     colour (the two of one size share one pass).
-//  8. Whole clear, then a rect clear, then a draw into the left half with depth bound: the rect clear
-//     is drawn at the start of the draw's pass (left green, rect blue, rest red).
-//  9. The same with the cleared target bound as the second render target of a pass whose draw writes
-//     only the first: the rect clear writes attachment 1 only.
-// 10. ClearRTV + ClearDSV followed by a disjoint CopyBufferRegion before Draw (and before
-//     CopyTextureRegion with no draw): deferred clears survive the buffer copy, fold cleanly into
-//     the draw pass, and still flush properly when followed only by CopyTextureRegion.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -106,7 +88,6 @@ int main() {
   };
   uint8_t l[4], r[4];
 
-  // 1.
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
   draw_left(pso, false);
@@ -118,7 +99,6 @@ int main() {
         "clear then a draw into the left half: left %u,%u,%u right %u,%u,%u (want green, red)", l[0], l[1], l[2], r[0], r[1],
         r[2]);
 
-  // 2.
   g.begin();
   g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
   copy_out();
@@ -126,7 +106,6 @@ int main() {
   read(28, 8, r);
   CHECK(r[2] == 255 && r[0] == 0, "clear then a copy, no draw: %u,%u,%u (want blue)", r[0], r[1], r[2]);
 
-  // 3.
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
   g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 0.0f, 0, 0, nullptr);
@@ -144,8 +123,6 @@ int main() {
   read(4, 8, l);
   CHECK(l[1] == 255 && l[0] == 0, "depth cleared to 1, draw at z 0 with LESS: %u,%u,%u (want green)", l[0], l[1], l[2]);
 
-  // 10. A pass draws into the target, then a whole clear and another draw into the left half: the first pass's store is
-  // dropped (D3D12MTL_STORE_DONTCARE), the clear must still win everywhere the second draw leaves alone.
   g.begin();
   draw_left(pso, false);
   g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
@@ -157,7 +134,6 @@ int main() {
   CHECK(l[1] == 255 && l[2] == 0 && r[2] == 255 && r[0] == 0,
         "draw, whole clear, draw: left %u,%u,%u right %u,%u,%u (want green, blue)", l[0], l[1], l[2], r[0], r[1], r[2]);
 
-  // 11. The same with a copy instead of the second draw: all blue.
   g.begin();
   draw_left(pso, false);
   g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
@@ -168,7 +144,6 @@ int main() {
   CHECK(l[2] == 255 && l[1] == 0 && r[2] == 255 && r[0] == 0, "draw, whole clear, copy: left %u,%u,%u right %u,%u,%u (want blue)", l[0],
         l[1], l[2], r[0], r[1], r[2]);
 
-  // 4.
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
   g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
@@ -178,7 +153,6 @@ int main() {
   read(28, 8, r);
   CHECK(r[2] == 255 && r[0] == 0, "two clears before a draw: right half %u,%u,%u (want blue)", r[0], r[1], r[2]);
 
-  // 5. Clear with rects: red everywhere, then blue in a rect at (20,4)-(30,12) only
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
   D3D12_RECT rc = {20, 4, 30, 12};
@@ -191,7 +165,6 @@ int main() {
   CHECK(in[2] == 255 && in[0] == 0 && out[0] == 255 && out[2] == 0,
         "clear with a rect: inside %u,%u,%u (want blue), outside %u,%u,%u (want red)", in[0], in[1], in[2], out[0], out[1], out[2]);
 
-  // 6.
   g.begin();
   D3D12_RECT whole = {0, 0, (LONG)W + 8, (LONG)H + 8};
   g.list->ClearRenderTargetView(rtv, blue, 1, &whole);
@@ -203,7 +176,6 @@ int main() {
   CHECK(l[1] == 255 && l[2] == 0 && r[2] == 255 && r[0] == 0,
         "whole-rect clear then a draw: left %u,%u,%u right %u,%u,%u (want green, blue)", l[0], l[1], l[2], r[0], r[1], r[2]);
 
-  // 7.
   {
     D3D12_RESOURCE_DESC sd = td;
     sd.Width = W / 2;
@@ -259,7 +231,6 @@ int main() {
     rt2->Release();
   }
 
-  // 8.
   g.begin();
   g.list->ClearRenderTargetView(rtv, red, 0, nullptr);
   g.list->ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
@@ -274,7 +245,6 @@ int main() {
         "rect clear before a draw: left %u,%u,%u rect %u,%u,%u outside %u,%u,%u (want green, blue, red)", l[0], l[1], l[2], in[0],
         in[1], in[2], out[0], out[1], out[2]);
 
-  // 9.
   {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC md = pd;
     md.NumRenderTargets = 2;
@@ -318,7 +288,6 @@ int main() {
     mpso->Release();
   }
 
-  // 10. Deferred RTV/DSV clears kept across a disjoint CopyBufferRegion before Draw (and flushed before CopyTextureRegion).
   {
     ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *gpu_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64, D3D12_RESOURCE_STATE_COPY_DEST);
@@ -348,7 +317,6 @@ int main() {
       CHECK(rm[i] == 0xC0010000u + i, "clear + CopyBufferRegion payload[%u] = 0x%x (want 0x%x)", i, rm[i], 0xC0010000u + i);
     buf_rb->Unmap(0, nullptr);
 
-    // No-draw path: ClearRTV -> disjoint CopyBufferRegion -> CopyTextureRegion must still flush the clear.
     g.begin();
     g.list->ClearRenderTargetView(rtv, blue, 0, nullptr);
     bb = transition(gpu_buf, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);

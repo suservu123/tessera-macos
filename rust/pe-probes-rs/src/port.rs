@@ -1,5 +1,3 @@
-//! The Rust port of `steam-tool/pe_probes.py`.
-
 #![forbid(unsafe_code)]
 
 fn u16_le(buf: &[u8], off: usize) -> Option<u16> {
@@ -57,7 +55,6 @@ fn format_one_decimal_ties_to_even(val: f64) -> String {
     format!("{}.{}", tenths / 10, tenths % 10)
 }
 
-/// Port of `has_dualsense_bytes` (`steam-tool/pe_probes.py:10`).
 pub fn has_dualsense_bytes(data: Vec<u8>) -> Result<bool, String> {
     const UTF16_DS: &[u8] = b"D\0u\0a\0l\0S\0e\0n\0s\0e\0";
     Ok(find_subslice(&data, b"DualSense").is_some() || find_subslice(&data, UTF16_DS).is_some())
@@ -154,7 +151,6 @@ fn pe_uses_mscoree_slice(data: &[u8]) -> Option<bool> {
     Some(false)
 }
 
-/// Port of `pe_uses_mscoree` (`steam-tool/pe_probes.py:15`).
 pub fn pe_uses_mscoree(data: Vec<u8>) -> Result<bool, String> {
     Ok(pe_uses_mscoree_slice(&data).unwrap_or(false))
 }
@@ -198,7 +194,6 @@ fn pe_malloc_compact_slice(data: &[u8]) -> Option<String> {
     Some(String::new())
 }
 
-/// Port of `pe_malloc_compact_mb` (`steam-tool/pe_probes.py:81`).
 pub fn pe_malloc_compact_mb(data: Vec<u8>) -> Result<String, String> {
     Ok(pe_malloc_compact_slice(&data).unwrap_or_default())
 }
@@ -215,12 +210,10 @@ fn pe_is_32bit_slice(data: &[u8]) -> Option<bool> {
     Some(u16_le(data, pe + 24)? == 0x10B)
 }
 
-/// Port of `pe_is_32bit` (`steam-tool/pe_probes.py:107`).
 pub fn pe_is_32bit(data: Vec<u8>) -> Result<bool, String> {
     Ok(pe_is_32bit_slice(&data).unwrap_or(false))
 }
 
-/// Port of `ags_version_str` (`steam-tool/pe_probes.py:119`).
 pub fn ags_version_str(data: Vec<u8>) -> Result<String, String> {
     let ms = find_subslice(&data, b"\xbd\x04\xef\xfe")
         .and_then(|j| j.checked_add(8))
@@ -229,7 +222,6 @@ pub fn ags_version_str(data: Vec<u8>) -> Result<String, String> {
     Ok(format!("{}.{}", ms >> 16, ms & 0xffff))
 }
 
-/// Port of `vi_fonts_reg_bytes` (`steam-tool/pe_probes.py:125`).
 pub fn vi_fonts_reg_bytes() -> Result<Vec<u8>, String> {
     let subs = [
         ("Segoe UI", "Helvetica Neue"),
@@ -311,8 +303,8 @@ mod tests {
         pe64[..2].copy_from_slice(b"MZ");
         pe64[0x3c] = 0x40;
         pe64[0x40..0x44].copy_from_slice(b"PE\0\0");
-        pe64[0x54..0x56].copy_from_slice(&0xF0u16.to_le_bytes()); // optsz = 240
-        pe64[0x56..0x58].copy_from_slice(&1u16.to_le_bytes()); // IMAGE_FILE_RELOCS_STRIPPED
+        pe64[0x54..0x56].copy_from_slice(&0xF0u16.to_le_bytes());
+        pe64[0x56..0x58].copy_from_slice(&1u16.to_le_bytes());
         pe64[0x58..0x5A].copy_from_slice(&0x20Bu16.to_le_bytes());
         pe64[0x58 + 24..0x58 + 32].copy_from_slice(&0x0001_4000_0000_u64.to_le_bytes());
         pe64[0x58 + 56..0x58 + 60].copy_from_slice(&(32u32 * 1024 * 1024).to_le_bytes());

@@ -23,4 +23,4 @@ HRESULT query_dxgi_format_plane_count(DXGI_FORMAT fmt, UINT8 &planes);
 bool can_resource_have_depth_stencil(DXGI_FORMAT fmt);
 bool can_resource_have_render_target(DXGI_FORMAT fmt);
 
-} // namespace d3d12mtl
+}

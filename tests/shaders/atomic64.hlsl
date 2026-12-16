@@ -1,6 +1,3 @@
-// M4 64-bit atomic emulation test: 4096 threads InterlockedMax into 128 pixels of a
-// RWTexture2D<uint64_t> (R32G32_UINT), depth in the high word and a unique id in the low word,
-// as Nanite's visibility buffer does. Some depths tie, so the id decides.
 RWTexture2D<uint64_t> V : register(u0);
 
 uint hash(uint x) {

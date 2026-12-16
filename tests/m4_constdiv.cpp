@@ -1,17 +1,10 @@
-// M4 Mullion P1.7 verification test:
-//  1. MUL-01: D3D12CreateDevice(ppDevice == nullptr) returns S_FALSE with 0 backend calls,
-//     and live D3D12CreateDevice calls return the same singleton ID3D12Device.
-//  2. MUL-03: 32-bit constant dividends (udiv/urem/sdiv/srem) produce bit-exact results on macOS 27.3
-//     (specifically 0xfffffffeu / 3 == 0x55555554 across 4096 divisors).
-//  3. MUL-05: Typed R8G8B8A8_UNORM RT viewed as R8G8B8A8_UNORM_SRGB RTV + SRV works under MTL_DEBUG_LAYER=1
-//     without MTLTextureUsagePixelFormatView (preserving lossless framebuffer compression).
 #include "test_common.hpp"
 #include "constdiv_cs.h"
 
 #include <cstdint>
 
 int main() {
-  // 1. MUL-01: null ppDevice probe does zero backend calls
+
   const uint64_t calls0 = d3d12mtl_debug_backend_calls();
   HRESULT hr_probe = D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), nullptr);
   CHECK(hr_probe == S_FALSE, "MUL-01: D3D12CreateDevice(ppDevice=nullptr) -> S_FALSE (%#x)", (unsigned)hr_probe);
@@ -21,13 +14,11 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // MUL-01: live singleton check
   ID3D12Device *dev2 = nullptr;
   HR(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, __uuidof(ID3D12Device), (void **)&dev2));
   CHECK(dev2 == g.dev, "MUL-01: second D3D12CreateDevice returns live singleton (%p == %p)", (void *)dev2, (void *)g.dev);
   if (dev2) dev2->Release();
 
-  // 1b. P1.2 (GAP-A-02): Agility SDK 619 + ID3D12SDKConfiguration1 + ID3D12DeviceFactory
   {
     static constexpr GUID kClsidSdk = {0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
     static constexpr GUID kClsidFac = {0x114863bf, 0xc386, 0x4aee, {0xb3, 0x9d, 0x8f, 0x0b, 0xbb, 0x06, 0x29, 0x55}};
@@ -55,7 +46,6 @@ int main() {
     if (fac2) fac2->Release();
   }
 
-  // 2. MUL-03: 32-bit constant dividends
   const UINT N = 4096;
   D3D12_DESCRIPTOR_RANGE ranges[2] = {};
   ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -80,7 +70,7 @@ int main() {
 
   uint32_t *in_p = nullptr;
   HR(in_buf->Map(0, nullptr, (void **)&in_p));
-  for (UINT i = 0; i < N; i++) in_p[i] = i + 1; // divisors 1..4096 (includes 3, 5, 6, 7, ...)
+  for (UINT i = 0; i < N; i++) in_p[i] = i + 1;
   in_buf->Unmap(0, nullptr);
 
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
@@ -103,7 +93,6 @@ int main() {
   ch.ptr += inc;
   g.dev->CreateUnorderedAccessView(out_buf, nullptr, &uav, ch);
 
-  // 3. MUL-05: Typed R8G8B8A8_UNORM RT viewed as R8G8B8A8_UNORM_SRGB (no PixelFormatView)
   D3D12_HEAP_PROPERTIES def_hp = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
                             D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};

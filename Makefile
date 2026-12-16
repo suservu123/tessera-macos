@@ -20,8 +20,8 @@ STUB_IFACES := ID3D12Device10 ID3D12CommandQueue ID3D12CommandAllocator ID3D12Gr
 FRONTEND := $(B)/obj/device.o $(B)/obj/objects.o $(B)/obj/cmdlist.o $(B)/obj/pipeline.o $(B)/obj/descriptors.o \
             $(B)/obj/device_ext.o $(B)/obj/features.o $(B)/obj/indirect.o $(B)/obj/dxbc_validate.o \
             $(B)/obj/pipeline_library.o $(B)/obj/fence.o $(B)/obj/tiled.o $(B)/obj/render_pass.o \
-            $(B)/obj/format_caps.o $(B)/obj/view_validate.o $(B)/obj/dxguids.o
-BACKEND  := $(B)/obj/backend.o $(B)/obj/metalfx.o $(B)/obj/dxmfsr.o $(B)/obj/raytracing.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/dxm_fg_next.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o $(B)/obj/dxil_lower_msc.o $(B)/obj/compiler_guard.o
+            $(B)/obj/format_caps.o $(B)/obj/view_validate.o $(B)/obj/bundle.o $(B)/obj/rootsig_deserialize.o $(B)/obj/heap_import.o $(B)/obj/device_v11_v15.o $(B)/obj/query_stats.o $(B)/obj/rootsig_cover.o $(B)/obj/castable_validate.o $(B)/obj/desc_sidecar.o $(B)/obj/feedback.o $(B)/obj/shared_handle.o $(B)/obj/dxil_rdat.o $(B)/obj/state_object.o $(B)/obj/dxguids.o
+BACKEND  := $(B)/obj/backend.o $(B)/obj/depth_copy.o $(B)/obj/depth_bounds.o $(B)/obj/rgb32_copy.o $(B)/obj/resolve_compute.o $(B)/obj/pred_ops.o $(B)/obj/min_lod_shadow.o $(B)/obj/bc_cast_shadow.o $(B)/obj/bc_snorm_shadow.o $(B)/obj/vb_bounds.o $(B)/obj/metalfx.o $(B)/obj/metalfx_async.o $(B)/obj/ps_rootconst_spec.o $(B)/obj/memory_keeper.o $(B)/obj/dxmfsr.o $(B)/obj/raytracing.o $(B)/obj/dxr_pipeline.o $(B)/obj/resources.o $(B)/obj/shader.o $(B)/obj/present.o $(B)/obj/framegen.o $(B)/obj/anr_runtime.o $(B)/obj/dxm_fg_next.o $(B)/obj/nanite.o $(B)/obj/peek.o $(B)/obj/hud.o $(B)/obj/pacing.o $(B)/obj/dxil_patch.o $(B)/obj/dxil_lower_msc.o $(B)/obj/dxil_conformance_passes.o $(B)/obj/dxil_atomic64_buf.o $(B)/obj/dxil_atomic64_full.o $(B)/obj/atomic64_locks.o $(B)/obj/sampler_feedback.o $(B)/obj/dxil_wave64.o $(B)/obj/dxil_viewport_idx.o $(B)/obj/dxil_patch_id.o $(B)/obj/dxil_inline_calls.o $(B)/obj/dxil_msaa_emu.o $(B)/obj/dxil_float_blend.o $(B)/obj/dxil_vtx_norm.o $(B)/obj/dxil_cmp_sample.o $(B)/obj/dxil_null_uav_guard.o $(B)/obj/dxil_dxr_reporthit.o $(B)/obj/dxil_view_id.o $(B)/obj/dxil_ps_msaa_uav.o $(B)/obj/dxil_early_depth.o $(B)/obj/desc_sidecar_bk.o $(B)/obj/dxil_desc_sidecar.o $(B)/obj/dxil_sampler_sidecar.o $(B)/obj/dxil_feedback.o $(B)/obj/dxil_vrs.o $(B)/obj/vrs_tier2.o $(B)/obj/shared_sync.o $(B)/obj/metal_interop_d3d12.o $(B)/obj/depth_bias_emu.o $(B)/obj/viewport_reach.o $(B)/obj/msaa_sample_pos.o $(B)/obj/tir_forced_samples.o $(B)/obj/tess_ref.o $(B)/obj/dxil_tess_ref.o $(B)/obj/dxil_point_gs_vs.o $(B)/obj/dxil_coherent_loop.o $(B)/obj/dxil_psout_cast.o $(B)/obj/dxil_d24_quant.o $(B)/obj/dxil_gs_limit.o $(B)/obj/dxil_gs_point_emit.o $(B)/obj/dxil_mesh_grid.o $(B)/obj/dxil_raw_load_split.o $(B)/obj/dxil_cull_prim.o $(B)/obj/dxil_raster_line.o $(B)/obj/dxil_conservative.o $(B)/obj/dxil_so_gs.o $(B)/obj/dxil_wave_helpers.o $(B)/obj/dxil_sm67.o $(B)/obj/dxil_denorm_preserve.o $(B)/obj/ia_strip_expand.o $(B)/obj/so_runtime.o $(B)/obj/pstat_runtime.o $(B)/obj/compiler_guard.o
 DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
 DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS  := $(wildcard include/*.h src/common/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc)
@@ -39,6 +39,130 @@ $(B)/obj/dxil_patch.o: src/backend/dxil_patch.cpp rust/dxil-patch-ffi/include/dx
 
 $(B)/obj/dxil_lower_msc.o: src/backend/dxil_lower_msc.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_conformance_passes.o: src/backend/dxil_conformance_passes.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_atomic64_buf.o: src/backend/dxil_atomic64_buf.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_atomic64_full.o: src/backend/dxil_atomic64_full.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_wave64.o: src/backend/dxil_wave64.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_viewport_idx.o: src/backend/dxil_viewport_idx.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_patch_id.o: src/backend/dxil_patch_id.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_inline_calls.o: src/backend/dxil_inline_calls.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_msaa_emu.o: src/backend/dxil_msaa_emu.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_float_blend.o: src/backend/dxil_float_blend.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_vtx_norm.o: src/backend/dxil_vtx_norm.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_cmp_sample.o: src/backend/dxil_cmp_sample.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_null_uav_guard.o: src/backend/dxil_null_uav_guard.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_dxr_reporthit.o: src/backend/dxil_dxr_reporthit.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_view_id.o: src/backend/dxil_view_id.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_ps_msaa_uav.o: src/backend/dxil_ps_msaa_uav.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_early_depth.o: src/backend/dxil_early_depth.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_desc_sidecar.o: src/backend/dxil_desc_sidecar.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_sampler_sidecar.o: src/backend/dxil_sampler_sidecar.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_feedback.o: src/backend/dxil_feedback.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_vrs.o: src/backend/dxil_vrs.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_coherent_loop.o: src/backend/dxil_coherent_loop.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_tess_ref.o: src/backend/dxil_tess_ref.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_point_gs_vs.o: src/backend/dxil_point_gs_vs.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/shared_sync.o: src/backend/shared_sync.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/metal_interop_d3d12.o: src/backend/metal_interop_d3d12.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/msaa_sample_pos.o: src/backend/msaa_sample_pos.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/tir_forced_samples.o: src/backend/tir_forced_samples.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_psout_cast.o: src/backend/dxil_psout_cast.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_d24_quant.o: src/backend/dxil_d24_quant.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_gs_limit.o: src/backend/dxil_gs_limit.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_gs_point_emit.o: src/backend/dxil_gs_point_emit.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_mesh_grid.o: src/backend/dxil_mesh_grid.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(B)/obj/dxil_raw_load_split.o: src/backend/dxil_raw_load_split.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_cull_prim.o: src/backend/dxil_cull_prim.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_raster_line.o: src/backend/dxil_raster_line.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_conservative.o: src/backend/dxil_conservative.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_so_gs.o: src/backend/dxil_so_gs.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_wave_helpers.o: src/backend/dxil_wave_helpers.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_sm67.o: src/backend/dxil_sm67.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/dxil_denorm_preserve.o: src/backend/dxil_denorm_preserve.cpp $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -c $< -o $@
+$(B)/obj/ia_strip_expand.o: src/backend/ia_strip_expand.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/so_runtime.o: src/backend/so_runtime.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/pstat_runtime.o: src/backend/pstat_runtime.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(OBJCXXFLAGS) -c $< -o $@
+
+$(B)/obj/desc_sidecar_bk.o: src/backend/desc_sidecar_bk.mm $(HEADERS) | $(B)/obj
+	$(CXX) $(CXXFLAGS) -fobjc-arc -c $< -o $@
 
 $(B)/obj/compiler_guard.o: src/backend/compiler_guard.cpp $(HEADERS) | $(B)/obj
 	$(CXX) $(CXXFLAGS) -c $< -o $@

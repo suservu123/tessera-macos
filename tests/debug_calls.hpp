@@ -1,5 +1,3 @@
-// The d3d12mtl-only export that counts PE->unix transitions. Windows builds look it up at run
-// time, so tests link against any d3d12 import library (x86-64 programs use mingw's).
 #pragma once
 #include <cstdint>
 #ifdef _WIN32

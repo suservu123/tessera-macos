@@ -1,4 +1,7 @@
 #include "frontend.hpp"
+#include "desc_sidecar.hpp"
+#include "castable_validate.hpp"
+#include "format_caps.hpp"
 
 #include <algorithm>
 #include <vector>
@@ -6,21 +9,44 @@
 namespace d3d12mtl {
 
 d3dmtl_handle Heap::ensure_mtl_heap() {
-  if (heap_) return heap_;
+  if (!storage_) {
+    storage_ = std::make_shared<HeapStorage>();
+    storage_->device_handle = device()->handle();
+  }
+  if (storage_->heap) return storage_->heap;
   d3dmtl_heap_create a = {};
   a.device = device()->handle();
   a.size = std::max<UINT64>(desc_.SizeInBytes, 65536);
   a.storage = D3DMTL_STORAGE_PRIVATE;
-  if (backend_call(D3DMTL_CALL_HEAP_CREATE, &a) == D3DMTL_OK) heap_ = a.heap;
-  return heap_;
+  if (backend_call(D3DMTL_CALL_HEAP_CREATE, &a) == D3DMTL_OK) storage_->heap = a.heap;
+  return storage_->heap;
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreateReservedResource(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES,
-                                                         const D3D12_CLEAR_VALUE *, REFIID riid, void **ppv) {
+                                                         const D3D12_CLEAR_VALUE *clear, REFIID riid, void **ppv) {
+  if (ppv) *ppv = nullptr;
   if (!desc) return E_INVALIDARG;
   if (!supports_placement_sparse()) return E_NOTIMPL;
+  if (desc->Dimension == D3D12_RESOURCE_DIMENSION_BUFFER) {
+    if (desc->Layout != D3D12_TEXTURE_LAYOUT_ROW_MAJOR || clear != nullptr) return E_INVALIDARG;
+    if (desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) return E_INVALIDARG;
+  } else {
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE1D) return E_INVALIDARG;
+    if (desc->Layout != D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE) return E_INVALIDARG;
+    D3D12_FORMAT_SUPPORT1 s1 = D3D12_FORMAT_SUPPORT1_NONE;
+    D3D12_FORMAT_SUPPORT2 s2 = D3D12_FORMAT_SUPPORT2_NONE;
+    if (FAILED(query_dxgi_format_support(desc->Format, s1, s2)) || !(s2 & D3D12_FORMAT_SUPPORT2_TILED))
+      return E_INVALIDARG;
+    if (desc->Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D && !(s1 & D3D12_FORMAT_SUPPORT1_TEXTURE3D))
+      return E_INVALIDARG;
+    if ((desc->Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) &&
+        !is_typeless_dxgi_format(desc->Format) && !is_typed_uav_dxgi_format(desc->Format))
+      return E_INVALIDARG;
+  }
   D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
-  return make_resource(this, hp, D3D12_HEAP_FLAG_NONE, *desc, Placement(), false, true, riid, ppv);
+  HRESULT hr = make_resource(this, hp, D3D12_HEAP_FLAG_NONE, *desc, Placement(), false, true, riid, ppv);
+  if (SUCCEEDED(hr) && ppv && *ppv) sidecar_ensure_residency(static_cast<Resource *>(*ppv));
+  return hr;
 }
 
 HRESULT STDMETHODCALLTYPE Device::CreateReservedResource1(const D3D12_RESOURCE_DESC *desc, D3D12_RESOURCE_STATES s,
@@ -29,10 +55,12 @@ HRESULT STDMETHODCALLTYPE Device::CreateReservedResource1(const D3D12_RESOURCE_D
   return CreateReservedResource(desc, s, c, riid, ppv);
 }
 
-HRESULT STDMETHODCALLTYPE Device::CreateReservedResource2(const D3D12_RESOURCE_DESC *desc, D3D12_BARRIER_LAYOUT,
+HRESULT STDMETHODCALLTYPE Device::CreateReservedResource2(const D3D12_RESOURCE_DESC *desc, D3D12_BARRIER_LAYOUT layout,
                                                           const D3D12_CLEAR_VALUE *, ID3D12ProtectedResourceSession *,
-                                                          UINT32 castable, const DXGI_FORMAT *, REFIID riid, void **ppv) {
+                                                          UINT32 castable, const DXGI_FORMAT *castable_formats, REFIID riid, void **ppv) {
+  if (ppv) *ppv = nullptr;
   if (!desc) return E_INVALIDARG;
+  if (!validate_castable_resource(*desc, layout, true, castable, castable_formats)) return E_INVALIDARG;
   if (!supports_placement_sparse()) return E_NOTIMPL;
   D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_DEFAULT};
   return make_resource(this, hp, D3D12_HEAP_FLAG_NONE, *desc, Placement(), castable > 0, true, riid, ppv);
@@ -49,6 +77,7 @@ struct Tiling {
   std::vector<Mip> mip;
   uint32_t std_total = 0, per_slice = 0;
   bool buffer = false;
+  bool is_3d = false;
 };
 
 Tiling make_tiling(Resource *r) {
@@ -61,6 +90,7 @@ Tiling make_tiling(Resource *r) {
     t.std_total = t.per_slice = n;
     return t;
   }
+  t.is_3d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
   t.tw = r->sparse_tile_w; t.th = r->sparse_tile_h; t.td = r->sparse_tile_d;
   t.mips = d.MipLevels;
   t.slices = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1 : d.DepthOrArraySize;
@@ -82,17 +112,21 @@ Tiling make_tiling(Resource *r) {
 uint64_t tile_index(const Tiling &t, const D3D12_TILED_RESOURCE_COORDINATE &c) {
   if (t.buffer) return c.X;
   uint32_t mip = c.Subresource % t.mips, slice = c.Subresource / t.mips;
-  uint64_t base = (uint64_t)slice * t.per_slice;
-  if (mip >= t.std_mips) return base + t.std_total + c.X;
+  if (mip >= t.std_mips) return (uint64_t)t.slices * t.std_total + (uint64_t)slice * t.tail_tiles + c.X;
   const Tiling::Mip &m = t.mip[mip];
-  return base + m.start + ((uint64_t)c.Z * m.h + c.Y) * m.w + c.X;
+  return (uint64_t)slice * t.std_total + m.start + ((uint64_t)c.Z * m.h + c.Y) * m.w + c.X;
 }
 
 struct TilePos { uint32_t level, slice, x, y, z; bool tail; };
 TilePos tile_pos(const Tiling &t, uint64_t idx) {
   if (t.buffer) return {0, 0, (uint32_t)idx, 0, 0, false};
-  uint32_t slice = (uint32_t)(idx / t.per_slice), r = (uint32_t)(idx % t.per_slice);
-  if (r >= t.std_total) return {t.std_mips, slice, r - t.std_total, 0, 0, true};
+  const uint64_t all_std = (uint64_t)t.slices * t.std_total;
+  if (idx >= all_std) {
+    const uint64_t tr = idx - all_std;
+    const uint32_t tt = std::max<uint32_t>(1, t.tail_tiles);
+    return {t.std_mips, (uint32_t)(tr / tt), (uint32_t)(tr % tt), 0, 0, true};
+  }
+  uint32_t slice = (uint32_t)(idx / t.std_total), r = (uint32_t)(idx % t.std_total);
   for (uint32_t m = 0; m < t.std_mips; m++) {
     const Tiling::Mip &mp = t.mip[m];
     if (r < mp.start + mp.w * mp.h * mp.d) {
@@ -111,16 +145,21 @@ void region_tiles(const Tiling &t, const D3D12_TILED_RESOURCE_COORDINATE &c, con
     return;
   }
   uint32_t mip = t.buffer ? 0 : c.Subresource % t.mips, slice = t.buffer ? 0 : c.Subresource / t.mips;
-  uint64_t base = (uint64_t)slice * t.per_slice;
   if (!t.buffer && mip >= t.std_mips) {
-    for (UINT x = 0; x < sz.Width; x++) out.push_back(base + t.std_total + c.X + x);
+    for (UINT z = 0; z < sz.Depth; z++) {
+      const uint64_t tb = (uint64_t)t.slices * t.std_total + (uint64_t)(slice + z) * t.tail_tiles;
+      for (UINT x = 0; x < sz.Width; x++) out.push_back(tb + c.X + x);
+    }
     return;
   }
   const Tiling::Mip &m = t.mip[mip];
-  for (UINT z = 0; z < sz.Depth; z++)
+  for (UINT z = 0; z < sz.Depth; z++) {
+    const uint64_t sb = (!t.buffer && !t.is_3d) ? (uint64_t)(slice + z) * t.std_total : (uint64_t)slice * t.std_total;
+    const uint64_t zz = (!t.buffer && !t.is_3d) ? (uint64_t)c.Z : (uint64_t)(c.Z + z);
     for (UINT y = 0; y < sz.Height; y++)
       for (UINT x = 0; x < sz.Width; x++)
-        out.push_back(base + m.start + ((uint64_t)(c.Z + z) * m.h + c.Y + y) * m.w + c.X + x);
+        out.push_back(sb + m.start + (zz * m.h + c.Y + y) * m.w + c.X + x);
+  }
 }
 
 std::vector<d3dmtl_tile_op> tile_ops(const Tiling &t, const std::vector<std::pair<uint64_t, int64_t>> &tiles) {
@@ -150,7 +189,7 @@ std::vector<d3dmtl_tile_op> tile_ops(const Tiling &t, const std::vector<std::pai
   }
   return ops;
 }
-} // namespace
+}
 
 void STDMETHODCALLTYPE Device::GetResourceTiling(ID3D12Resource *res, UINT *num_tiles, D3D12_PACKED_MIP_INFO *packed,
                                                  D3D12_TILE_SHAPE *shape, UINT *num_sub, UINT first_sub,
@@ -168,8 +207,8 @@ void STDMETHODCALLTYPE Device::GetResourceTiling(ID3D12Resource *res, UINT *num_
   if (packed) {
     packed->NumStandardMips = (UINT8)t.std_mips;
     packed->NumPackedMips = (UINT8)(t.buffer ? 0 : t.mips - t.std_mips);
-    packed->NumTilesForPackedMips = t.tail_tiles;
-    packed->StartTileIndexInOverallResource = t.tail_tiles ? t.std_total : 0;
+    packed->NumTilesForPackedMips = t.tail_tiles * t.slices;
+    packed->StartTileIndexInOverallResource = t.tail_tiles ? t.slices * t.std_total : 0;
   }
   if (shape) *shape = t.buffer ? D3D12_TILE_SHAPE{(UINT)kTile, 1, 1} : D3D12_TILE_SHAPE{t.tw, t.th, t.td};
   if (num_sub && subs) {
@@ -182,7 +221,7 @@ void STDMETHODCALLTYPE Device::GetResourceTiling(ID3D12Resource *res, UINT *num_
         subs[i] = {0, 0, 0, kPackedTile};
       } else {
         const Tiling::Mip &m = t.mip[mip];
-        subs[i] = {m.w, (UINT16)m.h, (UINT16)m.d, slice * t.per_slice + m.start};
+        subs[i] = {m.w, (UINT16)m.h, (UINT16)m.d, slice * t.std_total + m.start};
       }
     }
     *num_sub = n;
@@ -200,12 +239,17 @@ void STDMETHODCALLTYPE CommandQueue::UpdateTileMappings(ID3D12Resource *res, UIN
   if (!r || !r->sparse) return;
   const Tiling t = make_tiling(r);
   std::vector<uint64_t> idx;
+  std::vector<UINT> reg_counts;
   if (!num_regions || !coords) {
     for (uint64_t i = 0; i < (uint64_t)t.per_slice * t.slices; i++) idx.push_back(i);
+    reg_counts.push_back((UINT)idx.size());
   } else {
+    reg_counts.reserve(num_regions);
     for (UINT i = 0; i < num_regions; i++) {
+      const size_t before = idx.size();
       D3D12_TILE_REGION_SIZE sz = sizes ? sizes[i] : D3D12_TILE_REGION_SIZE{1, FALSE, 1, 1, 1};
       region_tiles(t, coords[i], sz, idx);
+      reg_counts.push_back((UINT)(idx.size() - before));
     }
   }
   std::vector<std::pair<uint64_t, int64_t>> tiles;
@@ -213,7 +257,11 @@ void STDMETHODCALLTYPE CommandQueue::UpdateTileMappings(ID3D12Resource *res, UIN
   const UINT nr = num_ranges ? num_ranges : 1;
   for (UINT i = 0; i < nr && at < idx.size(); i++) {
     const D3D12_TILE_RANGE_FLAGS f = flags ? flags[i] : D3D12_TILE_RANGE_FLAG_NONE;
-    const UINT n = counts ? counts[i] : (UINT)(idx.size() - at);
+    UINT n = 0;
+    if (counts) n = counts[i];
+    else if (nr == 1) n = (UINT)(idx.size() - at);
+    else if (i < reg_counts.size() && nr == reg_counts.size()) n = reg_counts[i];
+    else n = 1;
     const UINT first = heap_offsets ? heap_offsets[i] : 0;
     for (UINT k = 0; k < n && at < idx.size(); k++, at++) {
       if (f & D3D12_TILE_RANGE_FLAG_SKIP) continue;
@@ -226,10 +274,18 @@ void STDMETHODCALLTYPE CommandQueue::UpdateTileMappings(ID3D12Resource *res, UIN
   if (ops.empty()) return;
   bool any_map = false;
   for (auto &o : ops) any_map |= o.map != 0;
+  d3dmtl_handle mtl_heap = any_map && heap ? static_cast<Heap *>(heap)->ensure_mtl_heap() : 0;
+  const size_t total_tiles = (size_t)t.per_slice * (size_t)t.slices;
+  if (r->tile_map.size() < total_tiles) r->tile_map.resize(total_tiles, {0, -1});
+  for (const auto &p : tiles) {
+    if (p.first < r->tile_map.size())
+      r->tile_map[(size_t)p.first] = p.second >= 0 ? std::make_pair(mtl_heap, p.second) : std::make_pair((d3dmtl_handle)0, (int64_t)-1);
+  }
+  sidecar_sync_residency(r);
   d3dmtl_tile_mapping_update a = {};
   a.queue = queue_;
   a.resource = r->handle();
-  a.heap = any_map && heap ? static_cast<Heap *>(heap)->ensure_mtl_heap() : 0;
+  a.heap = mtl_heap;
   a.is_buffer = t.buffer;
   a.count = (uint32_t)ops.size();
   a.ops = (uint64_t)(uintptr_t)ops.data();
@@ -248,45 +304,46 @@ void STDMETHODCALLTYPE CommandQueue::CopyTileMappings(ID3D12Resource *dst, const
   region_tiles(st, *sc, sz, si);
   region_tiles(dt, *dc, sz, di);
   const size_t n = std::min(di.size(), si.size());
-  std::vector<d3dmtl_tile_copy_op> ops;
+  if (!n) return;
+  const size_t dst_total = (size_t)dt.per_slice * (size_t)dt.slices;
+  const size_t src_total = (size_t)st.per_slice * (size_t)st.slices;
+  if (d->tile_map.size() < dst_total) d->tile_map.resize(dst_total, {0, -1});
+  if (s->tile_map.size() < src_total) s->tile_map.resize(src_total, {0, -1});
+  std::vector<std::pair<d3dmtl_handle, int64_t>> snap(n, {0, -1});
+  for (size_t i = 0; i < n; i++) {
+    if (si[i] < s->tile_map.size()) snap[i] = s->tile_map[(size_t)si[i]];
+  }
+  for (size_t i = 0; i < n; i++) {
+    if (di[i] < d->tile_map.size()) d->tile_map[(size_t)di[i]] = snap[i];
+  }
+  sidecar_sync_residency(d);
   for (size_t i = 0; i < n;) {
+    const d3dmtl_handle h = snap[i].second >= 0 ? snap[i].first : 0;
     size_t j = i + 1;
-    const TilePos p = tile_pos(st, si[i]), q = tile_pos(dt, di[i]);
-    while (j < n && si[j] == si[j - 1] + 1 && di[j] == di[j - 1] + 1) {
-      if (!st.buffer) {
-        const TilePos a = tile_pos(st, si[j]), b = tile_pos(dt, di[j]);
-        if (a.level != p.level || a.slice != p.slice || a.y != p.y || a.z != p.z || a.tail != p.tail ||
-            b.level != q.level || b.slice != q.slice || b.y != q.y || b.z != q.z || b.tail != q.tail)
-          break;
-      }
-      j++;
+    while (j < n && (snap[j].second >= 0 ? snap[j].first : (d3dmtl_handle)0) == h) j++;
+    std::vector<std::pair<uint64_t, int64_t>> batch;
+    batch.reserve(j - i);
+    for (size_t k = i; k < j; k++) batch.push_back({di[k], snap[k].second});
+    std::vector<d3dmtl_tile_op> ops = tile_ops(dt, batch);
+    if (!ops.empty()) {
+      d3dmtl_tile_mapping_update a = {};
+      a.queue = queue_;
+      a.resource = d->handle();
+      a.heap = h;
+      a.is_buffer = dt.buffer;
+      a.count = (uint32_t)ops.size();
+      a.ops = (uint64_t)(uintptr_t)ops.data();
+      backend_call(D3DMTL_CALL_UPDATE_TILE_MAPPINGS, &a);
     }
-    d3dmtl_tile_copy_op op = {};
-    if (st.buffer) {
-      op.src_offset = p.x; op.dst_offset = q.x; op.count = j - i;
-    } else {
-      op.src_x = p.x; op.src_y = p.y; op.src_z = p.z; op.w = (uint32_t)(j - i); op.h = 1; op.d = 1;
-      op.src_level = p.level; op.src_slice = p.slice;
-      op.dst_x = q.x; op.dst_y = q.y; op.dst_z = q.z; op.dst_level = q.level; op.dst_slice = q.slice;
-    }
-    ops.push_back(op);
     i = j;
   }
-  if (ops.empty()) return;
-  d3dmtl_tile_mapping_copy a = {};
-  a.queue = queue_;
-  a.src = s->handle();
-  a.dst = d->handle();
-  a.is_buffer = st.buffer;
-  a.count = (uint32_t)ops.size();
-  a.ops = (uint64_t)(uintptr_t)ops.data();
-  backend_call(D3DMTL_CALL_COPY_TILE_MAPPINGS, &a);
 }
 
 void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
                                               const D3D12_TILED_RESOURCE_COORDINATE *pStart,
                                               const D3D12_TILE_REGION_SIZE *pSize, ID3D12Resource *pBuffer,
                                               UINT64 buf_off, D3D12_TILE_COPY_FLAGS flags) {
+  if (in_render_pass_) { list_error_ = true; return; }
   if (!pTiledResource || !pBuffer) return;
   auto *tiled = static_cast<Resource *>(pTiledResource);
   auto *buf = static_cast<Resource *>(pBuffer);
@@ -361,8 +418,8 @@ void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
       const uint32_t w = std::min<uint32_t>(shape.WidthInTexels, mip_w - ox);
       const uint32_t h = std::min<uint32_t>(shape.HeightInTexels, mip_h - oy);
       const uint32_t d = std::min<uint32_t>(shape.DepthInTexels, mip_d - oz);
-      const uint32_t bpr = ((w + blk - 1) / blk) * fi.bytes;
-      const uint32_t bpi = bpr * ((h + blk - 1) / blk);
+      const uint32_t bpr = ((shape.WidthInTexels + blk - 1) / blk) * fi.bytes;
+      const uint32_t bpi = bpr * ((shape.HeightInTexels + blk - 1) / blk);
       auto *c = emit<d3dmtl_cmd_copy_tex_buf>(to_tiled ? D3DMTL_CMD_COPY_BUF_TO_TEX : D3DMTL_CMD_COPY_TEX_TO_BUF);
       c->texture = tiled->handle();
       c->buffer = buf->handle();
@@ -378,4 +435,4 @@ void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
   }
 }
 
-} // namespace d3d12mtl
+}

@@ -1,7 +1,3 @@
-// M4 UAV counters (append/consume buffers, IncrementCounter): the counter buffer given to
-// CreateUnorderedAccessView at CounterOffsetInBytes. 65536 threads append every third id and count
-// every fifth into a second buffer; both counters and every record are checked, over three runs with
-// the counters reset by a copy (as engines do) in between.
 #include "test_common.hpp"
 #include "append_cs.h"
 

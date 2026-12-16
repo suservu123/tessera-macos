@@ -193,10 +193,10 @@ STATIC_ASSERT(sizeof(WMTMemoryPointer) == 8);
 STATIC_ASSERT(sizeof(WMTConstMemoryPointer) == 8);
 
 struct WMTBufferInfo {
-  uint64_t length;                 // in
-  enum WMTResourceOptions options; // in
-  struct WMTMemoryPointer memory;  // inout
-  uint64_t gpu_address;            // out
+  uint64_t length;
+  enum WMTResourceOptions options;
+  struct WMTMemoryPointer memory;
+  uint64_t gpu_address;
 };
 
 STATIC_ASSERT(sizeof(WMTBufferInfo) == 32);
@@ -255,7 +255,7 @@ struct WMTSamplerInfo {
   bool normalized_coords;
   bool lod_average;
   bool support_argument_buffers;
-  uint64_t gpu_resource_id; // out
+  uint64_t gpu_resource_id;
 };
 
 STATIC_ASSERT(sizeof(WMTSamplerInfo) == 32);
@@ -433,16 +433,6 @@ enum WMTPixelFormat : uint32_t {
   WMTPixelFormatX32_Stencil8 = 261,
   WMTPixelFormatX24_Stencil8 = 262,
 
-  /**
-   * Extended (swizzled) format
-   *
-   * NOTE: DO NOT use these formats with a non-default (RGBA) swizzle property in `newTextureView` view descriptor
-   * use one of them
-   * - an ordinary format with custom swizzle
-   * - an extended format with the default rgba swizzle
-   * just don't mix them, otherwise it would be really confusing
-   */
-
   WMTPixelFormatCustomSwizzle = 0b111111111111u << 12,
 
   WMTPixelFormatAlphaIsOne = 0b000000000010u << 12,
@@ -464,18 +454,18 @@ enum WMTPixelFormat : uint32_t {
 
 #define DECODE_FORMAT_COMPONENT_SWIZZLE(format, component, base) ((base + ((format >> (21 - 3 * component)) & 0x7)) % 6)
 
-#define GET_SWIZZLE_RED(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 0, 2 /* TextureSwizzleRed */)
-#define GET_SWIZZLE_GREEN(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 1, 3 /* TextureSwizzleGreen */)
-#define GET_SWIZZLE_BLUE(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 2, 4 /* TextureSwizzleBlue */)
-#define GET_SWIZZLE_ALPHA(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 3, 5 /* TextureSwizzleAlpha */)
+#define GET_SWIZZLE_RED(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 0, 2  )
+#define GET_SWIZZLE_GREEN(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 1, 3  )
+#define GET_SWIZZLE_BLUE(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 2, 4  )
+#define GET_SWIZZLE_ALPHA(format) DECODE_FORMAT_COMPONENT_SWIZZLE(format, 3, 5  )
 
 #define ENCODE_FORMAT_COMPONENT_OFFSET(target, base) (((target) + (6 - base)) % 6)
 
 #define ENCODE_FORMAT_SWIZZLE(base_format, r, g, b, a)                                                                 \
-  ((base_format) & 0xfff) | (ENCODE_FORMAT_COMPONENT_OFFSET(r, 2 /* TextureSwizzleRed */) << 21) |                     \
-      (ENCODE_FORMAT_COMPONENT_OFFSET(g, 3 /* TextureSwizzleGreen */) << 18) |                                         \
-      (ENCODE_FORMAT_COMPONENT_OFFSET(b, 4 /* TextureSwizzleBlue */) << 15) |                                          \
-      (ENCODE_FORMAT_COMPONENT_OFFSET(a, 5 /* TextureSwizzleAlpha */) << 12)
+  ((base_format) & 0xfff) | (ENCODE_FORMAT_COMPONENT_OFFSET(r, 2  ) << 21) |                     \
+      (ENCODE_FORMAT_COMPONENT_OFFSET(g, 3  ) << 18) |                                         \
+      (ENCODE_FORMAT_COMPONENT_OFFSET(b, 4  ) << 15) |                                          \
+      (ENCODE_FORMAT_COMPONENT_OFFSET(a, 5  ) << 12)
 
 enum WMTTextureType : uint32_t {
   WMTTextureType1D = 0,
@@ -527,8 +517,8 @@ struct WMTTextureInfo {
   enum WMTTextureUsage usage  : 8;
   enum WMTResourceOptions options;
   uint32_t reserved;
-  mach_port_t mach_port; // in/out
-  uint64_t gpu_resource_id; // out
+  mach_port_t mach_port;
+  uint64_t gpu_resource_id;
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newTexture(obj_handle_t device, struct WMTTextureInfo *info);
@@ -1196,9 +1186,7 @@ enum WMTRenderCommandType : uint16_t {
   WMTRenderCommandSetViewports,
   WMTRenderCommandSetScissorRects,
   WMTRenderCommandSetPSO,
-  /**
-  \deprecated use \ref WMTRenderCommandSetDepthStencilState
-  */
+
   WMTRenderCommandSetDSSO,
   WMTRenderCommandSetBlendFactorAndStencilRef,
   WMTRenderCommandSetVisibilityMode,
@@ -2085,7 +2073,7 @@ STATIC_ASSERT(sizeof(WMTHeapInfo) == 24);
 WINEMETAL_API obj_handle_t MTLDevice_newHeap(obj_handle_t device, const struct WMTHeapInfo *info);
 
 struct WMTSizeAndAlign {
-  // 32-bit is sufficient
+
   uint32_t size;
   uint32_t align;
 };
@@ -2133,7 +2121,7 @@ struct WMTIndirectCommandBufferInfo {
   uint8_t max_object_threadgroup_memory_binding;
   uint8_t max_kernel_threadgroup_memory_binding;
   uint8_t padding;
-  uint64_t gpu_resource_id; // out
+  uint64_t gpu_resource_id;
 };
 
 WINEMETAL_API obj_handle_t MTLDevice_newIndirectCommandBuffer(

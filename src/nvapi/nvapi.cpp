@@ -1,20 +1,3 @@
-// nvapi64.dll for dx12-metal: NVIDIA's NVAPI as far as games and NVIDIA Streamline need it, on
-// the Mac GPU that d3d12-metal reports as NVIDIA (D3D12MTL_VENDOR_ID=0x10DE, the DLSS setting).
-//
-// Streamline (sl.interposer / sl.common, used for DLSS frame generation and Reflex) only turns
-// its NVIDIA features on after NVAPI names the GPU: driver version, physical/logical GPU handles,
-// the adapter LUID (it must match the DXGI adapter's) and the architecture. Reflex calls
-// (sleep mode, latency markers) are accepted and do nothing. NVIDIA-specific D3D12 extensions
-// (shader extension opcodes, raytracing caps, CUDA interop, ...) are reported as unsupported or
-// not implemented, so games keep their standard D3D12 paths.
-//
-// The one export is nvapi_QueryInterface(id): NVAPI's static library looks every function up by
-// a 32-bit id (the public table in NVIDIA's nvapi_interface.h, MIT). Unknown ids return null,
-// which the static library turns into NVAPI_NO_IMPLEMENTATION. Each id is logged once to
-// <STEAMPLAY_LOG>.nvapi (NVAPI_LOG=<path> to choose).
-//
-// D3D12MTL_NVAPI_ARCH (default 0x190, Ada) and D3D12MTL_NVAPI_DRIVER (default 57602, 576.02) set
-// what is reported.
 #include <windows.h>
 #include <d3d12.h>
 
@@ -38,7 +21,6 @@ constexpr NvAPI_Status NVAPI_OK = 0, NVAPI_ERROR = -1, NVAPI_INVALID_ARGUMENT = 
                        NVAPI_SETTING_NOT_FOUND = -160, NVAPI_PROFILE_NOT_FOUND = -163, NVAPI_EXECUTABLE_NOT_FOUND = -166;
 constexpr NvU32 kMaxGpus = 64;
 
-// The one GPU: fake handles, as NVAPI's are opaque.
 void *const kPhysical = (void *)(uintptr_t)0x10de0001;
 void *const kLogical = (void *)(uintptr_t)0x10de0101;
 
@@ -94,7 +76,7 @@ void log(const char *fmt, ...) {
     if (!n || n >= MAX_PATH) {
       n = GetEnvironmentVariableA("STEAMPLAY_LOG", path, MAX_PATH);
       if (n && n < MAX_PATH) {
-        if (path[0] == '/') { // a Unix path: reach it through drive Z:
+        if (path[0] == '/') {
           memmove(path + 2, path, n + 1);
           path[0] = 'Z';
           path[1] = ':';
@@ -121,12 +103,12 @@ NvU32 env_u32(const char *name, NvU32 def) {
   DWORD n = GetEnvironmentVariableA(name, v, sizeof(v));
   return n && n < sizeof(v) ? (NvU32)strtoul(v, nullptr, 0) : def;
 }
-NvU32 arch() { return env_u32("D3D12MTL_NVAPI_ARCH", 0x190); }       // NV_GPU_ARCHITECTURE_AD100
+NvU32 arch() { return env_u32("D3D12MTL_NVAPI_ARCH", 0x190); }
 NvU32 driver() {
   char v[32] = {};
   DWORD n = GetEnvironmentVariableA("D3D12MTL_NVAPI_DRIVER", v, sizeof(v));
   if (n && n < sizeof(v)) return (NvU32)strtoul(v, nullptr, 0);
-  // Check Windows display class DriverVersion (e.g. "32.0.16.1714" -> 61714, "31.0.15.5222" -> 55222).
+
   wchar_t reg_ver[64] = {};
   DWORD sz = sizeof(reg_ver);
   static const wchar_t kClassKey[] = L"SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\0000";
@@ -138,7 +120,7 @@ NvU32 driver() {
   }
   char nvext[8] = {};
   if (GetEnvironmentVariableA("MULLION_ENABLE_NVEXT", nvext, sizeof(nvext)) > 0) return 99999u;
-  return 57602u; // 576.02 default for Streamline / DLSS
+  return 57602u;
 }
 void branch(NvAPI_ShortString s) { snprintf(s, sizeof(NvAPI_ShortString), "r%u_%02u", driver() / 100, driver() % 100); }
 
@@ -149,7 +131,6 @@ bool struct_ok(const void *p, NvU32 min_size) {
   return (v & 0xffff) >= min_size && (v >> 16) >= 1;
 }
 
-// ---- general ----
 bool is_blocked_process_or_vendor() {
   char exe[MAX_PATH] = {};
   if (GetModuleFileNameA(nullptr, exe, sizeof(exe)) > 0) {
@@ -199,7 +180,7 @@ NvAPI_Status __cdecl SYS_GetDisplayDriverInfo(DisplayDriverInfo *i) {
   memset((char *)i + 4, 0, size - 4);
   i->driverVersion = driver();
   branch(i->szBuildBranch);
-  i->flags = 1; // bIsDCHDriver
+  i->flags = 1;
   if (size >= sizeof(DisplayDriverInfo)) branch(i->szBuildBaseBranch);
   return NVAPI_OK;
 }
@@ -221,7 +202,6 @@ NvAPI_Status __cdecl GetDisplayDriverVersion(void *, DisplayDriverVersion *v) {
   return NVAPI_OK;
 }
 
-// ---- GPUs ----
 NvAPI_Status __cdecl EnumPhysicalGPUs(void *handles[kMaxGpus], NvU32 *count) {
   if (!handles || !count) return NVAPI_INVALID_ARGUMENT;
   handles[0] = kPhysical;
@@ -269,8 +249,8 @@ NvAPI_Status __cdecl GPU_GetArchInfo(void *physical, ArchInfo *a) {
   if (physical != kPhysical) return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
   if (!struct_ok(a, sizeof(ArchInfo))) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
   a->architecture = arch();
-  a->implementation = 0x4; // AD104
-  a->revision = 0xa1;      // NV_GPU_CHIP_REV_A01
+  a->implementation = 0x4;
+  a->revision = 0xa1;
   return NVAPI_OK;
 }
 NvAPI_Status __cdecl GPU_GetFullName(void *physical, NvAPI_ShortString name) {
@@ -292,7 +272,7 @@ NvAPI_Status __cdecl GPU_GetPCIIdentifiers(void *physical, NvU32 *device, NvU32 
     DWORD n = GetEnvironmentVariableA("D3D12MTL_DEVICE_ID", v, sizeof(v));
     return (n && n < sizeof(v)) ? (NvU32)strtoul(v, nullptr, 0) : 0u;
   }();
-  *device = ((dev_id & 0xffffu) << 16) | 0x10deu; // keeps NVIDIA vendor 0x10de (and 0x10de when dev_id == 0)
+  *device = ((dev_id & 0xffffu) << 16) | 0x10deu;
   *subsystem = 0;
   *revision = 0xa1;
   *ext_device = 0;
@@ -301,12 +281,11 @@ NvAPI_Status __cdecl GPU_GetPCIIdentifiers(void *physical, NvU32 *device, NvU32 
 NvAPI_Status __cdecl GPU_GetGPUType(void *physical, NvU32 *type) {
   if (physical != kPhysical) return NVAPI_EXPECTED_PHYSICAL_GPU_HANDLE;
   if (!type) return NVAPI_INVALID_ARGUMENT;
-  *type = 2; // NV_SYSTEM_TYPE_DGPU
+  *type = 2;
   return NVAPI_OK;
 }
 NvAPI_Status __cdecl NotSupported() { return NVAPI_NOT_SUPPORTED; }
 
-// ---- D3D: Reflex and extension queries ----
 static bool g_low_latency;
 static bool g_low_latency_boost;
 static NvU32 g_min_interval_us;
@@ -403,7 +382,7 @@ NvAPI_Status __cdecl D3D_SetSleepMode(void *dev, SleepModeParams *p) {
   g_reflex_pacer.set_boost(boost);
   if (!on) g_reflex_pacer.reset(false);
   ReleaseSRWLockExclusive(&g_reflex_lock);
-  // GAP-D-01: cross the PE -> Unix boundary via d3d12.dll export (SetEnvironmentVariableA alone stays in PEB).
+
   notify_d3d12_reflex_mode(mode);
   notify_d3d12_reflex_latency(on ? 1 : 0);
   SetEnvironmentVariableA("D3D12MTL_MAX_FRAME_LATENCY", on ? "1" : "0");
@@ -425,7 +404,7 @@ NvAPI_Status __cdecl D3D_Sleep(void *dev) {
   bool should_log = false;
 
   if (g_low_latency) {
-    // Pull authoritative pure Metal Present stall time from d3d12.dll even when the game omits PCL markers.
+
     uint32_t backend_hold = 0;
     uint64_t backend_seq = 0;
     const bool got_backend = query_d3d12_present_hold_us(&backend_hold, &backend_seq);
@@ -447,9 +426,9 @@ NvAPI_Status __cdecl D3D_Sleep(void *dev) {
     uint64_t actual_slept = 0;
     if (sleep_us > 0) {
       const uint64_t target = now + sleep_us;
-      // GAP-D-01: high-resolution waitable timer + <=200 us final trim (zero 1.5 ms busy-spin).
+
       static thread_local HANDLE tl_timer =
-          CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* HIGH_RESOLUTION */, TIMER_ALL_ACCESS);
+          CreateWaitableTimerExW(nullptr, nullptr, 0x00000002  , TIMER_ALL_ACCESS);
       if (tl_timer && sleep_us > 300) {
         LARGE_INTEGER due;
         due.QuadPart = -((LONGLONG)(sleep_us - 200) * 10LL);
@@ -501,15 +480,15 @@ NvAPI_Status __cdecl D3D_SetLatencyMarker(void *dev, void *p) {
     rep->frameID = m->frameID;
   }
   switch (m->markerType) {
-  case 0: rep->simStartTime = t; break;          // SIMULATION_START
-  case 1: rep->simEndTime = t; break;            // SIMULATION_END
-  case 2: rep->renderSubmitStartTime = t; break; // RENDERSUBMIT_START
-  case 3: rep->renderSubmitEndTime = t; break;   // RENDERSUBMIT_END
-  case 4: // PRESENT_START
+  case 0: rep->simStartTime = t; break;
+  case 1: rep->simEndTime = t; break;
+  case 2: rep->renderSubmitStartTime = t; break;
+  case 3: rep->renderSubmitEndTime = t; break;
+  case 4:
     rep->presentStartTime = t;
     tl_present_start_us = t;
     break;
-  case 5: { // PRESENT_END
+  case 5: {
     rep->presentEndTime = t;
     uint32_t backend_hold = 0;
     uint64_t backend_seq = 0;
@@ -534,7 +513,7 @@ NvAPI_Status __cdecl D3D_SetLatencyMarker(void *dev, void *p) {
     tl_present_start_us = 0;
     break;
   }
-  case 6: rep->inputSampleTime = t; break;       // INPUT_SAMPLE
+  case 6: rep->inputSampleTime = t; break;
   default: break;
   }
   return NVAPI_OK;
@@ -548,7 +527,7 @@ NvAPI_Status __cdecl D3D_GetLatency(void *dev, void *p) {
   if (sz > 4) memset((char *)p + 4, 0, sz - 4);
   const size_t need = 8 + sizeof(g_reports);
   if (sz >= need) {
-    // NV_LATENCY_RESULT_PARAMS: { NvU32 version; NvU32 pad; LatencyFrameReport frameReport[64]; }
+
     auto *dst = reinterpret_cast<LatencyFrameReport *>((char *)p + 8);
     for (uint32_t i = 0; i < 64; i++) {
       dst[i] = g_reports[(g_report_head + i) & 63u];
@@ -558,9 +537,7 @@ NvAPI_Status __cdecl D3D_GetLatency(void *dev, void *p) {
 }
 NvAPI_Status __cdecl D3D12_SetAsyncFrameMarker(void *queue, void *p) { return queue && p ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
 NvAPI_Status __cdecl D3D12_NotifyOutOfBandCommandQueue(void *queue, NvU32) { return queue ? NVAPI_OK : NVAPI_INVALID_ARGUMENT; }
-// Streamline sl.dlss_g flipMetering.cpp (v2 = 0x20018): required for sl::DLSSGState::bDynamicFrameGenerationSupported.
-// Without it, Cyberpunk 2077 omits "Dynamic" (index 0) from its MFG dropdown while still indexing the menu by
-// numFramesToGenerate (1 = 2x), causing Graphics Settings to open on 3X and switch to 3x upon exiting the menu.
+
 NvAPI_Status __cdecl D3D12_SetFlipConfig(void *queue, NvU32, void *params) {
   return queue && params ? NVAPI_OK : NVAPI_INVALID_ARGUMENT;
 }
@@ -578,7 +555,6 @@ NvAPI_Status __cdecl D3D12_IsNvShaderExtnOpCodeSupported(void *dev, NvU32 opcode
   return NVAPI_OK;
 }
 
-// ---- Display / HDR (GAP-A-13) ----
 void *const kDisplay = (void *)(uintptr_t)0x10de0201;
 constexpr NvU32 kPrimaryDisplayId = 0x80000001u;
 
@@ -608,10 +584,10 @@ NvAPI_Status __cdecl DISP_GetDisplayIdByDisplayName(const char *displayName, NvU
   *displayId = kPrimaryDisplayId;
   return NVAPI_OK;
 }
-// NV_HDR_CAPABILITIES_V2 (version + bitflags + static metadata mastering display + nits).
+
 struct HdrCapabilities {
   NvU32 version;
-  NvU32 flags; // bit 0: isST2084EotfSupported, bit 1: isTraditionalHdrGammaSupported, bit 2: isEdrSupported, ...
+  NvU32 flags;
   uint16_t maxSwitchNits;
   uint16_t minSwitchNits;
   uint16_t displayPrimaryX[3];
@@ -631,11 +607,11 @@ NvAPI_Status __cdecl Disp_GetHdrCapabilities(NvU32 displayId, void *pHdrCaps) {
   if (sz < 8 || (v >> 16) < 1) return NVAPI_INCOMPATIBLE_STRUCT_VERSION;
   memset((char *)pHdrCaps + 4, 0, sz - 4);
   if (hdr_allowed() && sz >= 8) {
-    NvU32 flags = (1u << 0) | (1u << 2) | (1u << 4); // ST.2084 + EDR + driver-expand-default-gamut
+    NvU32 flags = (1u << 0) | (1u << 2) | (1u << 4);
     memcpy((char *)pHdrCaps + 4, &flags, 4);
     if (sz >= sizeof(HdrCapabilities)) {
       auto *hc = static_cast<HdrCapabilities *>(pHdrCaps);
-      // DCI-P3 / Rec.709 primaries in 0.00002 units, 1000 nit peak / 0.005 nit min (50 * 0.0001).
+
       hc->displayPrimaryX[0] = 34000; hc->displayPrimaryY[0] = 16000;
       hc->displayPrimaryX[1] = 13250; hc->displayPrimaryY[1] = 34500;
       hc->displayPrimaryX[2] = 7500;  hc->displayPrimaryY[2] = 3000;
@@ -653,7 +629,6 @@ NvAPI_Status __cdecl Disp_HdrColorControl(NvU32 displayId, void *pHdrColorData) 
   return NVAPI_OK;
 }
 
-// ---- DRS (Driver Settings) profile stubs (GAP-A-13) ----
 void *const kDrsSession = (void *)(uintptr_t)0x10de0301;
 void *const kDrsProfile = (void *)(uintptr_t)0x10de0302;
 NvAPI_Status __cdecl DRS_CreateSession(void **hSession) {
@@ -688,7 +663,6 @@ NvAPI_Status __cdecl DRS_GetSetting(void *hSession, void *hProfile, NvU32 settin
   return NVAPI_SETTING_NOT_FOUND;
 }
 
-// ---- D3D12 Raytracing Ex (forwards standard DXR 1.1 geometries to ID3D12Device5 / ID3D12GraphicsCommandList4) ----
 struct NvRtGeometryDescExPrefix {
   uint32_t type;
   D3D12_RAYTRACING_GEOMETRY_FLAGS flags;
@@ -755,7 +729,7 @@ static NvAPI_Status convert_rt_inputs(const NvRtBuildInputsEx &ex,
       if (!ex.pGeometryDescs) return NVAPI_INVALID_POINTER;
       g = reinterpret_cast<const NvRtGeometryDescExPrefix *>(static_cast<const char *>(ex.pGeometryDescs) + i * stride);
     }
-    if (g->type >= 2u) return NVAPI_NOT_SUPPORTED; // OMM, DMM, Spheres, LSS
+    if (g->type >= 2u) return NVAPI_NOT_SUPPORTED;
     D3D12_RAYTRACING_GEOMETRY_DESC &dst = (*geoms)[i];
     memset(&dst, 0, sizeof(dst));
     dst.Type = (D3D12_RAYTRACING_GEOMETRY_TYPE)g->type;
@@ -771,7 +745,7 @@ static NvAPI_Status convert_rt_inputs(const NvRtBuildInputsEx &ex,
 NvAPI_Status __cdecl D3D12_GetRaytracingCaps(void *dev, int type, void *data, size_t data_size) {
   if (!dev || !data) return NVAPI_INVALID_POINTER;
   if (type < 0 || type > 6 || data_size != sizeof(NvU32)) return NVAPI_INVALID_ARGUMENT;
-  *static_cast<NvU32 *>(data) = 0; // CAP_NONE for all NVIDIA proprietary RT extensions
+  *static_cast<NvU32 *>(data) = 0;
   return NVAPI_OK;
 }
 
@@ -861,13 +835,13 @@ const Entry kTable[] = {
 };
 #undef F
 
-} // namespace
+}
 
 extern "C" __declspec(dllexport) void *__cdecl nvapi_QueryInterface(NvU32 id) {
   const Entry *e = nullptr;
   for (const Entry &x : kTable)
     if (x.id == id) { e = &x; break; }
-  // Log each id once
+
   static NvU32 seen[256];
   static int nseen;
   bool first = true;
@@ -886,7 +860,7 @@ extern "C" BOOL WINAPI DllMain(HINSTANCE instance, DWORD reason, LPVOID) {
     char nvext[8] = {};
     DWORD n = GetEnvironmentVariableA("MULLION_ENABLE_NVEXT", nvext, sizeof(nvext));
     if (n > 0 && n < sizeof(nvext) && nvext[0] == '0') return FALSE;
-    // MUL-02: never call fopen()/log() under the Win32 Loader Lock in DllMain.
+
     DisableThreadLibraryCalls(instance);
   }
   return TRUE;

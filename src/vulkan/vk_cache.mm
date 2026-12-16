@@ -1,7 +1,3 @@
-// Persistent disk VkPipelineCache manager for KosmicKrisp (reduces cold-start shader stutter).
-// Automatically supplies a disk-backed VkPipelineCache when games pass VK_NULL_HANDLE, merges
-// app caches into it, and atomically flushes serialized KosmicKrisp shader data on disk.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #include "vk_cache.hpp"
 #include <atomic>
 #include <cstdio>
@@ -103,7 +99,7 @@ bool write_file_atomic(const std::string &path, const void *data, size_t size) {
   return true;
 }
 
-} // namespace
+}
 
 struct DiskPipelineCache {
   VkDevice device = nullptr;
@@ -139,7 +135,7 @@ DiskPipelineCache *disk_cache_create(VkDevice device, const char *app_name, cons
   };
   VkResult r = create_fn(device, &ci, nullptr, &c->handle);
   if (r != VK_SUCCESS && !init_data.empty()) {
-    // Corrupted or incompatible cache on disk: start fresh.
+
     ci.initialDataSize = 0;
     ci.pInitialData = nullptr;
     r = create_fn(device, &ci, nullptr, &c->handle);
@@ -170,7 +166,7 @@ void disk_cache_note_pipelines(DiskPipelineCache *cache, VkPipelineCache app_cac
   }
   cache->pipelines_created += count;
   cache->pipelines_since_flush += count;
-  // GAP-D-07: use >= 64 threshold (batch count > 1 could skip % 64 == 0) and write off the render thread.
+
   if (cache->pipelines_since_flush >= 64 && !cache->flush_in_flight.exchange(true, std::memory_order_acq_rel)) {
     cache->pipelines_since_flush = 0;
     size_t sz = 0;
@@ -218,4 +214,4 @@ void disk_cache_flush_and_destroy(DiskPipelineCache *cache) {
   delete cache;
 }
 
-} // namespace tessera_vk
+}

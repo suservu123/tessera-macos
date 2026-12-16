@@ -1,7 +1,3 @@
-// D3D12MTL_PEEK_DIR: per-render-pass statistics & thumbnail dumping of one frame (debugging).
-// Touch <dir>/trigger while the game runs: the next frame's render passes copy a crop of
-// render target 0 to memory, and at the following present every pass is logged in order with
-// its format, NaN/Inf count, mean and max, plus a thumbnail of the full-screen ones.
 #import <Metal/Metal.h>
 #include "backend.hpp"
 #include <algorithm>
@@ -33,9 +29,8 @@ std::mutex &peek_lock = *new std::mutex;
 std::vector<PeekEntry> &peek_entries = *new std::vector<PeekEntry>;
 uint64_t peek_bytes = 0;
 uint32_t peek_seq = 0;
-std::string &peek_filter = *new std::string; // from the trigger file's contents, else D3D12MTL_PEEK_ONLY
+std::string &peek_filter = *new std::string;
 
-// Memory the copies of one peeked frame may use (D3D12MTL_PEEK_MB, default 1536).
 uint64_t peek_budget() {
   static const uint64_t mb = getenv("D3D12MTL_PEEK_MB") ? strtoull(getenv("D3D12MTL_PEEK_MB"), nullptr, 10) : 1536;
   return mb << 20;
@@ -54,7 +49,6 @@ float f11(uint32_t v, int mbits) {
   return ldexpf(1.0f + (float)m / (1 << mbits), (int)e - 15);
 }
 
-// Decodes one texel into up to 4 floats; returns the channel count, 0 if the format is unknown.
 int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
   switch (f) {
   case MTLPixelFormatRGBA16Float: for (int i = 0; i < 4; i++) o[i] = h2f(((const uint16_t *)p)[i]); return 4;
@@ -84,10 +78,8 @@ int peek_texel(MTLPixelFormat f, const uint8_t *p, float *o) {
   }
 }
 
-} // namespace
+}
 
-// D3D12MTL_PEEK_ONLY=<name>: only passes and dispatches whose pipeline names contain it ('|' separates
-// alternatives; '@full': at least 1400 wide; '@w=LO-HI': LO..HI wide). The trigger file's contents override it.
 bool peek_wanted(const std::string &names, uint32_t width) {
   static const char *env = getenv("D3D12MTL_PEEK_ONLY");
   const char *only = !peek_filter.empty() ? peek_filter.c_str() : env;
@@ -96,7 +88,7 @@ bool peek_wanted(const std::string &names, uint32_t width) {
     const char *e = strchr(p, '|');
     std::string tok(p, e ? (size_t)(e - p) : strlen(p));
     unsigned lo = 0, hi = 0;
-    if (sscanf(tok.c_str(), "@w=%u-%u", &lo, &hi) == 2) { // passes lo..hi wide (0: unknown, kept)
+    if (sscanf(tok.c_str(), "@w=%u-%u", &lo, &hi) == 2) {
       if (!width || (width >= lo && width <= hi)) return true;
     } else if (tok == "@full" ? width >= 1400 : (!tok.empty() && names.find(tok) != std::string::npos))
       return true;
@@ -132,14 +124,11 @@ void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt
   peek_entries.push_back({q, done_at, peek_seq++, buf, fmt, w, h, bpr, full_w, full_h, std::move(names)});
 }
 
-// Called at every present: finishes a peeked frame, and arms the next one when triggered.
 void peek_present() {
   nan_scan_present(false);
   const char *dir = peek_dir();
   if (!dir) return;
-  // A peeked frame is finished once every pass in it was submitted (a pass recorded for a later submit, e.g. on
-  // another queue, must not be waited for here: the present holds its queue's lock, and waiting 10 s per such
-  // pass hung Cyberpunk 2077). Up to 120 presents later; passes still unsubmitted then are dropped.
+
   static bool finishing = false;
   static int tries = 0;
   if (peek_active.exchange(false)) { finishing = true; tries = 0; }
@@ -154,7 +143,7 @@ void peek_present() {
     finishing = false;
     std::vector<PeekEntry> list;
     { std::lock_guard<std::mutex> g(peek_lock); list.swap(peek_entries); peek_bytes = 0; }
-    // Read back on a thread of its own: a long stall in the present tripped Cyberpunk 2077's watchdog (int 3).
+
     static int frames = 0;
     const int frame = ++frames;
     std::thread([list = std::move(list), dir, frame]() mutable {
@@ -209,14 +198,14 @@ void peek_present() {
                   for (int i = 0; i < 3; i++) {
                     float v = ch == 1 ? o[0] : o[i];
                     if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
-                    v = v < 0 ? 0 : v / (1 + v) * 2; // compress HDR
+                    v = v < 0 ? 0 : v / (1 + v) * 2;
                     px[i] = (uint8_t)std::min(255.0f, v * 255);
                   }
                   fwrite(px, 1, 3, f);
                 }
               fclose(f);
             }
-            // one-channel float data (depth, R32Float) also raw, for exact values: <w> x <h> floats, rows of bpr bytes
+
             if (e.fmt == MTLPixelFormatR32Float)
               if (FILE *f = fopen((std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + "_" +
                                    std::to_string(e.w) + "x" + std::to_string(e.h) + "_" + std::to_string(e.bpr) + ".f32").c_str(), "wb")) {
@@ -247,7 +236,6 @@ void peek_present() {
   }
 }
 
-// ---- GPU-side 1-frame NaN / Inf / HDR-spike pass scanner (D3D12MTL_NAN_SCAN / <peek_dir>/nan_trigger) ----
 namespace {
 
 constexpr uint32_t kNanMaxSlots = 4096;
@@ -257,7 +245,7 @@ struct NanSlot {
   uint32_t inf_cnt;
   uint32_t spike_cnt;
   uint32_t max_bits;
-  uint32_t first_xy; // (y << 16) | x, 0xffffffff = none
+  uint32_t first_xy;
   uint32_t pad[3];
 };
 static_assert(sizeof(NanSlot) == 32);
@@ -494,7 +482,7 @@ void nan_report_entries(std::vector<NanEntry> list, const char *dir, int frame) 
   }
 }
 
-} // namespace
+}
 
 bool nan_scan_is_float_format(MTLPixelFormat fmt) {
   return nan_format_channels(fmt) != 0;
@@ -585,7 +573,7 @@ void nan_scan_present(bool sync_flush) {
           frame = ++nan_report_frame;
         }
       }
-      // Arm next frame if triggered via D3D12MTL_NAN_SCAN=1 (target frame) or <peek_dir>/nan_trigger.
+
       const uint64_t pf = ++nan_present_count;
       if (!nan_finishing && !nan_scan_active.load(std::memory_order_relaxed)) {
         if (nan_scan_env_on() && !nan_auto_armed && pf >= nan_scan_target_frame()) {
@@ -616,8 +604,6 @@ void nan_scan_present(bool sync_flush) {
   }
 }
 
-// Optional startup narrow-float overflow probe (D3D12MTL_DIAG_PROBE=1):
-// Tests whether GPU stores of 100000.0f into RGBA16Float / RG11B10Float saturate or overflow to +Inf.
 void probe_f16_overflow_once(Device *d) {
   if (!d || !d->mtl) return;
   const char *e = getenv("D3D12MTL_DIAG_PROBE");
@@ -670,4 +656,4 @@ void probe_f16_overflow_once(Device *d) {
   }
 }
 
-} // namespace d3d12mtl::backend
+}

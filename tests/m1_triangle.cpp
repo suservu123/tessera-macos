@@ -1,13 +1,3 @@
-// M1 acceptance test (native macOS build): an ordinary D3D12 program draws with HLSL shaders.
-//
-//   root signature {4 root constants at b0} via D3D12SerializeRootSignature
-//   PSO from DXIL (tests/shaders/triangle.hlsl, compiled at build time by DXC)
-//   one command list: clear, draw #1 (left half scissor, tint A), draw #2 (right half, tint B),
-//   barrier, copy to readback.
-//
-// Checks every pixel: left half = tint A, right half = tint B. Two draws with different root
-// constants in one encoder prove the backend's per-draw argument-table snapshot. Also checks
-// that recording made zero backend calls.
 #ifdef _WIN32
 #include <windows.h>
 #include <directx/d3d12.h>
@@ -29,8 +19,6 @@
 
 #include "debug_calls.hpp"
 
-// MSVC returns structs from COM methods through a hidden pointer; mingw's headers spell that
-// out as a RetVal parameter (and d3d12.dll is built to match). Same call on both builds:
 static D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap *h) {
 #if defined(_WIN32) && !defined(_MSC_VER)
   D3D12_CPU_DESCRIPTOR_HANDLE r;
@@ -63,7 +51,6 @@ int main() {
   ID3D12Device *dev = nullptr;
   HR(D3D12CreateDevice(nullptr, D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
 
-  // Root signature: b0 as 4 root constants (the shader's cbuffer Tint)
   D3D12_ROOT_PARAMETER param = {};
   param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   param.Constants.ShaderRegister = 0;
@@ -78,7 +65,6 @@ int main() {
   blob->Release();
   CHECK(root != nullptr, "root signature created (%zu-byte serialized blob)", blob_size);
 
-  // Pipeline
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
   pd.pRootSignature = root;
   pd.VS = {triangle_vs, triangle_vs_len};
@@ -106,7 +92,6 @@ int main() {
   ID3D12Fence *fence = nullptr;
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&fence)));
 
-  // Render target + RTV
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -126,7 +111,6 @@ int main() {
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rtv_heap);
   dev->CreateRenderTargetView(rt, nullptr, rtv);
 
-  // Readback
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
   UINT64 total = 0;
   dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
@@ -143,7 +127,6 @@ int main() {
   HR(dev->CreateCommittedResource(&rb, D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
                                   IID_PPV_ARGS(&readback)));
 
-  // Record
   ID3D12GraphicsCommandList *list = nullptr;
   HR(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc, pso, IID_PPV_ARGS(&list)));
   uint64_t calls_before = d3d12mtl_debug_backend_calls();

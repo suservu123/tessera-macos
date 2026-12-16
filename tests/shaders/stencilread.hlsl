@@ -1,5 +1,3 @@
-// M3 formats test, part 12: a stencil SRV (X24_TYPELESS_G8_UINT) read in a shader: D3D returns the
-// stencil value in G (UE's CustomStencil).
 Texture2D<uint2> t : register(t0);
 RWStructuredBuffer<uint> o : register(u0);
 

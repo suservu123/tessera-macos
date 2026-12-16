@@ -14,5 +14,6 @@ HRESULT dxmt_create_factory(UINT flags, REFIID riid, void **out);
 uint32_t edr_headroom_x100();
 BOOL CALLBACK collect_monitor(HMONITOR m, HDC, LPRECT, LPARAM out);
 IDXGIOutput *create_dxgi_output(HMONITOR monitor, IDXGIAdapter *parent);
+void dxgi_output_set_fullscreen_owner(HMONITOR monitor, bool owned);
 
-} // namespace d3d12mtl
+}

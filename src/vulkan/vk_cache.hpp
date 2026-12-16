@@ -1,5 +1,3 @@
-// Internal header for persistent disk VkPipelineCache manager.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
 #include "vk_mini.h"
@@ -15,4 +13,4 @@ VkPipelineCache disk_cache_resolve(DiskPipelineCache *cache, VkPipelineCache app
 void disk_cache_note_pipelines(DiskPipelineCache *cache, VkPipelineCache app_cache, uint32_t count);
 void disk_cache_flush_and_destroy(DiskPipelineCache *cache);
 
-} // namespace tessera_vk
+}

@@ -74,6 +74,7 @@ def main() -> int:
         ("D3D12Core Agility 619", rt_dx12 / "lib/wine/aarch64-windows/d3d12core.dll"),
         ("DXGI PE DLL", rt_dx12 / "lib/wine/aarch64-windows/dxgi.dll"),
         ("NGX MetalFX", rt_dx12 / "lib/wine/ngx_metalfx/nvngx.dll"),
+        ("FSR MetalFX", rt_dx12 / "lib/wine/fsr_metalfx/amd_fidelityfx_dx12.dll"),
         ("NVAPI64", rt_dx12 / "lib/wine/nvapi/nvapi64.dll"),
         ("D3D11 Metal 4 winemetal", rt_stock / "lib/wine/aarch64-unix/winemetal.so"),
         ("Vulkan Metal 4 layer", rt_stock / "lib/external/libtessera_vk.dylib"),

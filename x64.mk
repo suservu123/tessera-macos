@@ -25,7 +25,7 @@ DXH := third_party/DirectX-Headers
 B := build/x64
 
 EC_CXX := $(TOOLCHAIN)/bin/arm64ec-w64-mingw32-clang++ -marm64x
-X64_CXX := $(TOOLCHAIN)/bin/x86_64-w64-mingw32-clang++
+X64_CXX := $(TOOLCHAIN)/bin/x86_64-w64-mingw32-clang++ -fms-hotpatch
 PE_CXXFLAGS := -std=c++20 -O2 -g -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
                -Iinclude -Isrc/frontend -I$(DXH)/include -I$(DXH)/include/directx -DWIN32_LEAN_AND_MEAN
 WINEBUILD := $(WINE_BUILD)/tools/winebuild/winebuild
@@ -35,9 +35,10 @@ WINELIBS := -L$(WINE_BUILD)/dlls/winecrt0/arm64ec-windows -L$(WINE_BUILD)/dlls/n
 
 FRONTEND_COMMON_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
                        src/frontend/descriptors.cpp src/frontend/device_ext.cpp src/frontend/features.cpp src/frontend/indirect.cpp \
-                       src/frontend/swapchain.cpp src/frontend/dxbc_validate.cpp src/frontend/pipeline_library.cpp \
+                       src/frontend/swapchain.cpp src/dxgi/dxgi_fullscreen.cpp src/frontend/present_gdi.cpp src/frontend/dxbc_validate.cpp src/frontend/pipeline_library.cpp \
                        src/frontend/fence.cpp src/frontend/tiled.cpp src/frontend/render_pass.cpp \
-                       src/frontend/format_caps.cpp src/frontend/view_validate.cpp
+                       src/frontend/format_caps.cpp src/frontend/view_validate.cpp \
+                       src/frontend/bundle.cpp src/frontend/rootsig_deserialize.cpp src/frontend/heap_import.cpp src/frontend/device_v11_v15.cpp src/frontend/query_stats.cpp src/frontend/rootsig_cover.cpp src/frontend/castable_validate.cpp src/frontend/desc_sidecar.cpp src/frontend/feedback.cpp src/frontend/shared_handle.cpp src/frontend/d3d11on12_export.cpp src/frontend/dxil_rdat.cpp src/frontend/state_object.cpp
 FRONTEND_SRC := $(FRONTEND_COMMON_SRC) src/wine/pe_main.cpp
 FRONTEND_X64_SRC := $(FRONTEND_COMMON_SRC) src/wine/pe_x64_frontend.cpp
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/dxgi/*.hpp src/wine/*.hpp tests/*.hpp)
@@ -49,10 +50,12 @@ CORE_DLL := $(B)/d3d12core.dll
 AGS_MTL := $(B)/ags_metal/amd_ags_x64.dll
 # MetalFX behind the DLSS settings: an NGX core (nvngx.dll) for games built with the DLSS SDK (Super Resolution only)
 NGX_MFX := $(B)/ngx_metalfx/nvngx.dll
+# MetalFX + DXM-FG behind AMD FidelityFX / FSR 3.1 (amd_fidelityfx_dx12.dll)
+FSR_MFX := $(B)/fsr_metalfx/amd_fidelityfx_dx12.dll
 # NVAPI for NVIDIA Streamline (DLSS frame generation, Reflex) on the GPU reported as NVIDIA
 NVAPI := $(B)/nvapi/nvapi64.dll
 DXGI := $(B)/dxgi.dll
-WINEMETAL_SHIM := $(B)/winemetal.dll
+D3D11_PE_DLLS := build/d3d11_pe/winemetal.dll build/d3d11_pe/dxgm.dll build/d3d11_pe/d3d11.dll build/d3d11_pe/d3d10core.dll
 SO := build/wine/aarch64-unix/d3d12.so
 D3D11_SO := build/d3d11-d3d10/winemetal.so
 VK_SO := build/vulkan/libtessera_vk.dylib
@@ -70,33 +73,33 @@ SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/
                   build/shaders/dualsrc_vs.h build/shaders/dualsrc_ps.h build/shaders/dualsrc_ps1.h \
                   build/shaders/fullscreen_vs.h build/shaders/fullscreen_ps.h build/shaders/listinc_cs.h build/shaders/rayquery_cs65.h build/shaders/phase2_opt_cs.h
 
-all: $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(WINEMETAL_SHIM) $(TESTS) $(RT_TEST) $(AGS_MTL) $(NGX_MFX) $(NVAPI) $(D3D11_SO) $(VK_SO) $(B)/tests/m4_ngx.exe
+all: $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(D3D11_PE_DLLS) $(TESTS) $(RT_TEST) $(AGS_MTL) $(NGX_MFX) $(FSR_MFX) $(NVAPI) $(D3D11_SO) $(VK_SO) $(B)/tests/m4_ngx.exe $(B)/tests/m4_fsr.exe
 
 $(DLL): $(FRONTEND_SRC) $(HEADERS) src/wine/d3d12.def
 	@mkdir -p $(dir $@)
-	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS)
+	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(FRONTEND_SRC) src/wine/d3d12.def $(WINELIBS) -lgdi32
 	$(WINEBUILD) --builtin $@
 
-$(X64_FRONTEND_DLL): $(FRONTEND_X64_SRC) $(HEADERS) src/wine/d3d12x64.def
+$(CORE_DLL): $(FRONTEND_X64_SRC) $(HEADERS) src/wine/d3d12core.def
 	@mkdir -p $(dir $@)
-	$(X64_CXX) $(PE_CXXFLAGS) -O3 -msse4.2 -shared -static -o $@ $(FRONTEND_X64_SRC) src/wine/d3d12x64.def
+	$(X64_CXX) $(PE_CXXFLAGS) -O3 -msse4.2 -shared -static -o $@ $(FRONTEND_X64_SRC) src/wine/d3d12core.def -lgdi32
 
-$(CORE_DLL): src/wine/d3d12core.cpp src/wine/d3d12core.def
+$(X64_FRONTEND_DLL): $(CORE_DLL)
 	@mkdir -p $(dir $@)
-	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/wine/d3d12core.cpp src/wine/d3d12core.def
-	$(WINEBUILD) --builtin $@
+	cp $< $@
 
-DXGI_SRC := src/dxgi/dxgi.cpp src/dxgi/dxgi_output.cpp src/dxgi/dxgi_dxmt_bridge.cpp
+DXGI_SRC := src/dxgi/dxgi.cpp src/dxgi/dxgi_output.cpp src/dxgi/dxgi_dxmt_bridge.cpp src/dxgi/dxgi_dxmt_swapchain.cpp src/dxgi/dxgi_config.cpp src/dxgi/dxgi_fullscreen.cpp src/dxgi/dxgi_buffers.cpp
 $(DXGI): $(DXGI_SRC) src/dxgi/dxgi.def $(HEADERS)
 	@mkdir -p $(dir $@)
-	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(DXGI_SRC) src/dxgi/dxgi.def
+	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(DXGI_SRC) src/dxgi/dxgi.def -lgdi32 -Wl,--out-implib,$(B)/libdxgi.a
 	$(WINEBUILD) --builtin $@
 
-$(WINEMETAL_SHIM): src/wine/winemetal_shim.cpp
+$(B)/.d3d11_pe.stamp: $(DXGI) FORCE
 	@mkdir -p $(dir $@)
-	@python3 -c 'import subprocess; out=subprocess.check_output(["$(TOOLCHAIN)/bin/llvm-readobj","--coff-exports","$(PROTIUM_APP)/Contents/SharedSupport/runtime/lib/wine/aarch64-windows/winemetal.dll"]).decode(); names=sorted({l.split("Name:",1)[1].strip() for l in out.splitlines() if "Name:" in l and l.split("Name:",1)[1].strip() and not l.split("Name:",1)[1].strip().endswith(".dll")}); lines=["LIBRARY winemetal.dll","EXPORTS"]+[f"  {n} = wmorig.{n}" for n in names if n not in ("WMTDiagTimeCalls","WMTDiagCallTotals")]+["  WMTDiagTimeCalls","  WMTDiagCallTotals"]; open("$(B)/winemetal_shim.def","w").write("\n".join(lines)+"\n")'
-	$(EC_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/wine/winemetal_shim.cpp $(B)/winemetal_shim.def
-	$(WINEBUILD) --builtin $@
+	$(MAKE) -f d3d11_pe.mk all
+	@touch $@
+
+$(D3D11_PE_DLLS): $(B)/.d3d11_pe.stamp ;
 
 # The unix libraries come from wine.mk and d3d11.mk; always ask them (they rebuild only what changed).
 $(SO): FORCE
@@ -108,6 +111,10 @@ $(VK_SO): FORCE
 FORCE:
 
 # x86-64 test programs: they link mingw's own d3d12/dxgi import libraries, like a game would.
+$(B)/tests/internal/%.exe: tests/internal/%.cpp tests/internal/int_common.hpp $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(X64_CXX) $(PE_CXXFLAGS) -static -o $@ $< -ld3d12 -ldxgi -lpsapi -luuid -lgdi32 -luser32
+
 $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(X64_CXX) $(PE_CXXFLAGS) -Ibuild/shaders -static -o $@ $< -ld3d12 -ldxgi
@@ -115,19 +122,20 @@ $(B)/tests/%.exe: tests/%.cpp $(SHADER_HEADERS) $(HEADERS)
 build/shaders/%.h:
 	$(MAKE) $@
 
-install: $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(WINEMETAL_SHIM) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_MFX) $(NVAPI)
+install: $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(D3D11_PE_DLLS) $(SO) $(D3D11_SO) $(VK_SO) $(AGS_MTL) $(NGX_MFX) $(FSR_MFX) $(NVAPI)
 	@test -d $(RUNTIME) || { cp -R $(PROTIUM_APP)/Contents/SharedSupport/runtime $(RUNTIME) && echo "copied Protium's runtime to $(RUNTIME)"; }
 	@lib=$(RUNTIME)/lib/wine; \
-	  for f in d3d12 d3d12core dxgi winemetal; do [ ! -f $$lib/aarch64-windows/$$f.dll ] || test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
-	  rm -f $$lib/aarch64-windows/dxgi_dxmt.dll; \
-	  [ ! -f $$lib/aarch64-windows/dxgi.dll.protium ] || python3 -c 'import sys; d=bytearray(open(sys.argv[1],"rb").read()); d=d.replace(b"dxgi.dll\x00",b"dxgm.dll\x00"); open(sys.argv[2],"wb").write(d)' $$lib/aarch64-windows/dxgi.dll.protium $$lib/aarch64-windows/dxgm.dll; \
-	  [ ! -f $$lib/aarch64-windows/winemetal.dll.protium ] || python3 -c 'import sys; d=bytearray(open(sys.argv[1],"rb").read()); d=d.replace(b"winemetal.dll\x00",b"wmorig.dll\x00\x00\x00\x00"); open(sys.argv[2],"wb").write(d)' $$lib/aarch64-windows/winemetal.dll.protium $$lib/aarch64-windows/wmorig.dll; \
-	  cp $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(WINEMETAL_SHIM) $$lib/aarch64-windows/ && rm -f $$lib/aarch64-unix/d3d12.so && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed d3d12mtl (ARM64X bridge + x86-64 in-JIT frontend d3d12x64.dll) + d3d12core + winemetal shim into $$lib"; \
+	  for f in d3d12 d3d12core dxgi winemetal d3d11 d3d10core; do [ ! -f $$lib/aarch64-windows/$$f.dll ] || test -f $$lib/aarch64-windows/$$f.dll.protium || cp $$lib/aarch64-windows/$$f.dll $$lib/aarch64-windows/$$f.dll.protium; done; \
+	  rm -f $$lib/aarch64-windows/dxgi_dxmt.dll $$lib/aarch64-windows/wmorig.dll; \
+	  cp $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(D3D11_PE_DLLS) $$lib/aarch64-windows/ && rm -f $$lib/aarch64-unix/d3d12.so && cp $(SO) $$lib/aarch64-unix/d3d12.so && echo "installed unified ARM64X d3d12 + d3d11 + d3d10core + dxgi + dxgm + winemetal into $$lib"; \
+	  [ -z "$(PREFIX)" ] || [ ! -d "$(PREFIX)/drive_c/windows/system32" ] || cp -f build/d3d11_pe/dxgm.dll "$(PREFIX)/drive_c/windows/system32/"; \
+	  [ -z "$(PREFIX)" ] || rm -f "$(PREFIX)/drive_c/windows/system32/wmorig.dll"; \
 	  if [ -f build/dxc/lib/libdxilconv.dylib ]; then rm -f $$lib/aarch64-unix/libdxilconv.dylib && cp build/dxc/lib/libdxilconv.dylib $$lib/aarch64-unix/ && echo "installed libdxilconv.dylib (DXBC -> DXIL)"; fi; \
 	  if [ -f build/dxc/lib/libdxcompiler.dylib ]; then rm -f $$lib/aarch64-unix/libdxcompiler.dylib && cp build/dxc/lib/libdxcompiler.dylib $$lib/aarch64-unix/ && echo "installed libdxcompiler.dylib (64-bit atomic emulation)"; fi; \
 	  rm -rf $$lib/ffx_metalfx $$lib/xess_metalfx; \
 	  mkdir -p $$lib/ags_metal && cp $(AGS_MTL) $$lib/ags_metal/ && echo "installed the AGS (HDR) DLL"; \
 	  mkdir -p $$lib/ngx_metalfx && cp $(NGX_MFX) $$lib/ngx_metalfx/ && echo "installed the MetalFX NGX core (DLSS -> MetalFX)"; \
+	  mkdir -p $$lib/fsr_metalfx && cp $(FSR_MFX) $$lib/fsr_metalfx/ && echo "installed the MetalFX FSR hook (FSR 3.1 -> MetalFX/DXM-FG)"; \
 	  mkdir -p $$lib/nvapi && cp $(NVAPI) $$lib/nvapi/ && echo "installed nvapi64.dll (Streamline on the NVIDIA-reported GPU)"
 	@for rt in "$(RUNTIME)" "$(dir $(patsubst %/,%,$(RUNTIME)))runtime-stock"; do \
 	  unixdir="$$rt/lib/wine/aarch64-unix"; \
@@ -138,7 +146,7 @@ install: $(DLL) $(X64_FRONTEND_DLL) $(CORE_DLL) $(DXGI) $(WINEMETAL_SHIM) $(SO) 
 	      fi; \
 	      cp "$$unixdir/winemetal.so" "$$unixdir/winemetal.so.protium"; \
 	    fi; \
-	    rm -f "$$unixdir/winemetal.so" && cp $(D3D11_SO) "$$unixdir/winemetal.so" && echo "installed d3d11-d3d10 (Metal 4 winemetal.so) into $$unixdir"; \
+	    rm -f "$$unixdir/winemetal.so" && cp $(D3D11_SO) "$$unixdir/winemetal.so" && ln -sf winemetal.so "$$unixdir/wmorig.so" && echo "installed d3d11-d3d10 (Metal 4 winemetal.so) into $$unixdir"; \
 	  fi; \
 	done
 	$(MAKE) -f vulkan.mk install RUNTIME="$(RUNTIME)"
@@ -151,7 +159,7 @@ install-crossarch:
 
 PREFIX := $(HOME)/projects/protium-release/prefix-d3d12mtl
 EMU ?= auto
-test: install $(TESTS) $(RT_TEST) $(B)/tests/m4_ngx.exe
+test: install $(TESTS) $(RT_TEST) $(B)/tests/m4_ngx.exe $(B)/tests/m4_fsr.exe
 	@if [ "$(EMU)" = crossarch ] || { [ "$(EMU)" = auto ] && [ -f "$(RUNTIME)/lib/wine/aarch64-unix/libcrossarchitecture.so" ]; }; then \
 	  ./tools/install_crossarch.sh --runtime "$(RUNTIME)" --prefix "$(PREFIX)" --emu crossarch; \
 	elif [ "$(EMU)" = fex ]; then \
@@ -176,16 +184,50 @@ test: install $(TESTS) $(RT_TEST) $(B)/tests/m4_ngx.exe
 	@echo "== m4_ngx (DLSS -> MetalFX through our NGX core; kept last: run before the window tests, the upscale window test lost its log line, cause not found)"
 	@cp -f $(NGX_MFX) $(B)/tests/nvngx.dll
 	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m4_ngx.exe || exit 1
+	@echo "== m4_fsr (FSR 3.1 -> MetalFX/DXM-FG through our FidelityFX hook)"
+	@cp -f $(FSR_MFX) $(B)/tests/amd_fidelityfx_dx12.dll
+	@WINEPREFIX=$(PREFIX) WINEDEBUG=-all MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $(B)/tests/m4_fsr.exe || exit 1
+
+INTERNAL_TESTS := $(B)/tests/internal/int_shaders.exe $(B)/tests/internal/int_atomic64_geom.exe \
+                  $(B)/tests/internal/int_metal4_passes.exe $(B)/tests/internal/int_cache_archive.exe \
+                  $(B)/tests/internal/int_diagnostics.exe
+
+test-internal: install $(INTERNAL_TESTS)
+	@for t in $(INTERNAL_TESTS); do \
+	  for m in dxil dxbc; do \
+	    echo "== $$t [$$m]"; \
+	    if [ "$$t" = "$(B)/tests/internal/int_cache_archive.exe" ]; then \
+	      rm -rf "$(CURDIR)/$(B)/tmp_int_sc_cache"; mkdir -p "$(CURDIR)/$(B)/tmp_int_sc_cache"; \
+	      WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="d3dcompiler_47=n,b;dxcompiler=n;dxil=n;mscoree=;mshtml=" \
+	        D3D12MTL_CACHE_DIR="$(CURDIR)/$(B)/tmp_int_sc_cache" MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t $$m || exit 1; \
+	      rm -rf "$(CURDIR)/$(B)/tmp_int_sc_cache"; \
+	    elif [ "$$t" = "$(B)/tests/internal/int_diagnostics.exe" ]; then \
+	      WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="d3dcompiler_47=n,b;dxcompiler=n;dxil=n;mscoree=;mshtml=" \
+	        MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t $$m > $(B)/int_diag.log 2>&1; r=$$?; \
+	      cat $(B)/int_diag.log; \
+	      [ $$r = 0 ] && grep -q "d3d12mtl error:" $(B)/int_diag.log || exit 1; \
+	    else \
+	      WINEPREFIX=$(PREFIX) WINEDEBUG=-all WINEDLLOVERRIDES="d3dcompiler_47=n,b;dxcompiler=n;dxil=n;mscoree=;mshtml=" \
+	        MTL_DEBUG_LAYER=1 $(RUNTIME)/bin/wine $$t $$m || exit 1; \
+	    fi; \
+	    WINEPREFIX=$(PREFIX) $(RUNTIME)/bin/wineserver -w; \
+	  done; \
+	done
 
 clean:
 	rm -rf $(B)
 
-.PHONY: all install install-crossarch test clean
+.PHONY: all install install-crossarch test test-internal clean
 
 $(NGX_MFX): src/ngx_metalfx/nvngx.cpp include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
 	@mkdir -p $(dir $@) $(B)/tests
 	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $<
 	cp $@ $(B)/tests/nvngx.dll   # m4_ngx loads it from its own folder
+
+$(FSR_MFX): src/fsr_metalfx/fsr_hook.cpp src/fsr_metalfx/ffx_abi.h src/fsr_metalfx/amd_fidelityfx_dx12.def include/d3d12mtl_metalfx.h include/d3d12mtl_abi.h
+	@mkdir -p $(dir $@) $(B)/tests
+	$(X64_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $< src/fsr_metalfx/amd_fidelityfx_dx12.def -ldxgi
+	cp $@ $(B)/tests/amd_fidelityfx_dx12.dll
 
 $(NVAPI): src/nvapi/nvapi.cpp src/common/reflex_pacer.hpp
 	@mkdir -p $(dir $@) $(B)/tests

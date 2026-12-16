@@ -1,7 +1,3 @@
-// M4 wave-aggregated append, as Unreal 5's Nanite writes its streaming requests (see
-// tests/shaders/waveappend.hlsl). Expedition 33 crashed on a request whose resource ID and page index
-// came from two different requests (2026-11-29): two lanes wrote the same slot. Here every record
-// must land in a slot of its own, complete, with the counter equal to the number of records.
 #include "test_common.hpp"
 #include "waveappend_cs66.h"
 
@@ -49,8 +45,8 @@ int main() {
 
   uint32_t bad_count = 0, bad_records = 0, dup = 0, missing = 0, runs = 8;
   for (uint32_t frame = 0; frame < runs; frame++) {
-    // Expected records of this frame
-    std::vector<uint8_t> want((size_t)THREADS * 4, 0); // per thread: bit k = record k expected
+
+    std::vector<uint8_t> want((size_t)THREADS * 4, 0);
     uint32_t expected = 0;
     for (uint32_t tid = 0; tid < THREADS; tid++) {
       uint32_t h = hash32(tid + frame * 0x9e3779b9u), n = h % 4;
@@ -60,7 +56,7 @@ int main() {
     g.begin();
     D3D12_RESOURCE_BARRIER b = transition(buf, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
     g.list->ResourceBarrier(1, &b);
-    g.list->CopyBufferRegion(buf, 0, zero, 0, 12); // the counter only: old records stay, as in the game
+    g.list->CopyBufferRegion(buf, 0, zero, 0, 12);
     b = transition(buf, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g.list->ResourceBarrier(1, &b);
     ID3D12DescriptorHeap *heaps[] = {heap};

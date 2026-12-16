@@ -1,13 +1,3 @@
-// M2 3D test: input layout with two vertex buffers (per-vertex and per-instance), index buffer
-// with BaseVertexLocation, root CBV, depth buffer (clear, test, write), alpha blending.
-//
-// One vertex buffer holds three quads (4 vertices each); BaseVertexLocation picks one:
-//   quad 0: green, z = 0.5      quad 1: red, z = 0.7      quad 2: blue, alpha 0.5, z = 0.3
-// Each quad is half the screen wide; the instance buffer shifts instance 0 left and 1 right.
-//   draw 1: quad 0, 2 instances, depth LESS + write  -> whole target green, depth 0.5
-//   draw 2: quad 1, 2 instances                       -> hidden by the depth test
-//   draw 3: quad 2, 1 instance, alpha blend, no depth write -> left half = 50% blue over green
-// Expected: left (0,128,128,255), right (0,255,0,255), every pixel.
 #include "test_common.hpp"
 #include "mesh_ps.h"
 #include "mesh_vs.h"
@@ -24,7 +14,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // Root signature: root CBV b0
   D3D12_ROOT_PARAMETER p = {};
   p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
   p.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
@@ -69,7 +58,6 @@ int main() {
   pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
   HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&blended));
 
-  // Geometry
   Vertex verts[12];
   const float zs[3] = {0.5f, 0.7f, 0.3f};
   const float cols[3][4] = {{0, 1, 0, 1}, {1, 0, 0, 1}, {0, 0, 1, 0.5f}};
@@ -88,7 +76,6 @@ int main() {
   HR(ib->Map(0, nullptr, &m)); memcpy(m, indices, sizeof(indices)); memcpy((uint8_t *)m + 128, offsets, sizeof(offsets)); ib->Unmap(0, nullptr);
   HR(cb->Map(0, nullptr, &m)); memcpy(m, &frame, sizeof(frame)); cb->Unmap(0, nullptr);
 
-  // Targets
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -120,7 +107,6 @@ int main() {
   g.dev->CreateRenderTargetView(rt, nullptr, rtv);
   g.dev->CreateDepthStencilView(depth, nullptr, dsv);
 
-  // Record
   g.begin();
   const float black[4] = {0, 0, 0, 1};
   g.list->ClearRenderTargetView(rtv, black, 0, nullptr);
@@ -139,10 +125,10 @@ int main() {
   D3D12_INDEX_BUFFER_VIEW ibv = {ib->GetGPUVirtualAddress(), sizeof(indices), DXGI_FORMAT_R16_UINT};
   g.list->IASetIndexBuffer(&ibv);
   g.list->SetPipelineState(opaque);
-  g.list->DrawIndexedInstanced(6, 2, 0, 0, 0); // green, z 0.5
-  g.list->DrawIndexedInstanced(6, 2, 0, 4, 0); // red, z 0.7: hidden
+  g.list->DrawIndexedInstanced(6, 2, 0, 0, 0);
+  g.list->DrawIndexedInstanced(6, 2, 0, 4, 0);
   g.list->SetPipelineState(blended);
-  g.list->DrawIndexedInstanced(6, 1, 0, 8, 0); // blue 50%, z 0.3, left half only
+  g.list->DrawIndexedInstanced(6, 1, 0, 8, 0);
   D3D12_RESOURCE_BARRIER b = transition(rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
   g.list->ResourceBarrier(1, &b);
   D3D12_TEXTURE_COPY_LOCATION dst = {readback, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};

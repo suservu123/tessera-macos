@@ -1,6 +1,3 @@
-// M4 list merge: dst[i] = f(src[N - 1 - i]). The first thread groups of a dispatch read what the last
-// thread groups of the previous dispatch wrote, so any overlap between dispatches of different
-// command lists shows in the result. Lists alternate the two buffers.
 cbuffer P : register(b0) { uint k; uint n; };
 RWStructuredBuffer<uint> src : register(u0);
 RWStructuredBuffer<uint> dst : register(u1);

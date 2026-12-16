@@ -1,5 +1,3 @@
-// M4 HairWorks test part 2: Combined VS + HS + DS + GS + PS (isoline tessellation -> GS ribbon quad).
-// Also reads a Buffer<float3> (DXGI_FORMAT_R32G32B32_FLOAT) in DS to verify RGB32 inside tessellation emulation.
 cbuffer C : register(b0) { float4 color; float segs; float half_w; float pad0; float pad1; };
 Buffer<float3> offsets : register(t0);
 
@@ -17,8 +15,8 @@ CP vs_main(VSIn i) {
 struct PC { float edges[2] : SV_TessFactor; };
 PC pc_iso(InputPatch<CP, 2> p) {
   PC o;
-  o.edges[0] = 1.0;  // 1 isoline
-  o.edges[1] = segs; // subdivided into `segs` line segments
+  o.edges[0] = 1.0;
+  o.edges[1] = segs;
   return o;
 }
 

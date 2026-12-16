@@ -1,7 +1,3 @@
-// Replays one compute shader dumped from a game (D3D12MTL_DUMP_DIR) on synthetic inputs:
-// UE 5.4's TSR history resolve (Texture2D<float3> t0 -> RWTexture2D<float3> u0/u1, cbuffer b0).
-//   m4_tsr <shader.cs.dxil> <cb.bin (340 bytes)>
-// Input: a 3840x2160 R11G11B10 gradient. Output: 1920x1080 R11G11B10 with 2 mips; prints samples.
 #include "test_common.hpp"
 
 #include <cstdio>
@@ -34,7 +30,6 @@ int main(int argc, char **argv) {
   HR(g.init());
   const UINT IW = 3840, IH = 2160, OW = 1920, OH = 1080;
 
-  // The game's layout (logged with D3D12MTL_TRACE_PS=h:<hash>): 64 SRVs, 16 UAVs, a root CBV, 6 static samplers.
   bool game = getenv("GAME_LAYOUT") != nullptr;
   D3D12_DESCRIPTOR_RANGE srv = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, game ? 64u : 1u, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
   D3D12_DESCRIPTOR_RANGE uav = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, game ? 16u : 2u, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};

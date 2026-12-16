@@ -1,11 +1,3 @@
-// Generated from MLX-trained & parity-verified DXM-SR Next models (experiment/train/).
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// Contains:
-//   - kDxmSrMs2lC8WeightsBits[248]  (496 B): Performance tier MS2L-C8 (~0.65 ms on M1 Pro, 2x faster than v5)
-//   - kDxmSrV2CtxWeightsBits[360]   (720 B): V4 Pass 1 Quarter-Res 4-tap 16-ch Context Mini-UNet + ScalarFiLM (~0.072 ms, maxTG=1024, 28x28 eff RF)
-//   - kDxmSrV2TnrWeightsBits[400]   (800 B): V4 Pass 2 Temporal MS2L-C8-InvB12 + Full-FP16 Tail + Motion-Adaptive hb.zw + Motion-Warped DeepReuse + YCoCg
-
 alignas(16) static const uint16_t kDxmSrMs2lC8WeightsBits[248] = {
   0x3077, 0xb7fc, 0x33d4, 0xae09, 0x2d69, 0xb46f, 0xb45b, 0x3109, 0xb426, 0xb4c9, 0x351e, 0x3440,
   0xb84a, 0x187f, 0xb80d, 0x3447, 0xb2d3, 0xb271, 0xab4e, 0x1c47, 0xb49d, 0xa1c3, 0xb669, 0x331b,

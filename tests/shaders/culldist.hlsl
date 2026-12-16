@@ -1,5 +1,3 @@
-// M4 SV_CullDistance: Metal Shader Converter drops it ("Unsupported: culldistance"); the back end turns it into a clip
-// distance. The left half (vertices 0-5) has cull distance -1 at every vertex and must vanish; the right half +1.
 struct VSOut {
   float4 pos : SV_Position;
   float cull : SV_CullDistance0;

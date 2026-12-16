@@ -1,5 +1,3 @@
-// M3 formats test, part 9: a texture written by one compute shader (part 7's uavtex) and read by
-// another with Load, as UE's TSR does with its R11G11B10 history.
 Texture2D<float3> t : register(t0);
 RWStructuredBuffer<float4> o : register(u0);
 

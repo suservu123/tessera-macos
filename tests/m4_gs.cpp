@@ -1,10 +1,3 @@
-// M4 geometry shader test (GS emulation through Metal mesh pipelines).
-// A vertex buffer (POSITION, TEXCOORD0) feeds the vertex shader; the geometry shader writes each
-// triangle into array slices 0 and 1 of a 2-slice target with a colour from root constants.
-//  1. DrawInstanced: slice 0 red, slice 1 green.
-//  2. DrawIndexedInstanced with other colours (blue, white), a 16-bit index buffer.
-//  3./4. The same through ExecuteIndirect (2 commands, the first empty), colours swapped.
-//  5./6. A point list (no vertex buffer) expanded into quads, 4096 points: DrawInstanced and ExecuteIndirect.
 #include "test_common.hpp"
 #include "gs_gs.h"
 #include "gs_ps.h"
@@ -63,7 +56,6 @@ int main() {
   rv.Texture2DArray.ArraySize = 2;
   g.dev->CreateRenderTargetView(arr, &rv, rtv);
 
-  // Full-screen triangle; the vertex buffer starts with 4 unused vertices (offset view).
   const float verts[7][4] = {{9, 9, -1, -1}, {9, 9, -1, -1}, {9, 9, -1, -1}, {9, 9, -1, -1},
                              {-1, 1, 0, 0},  {3, 1, 2, 0},   {-1, -3, 0, 2}};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -71,18 +63,18 @@ int main() {
   HR(vb->Map(0, nullptr, &m));
   memcpy(m, verts, sizeof(verts));
   vb->Unmap(0, nullptr);
-  const uint16_t idx[5] = {7, 7, 2, 0, 1}; // indices 2..4 with base vertex 4
+  const uint16_t idx[5] = {7, 7, 2, 0, 1};
   ID3D12Resource *ib = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(idx), D3D12_RESOURCE_STATE_GENERIC_READ);
   HR(ib->Map(0, nullptr, &m));
   memcpy(m, idx, sizeof(idx));
   ib->Unmap(0, nullptr);
-  // ExecuteIndirect arguments: an empty command, then the draw of cases 1/2.
+
   D3D12_INDIRECT_ARGUMENT_DESC ad_draw = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW}, ad_idx = {D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED};
   D3D12_COMMAND_SIGNATURE_DESC sd_draw = {16, 1, &ad_draw, 0}, sd_idx = {20, 1, &ad_idx, 0};
   ID3D12CommandSignature *sig_draw = nullptr, *sig_idx = nullptr;
   HR(g.dev->CreateCommandSignature(&sd_draw, nullptr, __uuidof(ID3D12CommandSignature), (void **)&sig_draw));
   HR(g.dev->CreateCommandSignature(&sd_idx, nullptr, __uuidof(ID3D12CommandSignature), (void **)&sig_idx));
-  const uint32_t ei[13] = {0, 1, 4, 0, 3, 1, 4, 0, /* indexed at 32: */ 0, 1, 2, 4, 0};
+  const uint32_t ei[13] = {0, 1, 4, 0, 3, 1, 4, 0,   0, 1, 2, 4, 0};
   const uint32_t ei_idx[10] = {0, 1, 2, 4, 0, 3, 1, 2, 4, 0};
   ID3D12Resource *args = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 128, D3D12_RESOURCE_STATE_GENERIC_READ);
   HR(args->Map(0, nullptr, &m));
@@ -150,8 +142,6 @@ int main() {
   run(false, true, c2, "ExecuteIndirect draw", blue, white);
   run(true, true, c1, "ExecuteIndirect indexed draw", red, green);
 
-  // Pass-through triangle GS promoting TEXCOORD1 -> SV_RenderTargetArrayIndex (UE4 WriteToSliceMainGS):
-  // TriangleStrip 4-vertex quad x 2 instances -> slices 0 and 1, both direct and ExecuteIndirect.
   {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC rpd = pd;
     rpd.VS = {gs_rtidx_vs, gs_rtidx_vs_len};
@@ -210,7 +200,7 @@ int main() {
             w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]);
       readback->Unmap(0, nullptr);
     }
-    // Also test Texture3D layered RTV (UE4 volumetric fog 144x90x80 WriteToSliceMainGS):
+
     {
       D3D12_RESOURCE_DESC td3 = {D3D12_RESOURCE_DIMENSION_TEXTURE3D, 0, 16, 16, 2, 1, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
                                  D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET};
@@ -272,7 +262,7 @@ int main() {
               w0[0], w0[1], w0[2], w0[3], w1[0], w1[1], w1[2], w1[3]);
         rb3->Unmap(0, nullptr);
       }
-      // Regression check for emulated GS gsInstanceCount bug (must not multiply draw instances by N^2 under additive blend):
+
       {
         D3D12_GRAPHICS_PIPELINE_STATE_DESC apd = rpd;
         auto &rt0 = apd.BlendState.RenderTarget[0];
@@ -336,9 +326,6 @@ int main() {
     rpso->Release();
   }
 
-  // 6-face cubemap projection GS collapse (UE4 OnePassPointShadowProjection pattern):
-  // Separate VISIBILITY_VERTEX CB0 and VISIBILITY_GEOMETRY CB0 (registers 29..52), per-instance VB
-  // with step_rate=1, start_instance=1, instance_count=2, frustum culling, direct & ExecuteIndirect.
   {
     D3D12_ROOT_PARAMETER crp[2] = {};
     crp[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV;
@@ -379,7 +366,6 @@ int main() {
     crv.Texture2DArray.ArraySize = 6;
     g.dev->CreateRenderTargetView(cube, &crv, crtv);
 
-    // Full-screen triangle in XY at z=0 with base color (0.5, 1.0, 0.5, 1.0); VS CB0 tints x2 -> (1,1,0.5,1).
     struct CVert { float x, y, z, r, g, b, a; };
     const CVert cverts[3] = {
         {-1.f,  1.f, 0.f, 0.5f, 1.0f, 0.25f, 1.0f},
@@ -387,10 +373,7 @@ int main() {
         {-1.f, -3.f, 0.f, 0.5f, 1.0f, 0.25f, 1.0f},
     };
     const uint16_t cidx[3] = {0, 1, 2};
-    // Per-instance Z offsets: slot 0 unused (start_instance=1), slot 1 -> z=+10, slot 2 -> z=+30.
-    // Face f maps z -> z - (face_center[f]), projecting onto clip z = 0.5 iff world z == face_center[f]:
-    //   faces 0, 2, 4 have center 10 (hit by instance 1); face 1 has center 30 (hit by instance 2);
-    //   faces 3, 5 have center 99 (frustum-culled for both instances!).
+
     const float ioffs[3][4] = {{0, 0, 999.f, 0}, {0, 0, 10.f, 0}, {0, 0, 30.f, 0}};
     ID3D12Resource *cvb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(cverts), D3D12_RESOURCE_STATE_GENERIC_READ);
     ID3D12Resource *civb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(ioffs), D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -401,13 +384,13 @@ int main() {
     HR(cvb->Map(0, nullptr, &m)); memcpy(m, cverts, sizeof(cverts)); cvb->Unmap(0, nullptr);
     HR(civb->Map(0, nullptr, &m)); memcpy(m, ioffs, sizeof(ioffs)); civb->Unmap(0, nullptr);
     HR(cib->Map(0, nullptr, &m)); memcpy(m, cidx, sizeof(cidx)); cib->Unmap(0, nullptr);
-    const float tint[4] = {2.0f, 0.5f, 2.0f, 1.0f}; // -> (1.0, 0.5, 0.5, 1.0) => (255, 128, 128, 255)
+    const float tint[4] = {2.0f, 0.5f, 2.0f, 1.0f};
     HR(vcb->Map(0, nullptr, &m)); memset(m, 0, 256); memcpy(m, tint, sizeof(tint)); vcb->Unmap(0, nullptr);
     const float centers[6] = {10.f, 30.f, 10.f, 99.f, 10.f, 99.f};
     const bool expect_hit[6] = {true, true, true, false, true, false};
     float gbuf[53 * 4] = {};
     for (int f = 0; f < 6; f++) {
-      // Row-vector mul(wp, M): clip = (wp.x, wp.y, (wp.z - center) + 0.5, 1.0)
+
       float *r = &gbuf[(29 + f * 4) * 4];
       r[0] = 1.f; r[1] = 0.f; r[2] = 0.f; r[3] = 0.f;
       r[4] = 0.f; r[5] = 1.f; r[6] = 0.f; r[7] = 0.f;
@@ -415,7 +398,7 @@ int main() {
       r[12] = 0.f; r[13] = 0.f; r[14] = 0.5f - centers[f]; r[15] = 1.f;
     }
     HR(gcb->Map(0, nullptr, &m)); memset(m, 0, 1024); memcpy(m, gbuf, sizeof(gbuf)); gcb->Unmap(0, nullptr);
-    const uint32_t cei_args[5] = {3, 2, 0, 0, 1}; // indexCount=3, instanceCount=2, startIndex=0, baseVertex=0, startInstance=1
+    const uint32_t cei_args[5] = {3, 2, 0, 0, 1};
     HR(cei->Map(0, nullptr, &m)); memcpy(m, cei_args, sizeof(cei_args)); cei->Unmap(0, nullptr);
 
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT clf[6];
@@ -462,7 +445,7 @@ int main() {
       for (int sl = 0; sl < 6; sl++) {
         const uint8_t *px = lm + clf[sl].Offset + 8 * clf[sl].Footprint.RowPitch + 8 * 4;
         if (expect_hit[sl]) {
-          // Slice 1 is hit by instance 1 (SV_InstanceID=1 -> b=0.75 -> ~191); slices 0,2,4 by instance 0 (b=0.5 -> ~128).
+
           const uint8_t want_b = (sl == 1) ? 191 : 128;
           CHECK(px[0] == 255 && px[1] >= 127 && px[1] <= 128 && px[2] >= want_b - 1 && px[2] <= want_b + 1 && px[3] == 255,
                 "cubemap GS (%s) slice %d = %u,%u,%u,%u (want 255,128,%u,255)",
@@ -488,7 +471,6 @@ int main() {
     croot->Release();
   }
 
-  // Point list through a geometry shader (Elden Ring's embers): every pixel of a 64x64 target is one point's quad.
   pd.VS = {gspt_vs, gspt_vs_len};
   pd.GS = {gspt_gs, gspt_gs_len};
   pd.PS = {gspt_ps, gspt_ps_len};

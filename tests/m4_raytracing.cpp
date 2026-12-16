@@ -1,8 +1,3 @@
-// M4 Hardware Ray Tracing Tier 1.1 test (Inline RayQuery + BLAS/TLAS + Postbuild + Copy):
-//  1. Verify D3D12_OPTIONS5.RaytracingTier >= TIER_1_1.
-//  2. Build BLAS (1 triangle in z=0 plane) and TLAS (instance translated +1.0 along Z -> z=+1.0).
-//  3. EmitRaytracingAccelerationStructurePostbuildInfo (COMPACTED_SIZE & CURRENT_SIZE) + Copy (CLONE & COMPACT).
-//  4. Dispatch SM 6.5 RayQuery shader on original and cloned TLAS; verify hit t=3.0 and miss=-1.0.
 #include "test_common.hpp"
 #include "rayquery_cs65.h"
 #include <algorithm>
@@ -21,7 +16,6 @@ int main() {
   CHECK(opt5.RaytracingTier >= D3D12_RAYTRACING_TIER_1_1, "RaytracingTier = %d (want >= %d)",
         (int)opt5.RaytracingTier, (int)D3D12_RAYTRACING_TIER_1_1);
 
-  // Root signature: table { t0 = TLAS, u0 = output buffer }
   D3D12_DESCRIPTOR_RANGE ranges[2] = {};
   ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
   ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1};
@@ -39,7 +33,6 @@ int main() {
   ID3D12PipelineState *pso = nullptr;
   HR(g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
-  // Upload 1 triangle at z=0: (-1,-1,0), (1,-1,0), (0,1,0)
   const float verts[9] = {-1.0f, -1.0f, 0.0f, 1.0f, -1.0f, 0.0f, 0.0f, 1.0f, 0.0f};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);
   void *vp = nullptr;
@@ -47,7 +40,6 @@ int main() {
   memcpy(vp, verts, sizeof(verts));
   vb->Unmap(0, nullptr);
 
-  // BLAS prebuild
   D3D12_RAYTRACING_GEOMETRY_DESC geom = {};
   geom.Type = D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES;
   geom.Flags = D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE;
@@ -69,7 +61,6 @@ int main() {
   CHECK(blas_info.ResultDataMaxSizeInBytes >= 256, "BLAS prebuild: result=%llu scratch=%llu",
         (unsigned long long)blas_info.ResultDataMaxSizeInBytes, (unsigned long long)blas_info.ScratchDataSizeInBytes);
 
-  // TLAS prebuild
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS tlas_in = {};
   tlas_in.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
   tlas_in.Flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION |
@@ -97,7 +88,6 @@ int main() {
                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   ID3D12Resource *post_rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Instance descriptor: identity + Z translation = +1.0 (row-major 3x4)
   ID3D12Resource *inst_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(D3D12_RAYTRACING_INSTANCE_DESC),
                                          D3D12_RESOURCE_STATE_GENERIC_READ);
   D3D12_RAYTRACING_INSTANCE_DESC *id = nullptr;
@@ -106,19 +96,17 @@ int main() {
   id->Transform[0][0] = 1.0f;
   id->Transform[1][1] = 1.0f;
   id->Transform[2][2] = 1.0f;
-  id->Transform[2][3] = 1.0f; // translate triangle from z=0 to z=+1 -> ray from z=-2 hits at t=3.0
+  id->Transform[2][3] = 1.0f;
   id->InstanceID = 7;
   id->InstanceMask = 0xFF;
   id->AccelerationStructure = blas->GetGPUVirtualAddress();
   inst_buf->Unmap(0, nullptr);
   tlas_in.InstanceDescs = inst_buf->GetGPUVirtualAddress();
 
-  // Output & readback buffers (2 floats for original TLAS, 2 floats for cloned TLAS)
   ID3D12Resource *out_buf = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                         D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
   ID3D12Resource *out_rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 32, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Descriptor heap: [0] SRV(tlas), [1] UAV(out_buf), [2] SRV(tlas_clone), [3] UAV(out_buf)
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   ID3D12DescriptorHeap *heap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap));
@@ -143,7 +131,6 @@ int main() {
   ch.ptr += inc;
   g.dev->CreateUnorderedAccessView(out_buf, nullptr, &uav, ch);
 
-  // Record: BLAS build -> postbuild info -> compact BLAS -> TLAS build -> clone TLAS -> RayQuery x2
   g.begin();
   D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC blas_desc = {};
   blas_desc.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
@@ -175,7 +162,6 @@ int main() {
                                              D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE);
   g.list->ResourceBarrier(1, &uav_b);
 
-  // Dispatch 1: original TLAS
   g.list->SetPipelineState(pso);
   g.list->SetComputeRootSignature(root);
   g.list->SetDescriptorHeaps(1, &heap);
@@ -184,7 +170,6 @@ int main() {
   g.list->ResourceBarrier(1, &uav_b);
   g.list->CopyBufferRegion(out_rb, 0, out_buf, 0, 8);
 
-  // Dispatch 2: cloned TLAS
   D3D12_GPU_DESCRIPTOR_HANDLE gh2 = gpu_start(heap);
   gh2.ptr += 2 * inc;
   g.list->SetComputeRootDescriptorTable(0, gh2);

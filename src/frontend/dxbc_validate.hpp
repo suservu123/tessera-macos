@@ -28,11 +28,14 @@ struct ParsedRootSignature {
 
 bool parse_d3mr(const std::vector<uint8_t> &blob, ParsedRootSignature &out);
 size_t dxbc_effective_size(const void *ptr, size_t max_size);
+uint32_t dxbc_cs_thread_count(const void *ptr, size_t size);
 const uint8_t *find_rts0(const uint8_t *blob, size_t max_size, size_t *chunk_size);
 std::array<uint8_t, 16> compute_dxbc_retail_hash(const uint8_t *container, size_t size);
 bool validate_dxbc_container(const void *ptr, size_t max_size, bool allow_preview);
 bool validate_shader_container(const D3D12_SHADER_BYTECODE &bc, bool required, bool allow_preview);
 bool parse_rts0(const uint8_t *d, size_t n, ParsedRootSignature &out);
 bool same_parsed_rs(const ParsedRootSignature &a, const ParsedRootSignature &b);
+uint8_t ps_declared_rt_mask(const D3D12_SHADER_BYTECODE &bc);
+int shader_bytecode_stage(const D3D12_SHADER_BYTECODE &bc);
 
-} // namespace d3d12mtl
+}

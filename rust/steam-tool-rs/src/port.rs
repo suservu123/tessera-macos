@@ -1,13 +1,9 @@
-//! The Rust port of `steam-tool/` (`lookup_chip` from `apple_hw.py` and `imports` from `detect_api.py`).
-
 #![forbid(unsafe_code)]
 
 use serde_json::{Map, Value, json};
 
-/// Apple Silicon M-series catalog ordered exactly as `sorted(APPLE_M_CATALOG.keys(), key=len, reverse=True)`
-/// in Python (stable Timsort preserves dictionary insertion order among equal-length keys).
 const APPLE_M_SORTED: &[(&str, &str, i64, i64, i64, &str)] = &[
-    // Length 14
+
     (
         "Apple M1 Ultra",
         "apple m1 ultra",
@@ -48,7 +44,7 @@ const APPLE_M_SORTED: &[(&str, &str, i64, i64, i64, &str)] = &[
         1650,
         "Apple10",
     ),
-    // Length 12
+
     ("Apple M1 Pro", "apple m1 pro", 3228, 2064, 1296, "Apple7"),
     ("Apple M1 Max", "apple m1 max", 3228, 2064, 1296, "Apple7"),
     ("Apple M2 Pro", "apple m2 pro", 3504, 2424, 1398, "Apple8"),
@@ -59,7 +55,7 @@ const APPLE_M_SORTED: &[(&str, &str, i64, i64, i64, &str)] = &[
     ("Apple M4 Max", "apple m4 max", 4512, 2592, 1578, "Apple9"),
     ("Apple M5 Pro", "apple m5 pro", 4650, 2900, 1650, "Apple10"),
     ("Apple M5 Max", "apple m5 max", 4650, 2900, 1650, "Apple10"),
-    // Length 8
+
     ("Apple M1", "apple m1", 3204, 2064, 1278, "Apple7"),
     ("Apple M2", "apple m2", 3492, 2424, 1398, "Apple8"),
     ("Apple M3", "apple m3", 4056, 2748, 1380, "Apple9"),
@@ -122,8 +118,6 @@ fn py_type_name(v: &Value) -> &str {
     }
 }
 
-/// Extract lowered Unicode code points (preserving lone surrogates untouched, matching Python `str.lower()`)
-/// and whether the original Python `str` is non-empty.
 fn extract_lowered_codepoints(v: &Value) -> Option<(Vec<u32>, bool)> {
     match v {
         Value::String(s) => {
@@ -190,14 +184,12 @@ fn chip_tuple(chip: Value, p_mhz: i64, e_mhz: i64, gpu_mhz: i64, family: &str) -
     })
 }
 
-/// Port of `lookup_chip` (`steam-tool/apple_hw.py:72`).
 pub fn lookup_chip(brand: Value) -> Result<Value, String> {
     if let Value::Object(ref o) = brand
         && o.len() == 1
         && o.contains_key("$bytes")
     {
-        // In Python, `bytes.lower()` / `bytearray.lower()` succeeds, and then
-        // `key.lower() in brand.lower()` raises `TypeError` because the left operand is `str`.
+
         return Err("TypeError: a bytes-like object is required, not 'str'".to_string());
     }
     let Some((lowered, non_empty)) = extract_lowered_codepoints(&brand) else {
@@ -242,7 +234,6 @@ fn read_u32_le(buf: &[u8], off: u64) -> Option<u64> {
     Some(u64::from(u32::from_le_bytes(bytes)))
 }
 
-/// Parse unique lowercased Latin-1 DLL names from a PE32 or PE32+ image's import directory.
 pub fn parse_pe_import_names(buf: &[u8]) -> Vec<String> {
     parse_pe_imports_vec(buf).unwrap_or_default()
 }
@@ -316,7 +307,6 @@ fn parse_pe_imports(buf: &[u8]) -> Option<Vec<Value>> {
     parse_pe_imports_vec(buf).map(|names| names.into_iter().map(Value::String).collect())
 }
 
-/// Port of `imports` (`steam-tool/detect_api.py:18`).
 pub fn imports(data: Value) -> Result<Value, String> {
     let items = if let Value::Object(ref o) = data
         && o.len() == 1
@@ -380,9 +370,9 @@ mod tests {
         pe[1] = b'Z';
         pe[0x3c] = 0x40;
         pe[0x40..0x44].copy_from_slice(b"PE\0\0");
-        pe[0x46] = 1; // nsec = 1
-        pe[0x54] = 0xF0; // optsz = 0xF0
-        pe[0x58..0x5A].copy_from_slice(&0x20Bu16.to_le_bytes()); // PE32+
+        pe[0x46] = 1;
+        pe[0x54] = 0xF0;
+        pe[0x58..0x5A].copy_from_slice(&0x20Bu16.to_le_bytes());
         pe[0x58 + 112 + 8..0x58 + 112 + 12].copy_from_slice(&0x1000u32.to_le_bytes());
         let sec = 0x58 + 0xF0;
         pe[sec + 8..sec + 12].copy_from_slice(&0x40u32.to_le_bytes());

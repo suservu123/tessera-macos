@@ -1,14 +1,11 @@
-// M2 compute test: compute PSO, root constants, a descriptor table in a shader-visible heap
-// (StructuredBuffer SRV + RWStructuredBuffer UAV) and a root UAV, Dispatch, readback.
 #include "test_common.hpp"
 #include "compute_cs.h"
 
 int main() {
-  const UINT N = 4096; // 64 thread groups of 64
+  const UINT N = 4096;
   Gpu g;
   HR(g.init());
 
-  // Root signature: constants b0 (2), table {t0, u0}, root UAV u1
   D3D12_DESCRIPTOR_RANGE ranges[2] = {};
   ranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
   ranges[1] = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1};
@@ -30,7 +27,6 @@ int main() {
   ID3D12PipelineState *pso = nullptr;
   HR(g.dev->CreateComputePipelineState(&cd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
-  // Buffers
   ID3D12Resource *input = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, N * 4, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *output = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, N * 4, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -42,7 +38,6 @@ int main() {
   for (UINT i = 0; i < N; i++) in[i] = i * 3 + 7;
   input->Unmap(0, nullptr);
 
-  // Shader-visible heap: [0] SRV(input), [1] UAV(output)
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 2, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   ID3D12DescriptorHeap *heap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap));
@@ -63,7 +58,6 @@ int main() {
   g.dev->CreateUnorderedAccessView(output, nullptr, &uav, h);
   CHECK(d3d12mtl_debug_backend_calls() == calls, "buffer SRV/UAV descriptors written without backend calls (increment %u)", inc);
 
-  // Record
   g.begin();
   calls = d3d12mtl_debug_backend_calls();
   g.list->SetPipelineState(pso);

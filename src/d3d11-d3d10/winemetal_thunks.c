@@ -1319,7 +1319,7 @@ MTLTexture_getBytes(
     obj_handle_t texture, struct WMTOrigin origin, struct WMTSize size, uint64_t level, uint64_t slice,
     struct WMTMemoryPointer data, uint64_t bytes_per_row, uint64_t bytes_per_image
 ) {
-  // use compatible struct
+
   struct unixcall_mtltexture_replaceregion params;
   params.texture = texture;
   params.origin = origin;

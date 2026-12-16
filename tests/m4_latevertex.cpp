@@ -1,14 +1,3 @@
-// M4 late vertex stages (D3D12MTL_LATE_VERTEX): a render pass after a barrier that only orders
-// fragment work starts its vertex stage before the pass before it ends, but must still see what
-// work before that pass wrote. In one command list, K times:
-//   1. a slow compute shader writes a full-screen triangle's positions into buffer V[k] (zero before);
-//   2. barrier V[k] UAV -> NON_PIXEL_SHADER_RESOURCE; pass P draws red into X;
-//   3. barrier X RENDER_TARGET -> PIXEL_SHADER_RESOURCE (fragment consumers only);
-//   4. pass N draws a triangle whose vertex shader reads V[k], green into Y[k].
-// Every pixel of every Y[k] must be green (a stale V[k] is a degenerate triangle). The compute
-// shader's last threads write V[k], so it is written only when the dispatch is nearly done.
-// D3D12MTL_LATE_VERTEX=2 drops the vertex fence wait and still passes on M1: its GPU starts render
-// passes in order, so N's vertices cannot start before P began, and P waited for the compute work.
 #include "test_common.hpp"
 #include "fullscreen_ps.h"
 #include "fullscreen_vs.h"
@@ -74,7 +63,7 @@ int main() {
   bool ok_all = true;
 
   for (int run = 0; run < 3; run++) {
-    // setup: V[k] zero, Y[k] black
+
     g.begin();
     for (UINT k = 0; k < K; k++) {
       if (!y[k]) {
@@ -94,7 +83,6 @@ int main() {
     }
     g.submit_and_wait();
 
-    // the pattern under test, all in one list
     g.begin();
     D3D12_VIEWPORT vp = {0, 0, (float)W, (float)H, 0, 1};
     D3D12_RECT sc = {0, 0, (LONG)W, (LONG)H};
@@ -108,7 +96,7 @@ int main() {
       g.list->Dispatch(groups, 1, 1);
       D3D12_RESOURCE_BARRIER b = transition(v[k], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       g.list->ResourceBarrier(1, &b);
-      if (k) { // X back to a render target (fragment work only)
+      if (k) {
         b = transition(x, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
         g.list->ResourceBarrier(1, &b);
       }
@@ -134,7 +122,6 @@ int main() {
     g.list->ResourceBarrier(1, &b);
     g.submit_and_wait();
 
-    // read back
     g.begin();
     for (UINT k = 0; k < K; k++) {
       D3D12_RESOURCE_BARRIER t = transition(y[k], D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);

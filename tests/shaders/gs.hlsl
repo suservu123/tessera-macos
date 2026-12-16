@@ -1,7 +1,3 @@
-// M4 geometry shader test: a vertex buffer feeds the vertex shader, a geometry shader copies each
-// triangle into array slices 0 and 1 (SV_RenderTargetArrayIndex, as UE's one-pass point-light
-// shadows and translucency volumes do) and reads root constants; the pixel shader takes a
-// GS-written colour.
 cbuffer C : register(b0) { float4 slice_color[2]; };
 
 struct VSIn { float2 pos : POSITION; float2 uv : TEXCOORD0; };

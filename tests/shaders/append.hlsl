@@ -1,5 +1,3 @@
-// M4 UAV counters: an append buffer and a structured buffer with IncrementCounter, whose counters live
-// in another buffer (D3D12 CounterOffsetInBytes).
 AppendStructuredBuffer<uint2> outp : register(u0);
 RWStructuredBuffer<uint> cnt : register(u1);
 

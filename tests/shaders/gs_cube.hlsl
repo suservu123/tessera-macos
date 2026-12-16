@@ -1,16 +1,10 @@
-// 6-face cubemap projection GS test (UE4 OnePassPointShadowProjection pattern):
-// Exercises BOTH:
-//  - VS with its own CB0 (VISIBILITY_VERTEX) + existing SV_InstanceID (rewritten via udiv 6)
-//  - GS with separate CB0 (VISIBILITY_GEOMETRY) holding 6 projection matrices at regs 29..52,
-//    per-face frustum culling, AND copying world_pos.xyz (TEXCOORD6) into shadow_pos (TEXCOORD7)
-//    while ignoring VS's TEXCOORD7 and TEXCOORD8 outputs!
 cbuffer VsCB : register(b0) {
   float4 tint_scale;
 };
 
 cbuffer GsCB : register(b0) {
   float4 gs_pad[29];
-  float4 face_rows[24]; // 6 faces x 4 rows (registers 29..52)
+  float4 face_rows[24];
 };
 
 struct VSIn {
@@ -22,7 +16,7 @@ struct VSIn {
 
 struct VSOut {
   float4 col : TEXCOORD0;
-  float3 shadow_pos : TEXCOORD7; // unused by GS (GS copies world_pos.xyz instead!)
+  float3 shadow_pos : TEXCOORD7;
   float4 world_pos : TEXCOORD6;
   float3 unused_n : TEXCOORD8;
 };
@@ -36,7 +30,7 @@ struct GSOut {
 
 VSOut vs_main(VSIn i) {
   VSOut o;
-  // Instance 0 -> b unchanged (0.5); instance 1 -> b += 0.25 (0.75) to verify udiv 6 preserves SV_InstanceID.
+
   o.col = i.col * tint_scale + float4(0.0f, 0.0f, (float)i.iid * 0.25f, 0.0f);
   o.shadow_pos = float3(-999.0f, -999.0f, -999.0f);
   o.world_pos = float4(i.pos + i.inst_off.xyz, 1.0f);
@@ -75,6 +69,6 @@ void gs_main(triangle VSOut v[3], inout TriangleStream<GSOut> s) {
 }
 
 float4 ps_main(GSOut i) : SV_Target0 {
-  // Verify pos_copies delivered world_pos.xyz (> 5.0) rather than VS's unused -999.0 TEXCOORD7.
+
   return i.col * (i.shadow_pos.z > 5.0f ? 1.0f : 0.0f);
 }

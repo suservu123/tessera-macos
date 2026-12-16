@@ -1,4 +1,5 @@
 #include "frontend.hpp"
+#include "shared_handle.hpp"
 
 #include <algorithm>
 #include <map>
@@ -32,7 +33,7 @@ void FenceCore::shutdown_waiters() {
   }
   std::lock_guard<std::mutex> g(wait_lock);
   for (auto &w : waits) {
-    SetEvent(w.second.first);
+    if (!is_shared) SetEvent(w.second.first);
     CloseHandle(w.second.first);
   }
   waits.clear();
@@ -43,6 +44,10 @@ FenceCore::~FenceCore() {
 #ifdef _WIN32
   shutdown_waiters();
 #endif
+  if (d3dkmt_sync) {
+    shared_handle_destroy_sync(d3dkmt_sync);
+    d3dkmt_sync = 0;
+  }
   if (event) {
     d3dmtl_handle_arg a = {event};
     backend_call(D3DMTL_CALL_EVENT_DESTROY, &a);
@@ -51,7 +56,15 @@ FenceCore::~FenceCore() {
 
 Fence::Fence(Device *device, std::shared_ptr<FenceCore> core, D3D12_FENCE_FLAGS flags)
     : ComObject(device), flags_(flags), core_(std::move(core)) {
-  if (core_) core_->public_wrappers.fetch_add(1, std::memory_order_acq_rel);
+  if (core_) {
+#ifdef _WIN32
+    {
+      std::lock_guard<std::mutex> g(core_->wait_lock);
+      core_->stop = false;
+    }
+#endif
+    core_->public_wrappers.fetch_add(1, std::memory_order_acq_rel);
+  }
 }
 
 HRESULT Fence::init() {
@@ -68,13 +81,22 @@ HRESULT Fence::init() {
 
 Fence::~Fence() {
   if (core_ && core_->public_wrappers.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-#ifdef _WIN32
-    core_->shutdown_waiters();
-#endif
+    uint64_t final_val = 0;
     if (core_->event) {
+      d3dmtl_event_op q = {core_->event, 0, 0};
+      backend_call(D3DMTL_CALL_EVENT_VALUE, &q);
+      final_val = q.value;
+    }
+    core_->final_value.store(final_val, std::memory_order_release);
+    core_->dead.store(true, std::memory_order_release);
+    const bool shared = core_->is_shared;
+    if (core_->event && !shared) {
       d3dmtl_event_op op = {core_->event, UINT64_MAX, 0};
       backend_call(D3DMTL_CALL_EVENT_SIGNAL_CPU, &op);
     }
+#ifdef _WIN32
+    core_->shutdown_waiters();
+#endif
   }
   core_.reset();
 }
@@ -217,7 +239,7 @@ HRESULT STDMETHODCALLTYPE Fence::Signal(UINT64 Value) {
   if (core_) {
     d3dmtl_event_op cur = {handle(), 0, 0};
     backend_call(D3DMTL_CALL_EVENT_VALUE, &cur);
-    core_->drain_reached(std::max<UINT64>(Value, cur.value));
+    core_->drain_reached(cur.value);
   }
 #endif
   return S_OK;
@@ -227,6 +249,10 @@ HRESULT STDMETHODCALLTYPE Device::SetEventOnMultipleFenceCompletion(ID3D12Fence 
                                                                     D3D12_MULTIPLE_FENCE_WAIT_FLAGS flags, HANDLE event) {
   if (!n || !fences || !values) return E_INVALIDARG;
   if (flags & ~D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY) return E_INVALIDARG;
+  if (n == 1) {
+    if (!fences[0]) return E_INVALIDARG;
+    return static_cast<Fence *>(fences[0])->SetEventOnCompletion(values[0], event);
+  }
   const bool any = (flags & D3D12_MULTIPLE_FENCE_WAIT_FLAG_ANY) != 0;
   std::vector<std::pair<std::shared_ptr<FenceCore>, UINT64>> waits;
   waits.reserve(n);
@@ -252,17 +278,19 @@ HRESULT STDMETHODCALLTYPE Device::SetEventOnMultipleFenceCompletion(ID3D12Fence 
     backend_call(D3DMTL_CALL_EVENT_VALUE, &a);
     return FAILED(GetDeviceRemovedReason()) ? UINT64_MAX : a.value;
   };
-  auto wait_fn = [waits, any, read_core]() {
+  auto wait_fn = [this, waits, any, read_core]() -> bool {
     for (;;) {
+      if (FAILED(GetDeviceRemovedReason())) return true;
       bool all_done = true, one_done = false;
       for (const auto &w : waits) {
-        const bool done = read_core(w.first) >= w.second;
+        const bool dead = !w.first || w.first->dead.load(std::memory_order_acquire);
+        const bool done = dead || (read_core(w.first) >= w.second);
         all_done &= done;
         one_done |= done;
       }
-      if (any ? one_done : all_done) break;
+      if (any ? one_done : all_done) return true;
       for (const auto &w : waits) {
-        if (w.first && w.first->event && read_core(w.first) < w.second) {
+        if (w.first && !w.first->dead.load(std::memory_order_acquire) && w.first->event && read_core(w.first) < w.second) {
           d3dmtl_event_op op = {w.first->event, w.second, 4};
           backend_call(D3DMTL_CALL_EVENT_WAIT_CPU, &op);
           break;
@@ -279,8 +307,7 @@ HRESULT STDMETHODCALLTYPE Device::SetEventOnMultipleFenceCompletion(ID3D12Fence 
   if (!DuplicateHandle(GetCurrentProcess(), event, GetCurrentProcess(), &dup, 0, FALSE, DUPLICATE_SAME_ACCESS))
     return E_INVALIDARG;
   std::thread([wait_fn, dup]() {
-    wait_fn();
-    SetEvent(dup);
+    if (wait_fn()) SetEvent(dup);
     CloseHandle(dup);
   }).detach();
   return S_OK;
@@ -289,4 +316,4 @@ HRESULT STDMETHODCALLTYPE Device::SetEventOnMultipleFenceCompletion(ID3D12Fence 
 #endif
 }
 
-} // namespace d3d12mtl
+}

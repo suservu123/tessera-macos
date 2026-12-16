@@ -29,10 +29,11 @@ UNIX_FLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -
 
 FRONTEND_SRC := src/frontend/device.cpp src/frontend/objects.cpp src/frontend/cmdlist.cpp src/frontend/pipeline.cpp \
                 src/frontend/descriptors.cpp src/frontend/device_ext.cpp src/frontend/features.cpp src/frontend/indirect.cpp \
-                src/frontend/swapchain.cpp src/frontend/dxbc_validate.cpp src/frontend/pipeline_library.cpp \
+                src/frontend/swapchain.cpp src/dxgi/dxgi_fullscreen.cpp src/frontend/dxbc_validate.cpp src/frontend/pipeline_library.cpp \
                 src/frontend/fence.cpp src/frontend/tiled.cpp src/frontend/render_pass.cpp \
-                src/frontend/format_caps.cpp src/frontend/view_validate.cpp src/wine/pe_main.cpp
-BACKEND_SRC := src/backend/backend.mm src/backend/metalfx.mm src/backend/dxmfsr.mm src/backend/raytracing.mm src/backend/resources.mm src/backend/shader.mm src/backend/present.mm src/backend/framegen.mm src/backend/anr_runtime.mm src/backend/dxm_fg_next.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/pacing.mm src/backend/dxil_patch.cpp src/backend/dxil_lower_msc.cpp src/backend/compiler_guard.cpp src/wine/unixlib.cpp
+                src/frontend/format_caps.cpp src/frontend/view_validate.cpp \
+                src/frontend/bundle.cpp src/frontend/rootsig_deserialize.cpp src/frontend/heap_import.cpp src/frontend/device_v11_v15.cpp src/frontend/query_stats.cpp src/frontend/rootsig_cover.cpp src/frontend/castable_validate.cpp src/frontend/desc_sidecar.cpp src/frontend/feedback.cpp src/frontend/shared_handle.cpp src/frontend/d3d11on12_export.cpp src/frontend/dxil_rdat.cpp src/frontend/state_object.cpp src/wine/pe_main.cpp
+BACKEND_SRC := src/backend/backend.mm src/backend/depth_copy.mm src/backend/depth_bounds.mm src/backend/rgb32_copy.mm src/backend/resolve_compute.mm src/backend/pred_ops.mm src/backend/min_lod_shadow.mm src/backend/bc_cast_shadow.mm src/backend/bc_snorm_shadow.mm src/backend/vb_bounds.mm src/backend/metalfx.mm src/backend/metalfx_async.mm src/backend/ps_rootconst_spec.mm src/backend/memory_keeper.mm src/backend/dxmfsr.mm src/backend/raytracing.mm src/backend/dxr_pipeline.mm src/backend/resources.mm src/backend/shader.mm src/backend/present.mm src/backend/framegen.mm src/backend/anr_runtime.mm src/backend/dxm_fg_next.mm src/backend/nanite.mm src/backend/peek.mm src/backend/hud.mm src/backend/pacing.mm src/backend/dxil_patch.cpp src/backend/dxil_lower_msc.cpp src/backend/dxil_conformance_passes.cpp src/backend/dxil_atomic64_buf.cpp src/backend/dxil_atomic64_full.cpp src/backend/atomic64_locks.mm src/backend/sampler_feedback.mm src/backend/dxil_wave64.cpp src/backend/dxil_viewport_idx.cpp src/backend/dxil_patch_id.cpp src/backend/dxil_inline_calls.cpp src/backend/dxil_msaa_emu.cpp src/backend/dxil_float_blend.cpp src/backend/dxil_vtx_norm.cpp src/backend/dxil_cmp_sample.cpp src/backend/dxil_null_uav_guard.cpp src/backend/dxil_dxr_reporthit.cpp src/backend/dxil_view_id.cpp src/backend/dxil_ps_msaa_uav.cpp src/backend/dxil_early_depth.cpp src/backend/desc_sidecar_bk.mm src/backend/dxil_desc_sidecar.cpp src/backend/dxil_sampler_sidecar.cpp src/backend/dxil_feedback.cpp src/backend/dxil_vrs.cpp src/backend/vrs_tier2.mm src/backend/shared_sync.mm src/backend/metal_interop_d3d12.mm src/backend/depth_bias_emu.mm src/backend/viewport_reach.mm src/backend/msaa_sample_pos.mm src/backend/tir_forced_samples.mm src/backend/tess_ref.mm src/backend/dxil_tess_ref.cpp src/backend/dxil_point_gs_vs.cpp src/backend/dxil_coherent_loop.cpp src/backend/dxil_psout_cast.cpp src/backend/dxil_d24_quant.cpp src/backend/dxil_gs_limit.cpp src/backend/dxil_gs_point_emit.cpp src/backend/dxil_mesh_grid.cpp src/backend/dxil_raw_load_split.cpp src/backend/dxil_cull_prim.cpp src/backend/dxil_raster_line.cpp src/backend/dxil_conservative.cpp src/backend/dxil_so_gs.cpp src/backend/dxil_wave_helpers.cpp src/backend/dxil_sm67.cpp src/backend/dxil_denorm_preserve.cpp src/backend/ia_strip_expand.mm src/backend/so_runtime.mm src/backend/pstat_runtime.mm src/backend/compiler_guard.cpp src/wine/unixlib.cpp
 DXIL_PATCH_RS_A := rust/dxil-patch-ffi/target/release/libdxil_patch_ffi.a
 DXIL_PATCH_RS_SRC := $(wildcard rust/dxil-patch-rs/Cargo.toml rust/dxil-patch-rs/src/*.rs rust/dxil-ir-passes/Cargo.toml rust/dxil-ir-passes/src/*.rs rust/dxil-patch-ffi/Cargo.toml rust/dxil-patch-ffi/src/*.rs rust/dxil-patch-ffi/include/*.h)
 HEADERS := $(wildcard include/*.h src/common/*.hpp src/frontend/*.hpp src/backend/*.hpp src/backend/*.inc src/dxgi/*.hpp)
@@ -57,18 +58,28 @@ $(CORE_DLL): src/wine/d3d12core.cpp src/wine/d3d12core.def
 	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ src/wine/d3d12core.cpp src/wine/d3d12core.def
 	$(WINEBUILD) --builtin $@
 
-DXGI_SRC := src/dxgi/dxgi.cpp src/dxgi/dxgi_output.cpp src/dxgi/dxgi_dxmt_bridge.cpp
+DXGI_SRC := src/dxgi/dxgi.cpp src/dxgi/dxgi_output.cpp src/dxgi/dxgi_dxmt_bridge.cpp src/dxgi/dxgi_dxmt_swapchain.cpp src/dxgi/dxgi_config.cpp
 $(DXGI): $(DXGI_SRC) src/dxgi/dxgi.def $(HEADERS)
 	@mkdir -p $(dir $@)
-	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(DXGI_SRC) src/dxgi/dxgi.def
+	$(PE_CXX) $(PE_CXXFLAGS) -shared -static -o $@ $(DXGI_SRC) src/dxgi/dxgi.def -lgdi32
 	$(WINEBUILD) --builtin $@
 
 $(DXIL_PATCH_RS_A): $(DXIL_PATCH_RS_SRC)
 	PATH="/opt/homebrew/opt/rustup/bin:/opt/homebrew/bin:$$HOME/.cargo/bin:$$PATH" MACOSX_DEPLOYMENT_TARGET=27.0 cargo build --release --manifest-path rust/dxil-patch-ffi/Cargo.toml
 
-$(SO): $(BACKEND_SRC) $(HEADERS) $(DXIL_PATCH_RS_A)
+BACKEND_OBJ := $(patsubst %.mm,$(B)/obj/%.o,$(patsubst %.cpp,$(B)/obj/%.o,$(BACKEND_SRC)))
+
+$(B)/obj/%.o: %.mm $(HEADERS)
 	@mkdir -p $(dir $@)
-	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_SRC) $(DXIL_PATCH_RS_A) \
+	$(UNIX_CXX) $(UNIX_FLAGS) -c $< -o $@
+
+$(B)/obj/%.o: %.cpp $(HEADERS)
+	@mkdir -p $(dir $@)
+	$(UNIX_CXX) $(UNIX_FLAGS) -c $< -o $@
+
+$(SO): $(BACKEND_OBJ) $(DXIL_PATCH_RS_A)
+	@mkdir -p $(dir $@)
+	$(UNIX_CXX) $(UNIX_FLAGS) -dynamiclib -install_name @rpath/d3d12.so -o $@ $(BACKEND_OBJ) $(DXIL_PATCH_RS_A) \
 	  -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore -framework CoreGraphics -framework IOKit
 
 SHADER_HEADERS := build/shaders/triangle_vs.h build/shaders/triangle_ps.h build/shaders/compute_cs.h \

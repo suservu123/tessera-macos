@@ -1,7 +1,3 @@
-// M4 tessellation test (hull/domain emulation through Metal mesh pipelines).
-// hs_main/ds_main: 3-control-point triangle patches; hs1_main/ds1_main: 1-control-point patches that the
-// domain shader expands to a square (as Elden Ring's 1-control-point patch lists). The tessellation factor
-// and the colour come from root constants; factor 0 culls the patch.
 cbuffer C : register(b0) { float4 color; float factor; };
 
 struct VSIn { float2 pos : POSITION; };

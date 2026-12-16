@@ -1,4 +1,3 @@
-// Non-passthrough transforming point GS with Stream Output (modifies position using SV_PrimitiveID).
 struct VSOut {
   float3 pos : POSITION;
   float3 tan : TANGENT;

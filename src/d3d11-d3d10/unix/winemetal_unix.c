@@ -1,5 +1,6 @@
 #include <stdatomic.h>
 #include <dlfcn.h>
+#include <pthread/qos.h>
 #import <Cocoa/Cocoa.h>
 #import <ColorSync/ColorSync.h>
 #import <CoreFoundation/CFRunLoop.h>
@@ -13,6 +14,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
+#include "m4_event_listener.h"
 #include "tessera_post.h"
 
 typedef int NTSTATUS;
@@ -219,7 +221,7 @@ _MTLDevice_newSamplerState(void *obj) {
   sampler_desc.lodMaxClamp = info->lod_max_clamp;
   sampler_desc.lodMinClamp = info->lod_min_clamp;
   sampler_desc.maxAnisotropy = info->max_anisotroy;
-  /* V5: optional driver-level anisotropic filtering override for D3D10/11 linear samplers. */
+
   static int force_af = -1;
   if (force_af < 0) {
     const char *e = getenv("D3D12MTL_FORCE_AF");
@@ -320,13 +322,27 @@ _MTLDevice_newTexture(void *obj) {
   struct unixcall_mtldevice_newtexture *params = obj;
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   struct WMTTextureInfo *info = params->info.ptr;
+  if (!info->width || !info->height || !info->depth || !info->array_length ||
+      info->width > 16384 || info->height > 16384 || info->depth > 2048 || info->array_length > 2048) {
+    params->ret = 0;
+    info->gpu_resource_id = 0;
+    info->mach_port = 0;
+    return STATUS_SUCCESS;
+  }
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (desc.pixelFormat == MTLPixelFormatInvalid) {
+    [desc release];
+    params->ret = 0;
+    info->gpu_resource_id = 0;
+    info->mach_port = 0;
+    return STATUS_SUCCESS;
+  }
 
   id<MTLTexture> ret = [device newTextureWithDescriptor:desc];
-  d3d11_m4_register(device, ret);
+  if (ret) d3d11_m4_register(device, ret);
   params->ret = (obj_handle_t)ret;
-  info->gpu_resource_id = [ret gpuResourceID]._impl;
+  info->gpu_resource_id = ret ? [ret gpuResourceID]._impl : 0;
   info->mach_port = 0;
 
   [desc release];
@@ -391,7 +407,22 @@ _MTLDevice_newLibrary(void *obj) {
   id<MTLDevice> device = (id<MTLDevice>)params->device;
   NSError *err = NULL;
   tessera_post_shader_task_add(1);
-  params->ret_library = (obj_handle_t)[device newLibraryWithData:(dispatch_data_t)params->data error:&err];
+  dispatch_data_t dd = (dispatch_data_t)params->data;
+  const void *map_buf = NULL;
+  size_t map_len = 0;
+  dispatch_data_t mapped = dd ? dispatch_data_create_map(dd, &map_buf, &map_len) : NULL;
+  if (mapped && map_buf && map_len > 4 && memcmp(map_buf, "MSLS", 4) == 0) {
+    @autoreleasepool {
+      NSString *src = [[NSString alloc] initWithBytes:(const char *)map_buf + 4
+                                               length:map_len - 4
+                                             encoding:NSUTF8StringEncoding];
+      params->ret_library = (obj_handle_t)[device newLibraryWithSource:src options:nil error:&err];
+      [src release];
+    }
+  } else {
+    params->ret_library = (obj_handle_t)[device newLibraryWithData:dd error:&err];
+  }
+  if (mapped) dispatch_release(mapped);
   tessera_post_shader_task_sub(1);
   params->ret_error = (obj_handle_t)[err retain];
   return STATUS_SUCCESS;
@@ -400,12 +431,14 @@ _MTLDevice_newLibrary(void *obj) {
 static NTSTATUS
 _MTLLibrary_newFunction(void *obj) {
   struct unixcall_generic_obj_uint64_obj_ret *params = obj;
-  id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
-  id<MTLFunction> fn = [library newFunctionWithName:name];
-  d3d11_m4_tag_function(fn, library, name, nil);
-  params->ret = (obj_handle_t)fn;
-  [name release];
+  @autoreleasepool {
+    id<MTLLibrary> library = (id<MTLLibrary>)params->handle;
+    NSString *name = [[NSString alloc] initWithCString:(char *)params->arg encoding:NSUTF8StringEncoding];
+    id<MTLFunction> fn = [library newFunctionWithName:name];
+    d3d11_m4_tag_function(fn, library, name, nil);
+    params->ret = (obj_handle_t)fn;
+    [name release];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -426,41 +459,43 @@ _NSObject_description(void *obj) {
 static NTSTATUS
 _MTLDevice_newComputePipelineState(void *obj) {
   struct unixcall_mtldevice_newcomputepso *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  const struct WMTComputePipelineInfo *info = params->info.ptr;
-  if (d3d11_m4_enabled(device)) {
-    NSError *m4err = NULL;
-    id m4pso = d3d11_m4_new_compute_pso(device, info, &m4err);
-    if (m4pso || m4err) {
-      params->ret_pso = (obj_handle_t)m4pso;
-      params->ret_error = (obj_handle_t)[m4err retain];
-      return STATUS_SUCCESS;
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    const struct WMTComputePipelineInfo *info = params->info.ptr;
+    if (d3d11_m4_enabled(device)) {
+      NSError *m4err = NULL;
+      id m4pso = d3d11_m4_new_compute_pso(device, info, &m4err);
+      if (m4pso || m4err) {
+        params->ret_pso = (obj_handle_t)m4pso;
+        params->ret_error = (obj_handle_t)[m4err retain];
+        return STATUS_SUCCESS;
+      }
     }
+    MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
+    NSError *err = NULL;
+    descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
+    descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_buffers & (1 << i))
+        descriptor.buffers[i].mutability = MTLMutabilityImmutable;
+    }
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                      count:info->num_binary_archives_for_lookup];
+    MTLPipelineOption options =
+        info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    tessera_post_shader_task_add(1);
+    params->ret_pso =
+        (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
+    tessera_post_shader_task_sub(1);
+    params->ret_error = (obj_handle_t)[err retain];
+    if (!err && info->binary_archive_for_serialization) {
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
+                                                                                                        error:&err];
+    }
+    [descriptor release];
   }
-  MTLComputePipelineDescriptor *descriptor = [[MTLComputePipelineDescriptor alloc] init];
-  NSError *err = NULL;
-  descriptor.computeFunction = (id<MTLFunction>)info->compute_function;
-  descriptor.threadGroupSizeIsMultipleOfThreadExecutionWidth = info->tgsize_is_multiple_of_sgwidth;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_buffers & (1 << i))
-      descriptor.buffers[i].mutability = MTLMutabilityImmutable;
-  }
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  tessera_post_shader_task_add(1);
-  params->ret_pso =
-      (obj_handle_t)[device newComputePipelineStateWithDescriptor:descriptor options:options reflection:nil error:&err];
-  tessera_post_shader_task_sub(1);
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addComputePipelineFunctionsWithDescriptor:descriptor
-                                                                                                      error:&err];
-  }
-  [descriptor release];
   return STATUS_SUCCESS;
 }
 
@@ -603,163 +638,167 @@ MTLMeshRenderPipelineDescriptor ()
 static NTSTATUS
 _MTLDevice_newRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTRenderPipelineInfo *info = params->info.ptr;
-  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
-    NSError *m4err = NULL;
-    bool fallback = false;
-    id m4pso = d3d11_m4_new_render_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
-    if (!fallback) {
-      params->ret_pso = (obj_handle_t)m4pso;
-      params->ret_error = (obj_handle_t)[m4err retain];
-      return STATUS_SUCCESS;
+  @autoreleasepool {
+    const struct WMTRenderPipelineInfo *info = params->info.ptr;
+    if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
+      NSError *m4err = NULL;
+      bool fallback = false;
+      id m4pso = d3d11_m4_new_render_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
+      if (!fallback) {
+        params->ret_pso = (obj_handle_t)m4pso;
+        params->ret_error = (obj_handle_t)[m4err retain];
+        return STATUS_SUCCESS;
+      }
     }
-  }
-  MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
+    MTLRenderPipelineDescriptor *descriptor = [[MTLRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+      descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+      descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+      descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+      descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
-  }
+      descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+      descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+      descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+      descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    }
 
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_fragment_buffers & (1 << i))
-      descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_vertex_buffers & (1 << i))
-      descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
-  }
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_fragment_buffers & (1 << i))
+        descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_vertex_buffers & (1 << i))
+        descriptor.vertexBuffers[i].mutability = MTLMutabilityImmutable;
+    }
 
 #ifndef D3D11_NO_PRIVATE_API
-  [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
-  [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+    [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+    [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
-  descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
-  descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
-  descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
-  descriptor.rasterizationEnabled = info->rasterization_enabled;
-  descriptor.rasterSampleCount = info->raster_sample_count;
-  descriptor.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)info->input_primitive_topology;
-  descriptor.tessellationPartitionMode = (MTLTessellationPartitionMode)info->tessellation_partition_mode;
-  descriptor.tessellationFactorStepFunction = (MTLTessellationFactorStepFunction)info->tessellation_factor_step;
-  descriptor.tessellationOutputWindingOrder = (MTLWinding)info->tessellation_output_winding_order;
-  descriptor.maxTessellationFactor = info->max_tessellation_factor;
+    descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
+    descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
+    descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
+    descriptor.rasterizationEnabled = info->rasterization_enabled;
+    descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)info->input_primitive_topology;
+    descriptor.tessellationPartitionMode = (MTLTessellationPartitionMode)info->tessellation_partition_mode;
+    descriptor.tessellationFactorStepFunction = (MTLTessellationFactorStepFunction)info->tessellation_factor_step;
+    descriptor.tessellationOutputWindingOrder = (MTLWinding)info->tessellation_output_winding_order;
+    descriptor.maxTessellationFactor = info->max_tessellation_factor;
 
-  descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
-  descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    descriptor.vertexFunction = (id<MTLFunction>)info->vertex_function;
+    descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-    descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                    count:info->num_binary_archives_for_lookup];
-  NSError *err = NULL;
-  MTLPipelineOption options =
-      info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  tessera_post_shader_task_add(1);
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
-                                                                                              options:options
-                                                                                           reflection:nil
-                                                                                                error:&err];
-  tessera_post_shader_task_sub(1);
-  params->ret_error = (obj_handle_t)[err retain];
-  if (!err && info->binary_archive_for_serialization) {
-    [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
-                                                                                                     error:&err];
+    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                      count:info->num_binary_archives_for_lookup];
+    NSError *err = NULL;
+    MTLPipelineOption options =
+        info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    tessera_post_shader_task_add(1);
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithDescriptor:descriptor
+                                                                                                 options:options
+                                                                                              reflection:nil
+                                                                                                   error:&err];
+    tessera_post_shader_task_sub(1);
+    params->ret_error = (obj_handle_t)[err retain];
+    if (!err && info->binary_archive_for_serialization) {
+      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization addRenderPipelineFunctionsWithDescriptor:descriptor
+                                                                                                       error:&err];
+    }
+    [descriptor release];
   }
-  [descriptor release];
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _MTLDevice_newMeshRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newmeshrenderpso *params = obj;
-  const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
-  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
-    NSError *m4err = NULL;
-    bool fallback = false;
-    id m4pso = d3d11_m4_new_mesh_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
-    if (!fallback) {
-      params->ret_pso = (obj_handle_t)m4pso;
-      params->ret_error = (obj_handle_t)[m4err retain];
-      return STATUS_SUCCESS;
+  @autoreleasepool {
+    const struct WMTMeshRenderPipelineInfo *info = params->info.ptr;
+    if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
+      NSError *m4err = NULL;
+      bool fallback = false;
+      id m4pso = d3d11_m4_new_mesh_pso((id<MTLDevice>)params->device, info, &m4err, &fallback);
+      if (!fallback) {
+        params->ret_pso = (obj_handle_t)m4pso;
+        params->ret_error = (obj_handle_t)[m4err retain];
+        return STATUS_SUCCESS;
+      }
     }
-  }
-  MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
+    MTLMeshRenderPipelineDescriptor *descriptor = [[MTLMeshRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
-    descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
-    descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->colors[i].pixel_format);
+      descriptor.colorAttachments[i].blendingEnabled = info->colors[i].blending_enabled;
+      descriptor.colorAttachments[i].writeMask = (MTLColorWriteMask)info->colors[i].write_mask;
 
-    descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
-    descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
+      descriptor.colorAttachments[i].alphaBlendOperation = (MTLBlendOperation)info->colors[i].alpha_blend_operation;
+      descriptor.colorAttachments[i].rgbBlendOperation = (MTLBlendOperation)info->colors[i].rgb_blend_operation;
 
-    descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
-    descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
-    descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
-    descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
-  }
+      descriptor.colorAttachments[i].sourceRGBBlendFactor = (MTLBlendFactor)info->colors[i].src_rgb_blend_factor;
+      descriptor.colorAttachments[i].sourceAlphaBlendFactor = (MTLBlendFactor)info->colors[i].src_alpha_blend_factor;
+      descriptor.colorAttachments[i].destinationRGBBlendFactor = (MTLBlendFactor)info->colors[i].dst_rgb_blend_factor;
+      descriptor.colorAttachments[i].destinationAlphaBlendFactor = (MTLBlendFactor)info->colors[i].dst_alpha_blend_factor;
+    }
 
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_fragment_buffers & (1 << i))
-      descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_mesh_buffers & (1 << i))
-      descriptor.meshBuffers[i].mutability = MTLMutabilityImmutable;
-    if (info->immutable_object_buffers & (1 << i))
-      descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
-  }
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_fragment_buffers & (1 << i))
+        descriptor.fragmentBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_mesh_buffers & (1 << i))
+        descriptor.meshBuffers[i].mutability = MTLMutabilityImmutable;
+      if (info->immutable_object_buffers & (1 << i))
+        descriptor.objectBuffers[i].mutability = MTLMutabilityImmutable;
+    }
 
 #ifndef D3D11_NO_PRIVATE_API
-  [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
-  [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
+    [descriptor setLogicOperationEnabled:info->logic_operation_enabled];
+    [descriptor setLogicOperation:(MTLLogicOperation)info->logic_operation];
 #endif
-  descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
-  descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
-  descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
-  descriptor.rasterizationEnabled = info->rasterization_enabled;
-  descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.depthAttachmentPixelFormat = to_metal_pixel_format(info->depth_pixel_format);
+    descriptor.stencilAttachmentPixelFormat = to_metal_pixel_format(info->stencil_pixel_format);
+    descriptor.alphaToCoverageEnabled = info->alpha_to_coverage_enabled;
+    descriptor.rasterizationEnabled = info->rasterization_enabled;
+    descriptor.rasterSampleCount = info->raster_sample_count;
 
-  descriptor.objectFunction = (id<MTLFunction>)info->object_function;
-  descriptor.meshFunction = (id<MTLFunction>)info->mesh_function;
-  descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
-  descriptor.payloadMemoryLength = info->payload_memory_length;
+    descriptor.objectFunction = (id<MTLFunction>)info->object_function;
+    descriptor.meshFunction = (id<MTLFunction>)info->mesh_function;
+    descriptor.fragmentFunction = (id<MTLFunction>)info->fragment_function;
+    descriptor.payloadMemoryLength = info->payload_memory_length;
 
-  descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
-  descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
-  descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
+    descriptor.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->mesh_tgsize_is_multiple_of_sgwidth;
+    descriptor.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = info->object_tgsize_is_multiple_of_sgwidth;
+    descriptor.supportIndirectCommandBuffers = info->support_indirect_command_buffers;
 
-  MTLPipelineOption options = MTLPipelineOptionNone;
+    MTLPipelineOption options = MTLPipelineOptionNone;
 #if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addMeshRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+    if (@available(macOS 15, *)) {
+      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+        descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                        count:info->num_binary_archives_for_lookup];
+      options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
     }
-  }
 #endif
-  [descriptor release];
+    NSError *err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithMeshDescriptor:descriptor
+                                                                                                     options:options
+                                                                                                  reflection:nil
+                                                                                                       error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (!err && info->binary_archive_for_serialization) {
+        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+            addMeshRenderPipelineFunctionsWithDescriptor:descriptor
+                                                   error:&err];
+      }
+    }
+#endif
+    [descriptor release];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -982,7 +1021,7 @@ _MTLComputeCommandEncoder_encodeCommands(void *obj) {
       struct wmtcmd_compute_memory_barrier *body = (struct wmtcmd_compute_memory_barrier *)next;
       [encoder memoryBarrierWithScope:(MTLBarrierScope)body->scope];
       break;
-    }    
+    }
     case WMTComputeCommandExecuteCommandsInBuffer: {
       struct wmtcmd_compute_executecommands *body = (struct wmtcmd_compute_executecommands *)next;
       [encoder executeCommandsInBuffer:(id<MTLIndirectCommandBuffer>)body->indirect_command_buffer
@@ -1665,7 +1704,6 @@ _NSString_alloc_init(void *obj) {
   return STATUS_SUCCESS;
 }
 
-// Suppress legacy D3D11 built-in Metal HUD lines: Tessera's unified HUD displays D3D11 + shader tasks.
 static NTSTATUS
 _DeveloperHUDProperties_instance(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
@@ -1730,7 +1768,22 @@ _MetalLayer_setProps(void *obj) {
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
     layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR")) ? NO : props->framebuffer_only;
-    layer.contentsScale = props->contents_scale;
+    layer.contentsGravity = kCAGravityResize;
+    if (layer.superlayer) {
+      CGRect sb = layer.superlayer.bounds;
+      CGRect lb = layer.bounds;
+      if (sb.size.width > 0 && sb.size.height > 0 && lb.size.width > 0 && lb.size.height > 0) {
+        double rx = sb.size.width / lb.size.width;
+        double ry = sb.size.height / lb.size.height;
+        if (rx > 1.75 && rx < 2.25 && ry > 1.75 && ry < 2.25) layer.frame = sb;
+      }
+    }
+    CGFloat cs = props->contents_scale;
+    if (props->drawable_width > 0 && layer.bounds.size.width > 0) {
+      CGFloat fit = (CGFloat)props->drawable_width / layer.bounds.size.width;
+      if (cs <= 0.0 || cs > fit * 1.5) cs = fit >= 1.0 ? fit : 1.0;
+    }
+    layer.contentsScale = cs;
     layer.displaySyncEnabled = props->display_sync_enabled;
     {
       static NSUInteger max_drawables = 0;
@@ -1772,7 +1825,7 @@ typedef struct macdrv_opaque_window_data *macdrv_window_data;
 typedef struct opaque_window_surface *window_surface;
 typedef struct opaque_HWND *HWND;
 struct macdrv_win_data {
-  HWND hwnd; /* hwnd that this private data belongs to */
+  HWND hwnd;
   macdrv_window cocoa_window;
   macdrv_view cocoa_view;
   macdrv_view client_cocoa_view;
@@ -1866,13 +1919,29 @@ thunk_SM50Destroy(void *args) {
   return STATUS_SUCCESS;
 }
 
+static dispatch_semaphore_t sm50_compile_sem(void) {
+  static dispatch_once_t once;
+  static dispatch_semaphore_t sem;
+  dispatch_once(&once, ^{
+    long n = sysconf(_SC_NPROCESSORS_ONLN);
+    long lim = n > 2 ? n / 2 : 2;
+    if (lim > 8) lim = 8;
+    sem = dispatch_semaphore_create(lim);
+  });
+  return sem;
+}
+
 static NTSTATUS
 thunk_SM50Compile(void *args) {
   struct sm50_compile_params *params = args;
 
+  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  dispatch_semaphore_t sem = sm50_compile_sem();
+  dispatch_semaphore_wait(sem, DISPATCH_TIME_FOREVER);
   tessera_post_shader_task_add(1);
   params->ret = SM50Compile(params->shader, params->args, params->func_name, params->bitcode, params->error);
   tessera_post_shader_task_sub(1);
+  dispatch_semaphore_signal(sem);
 
   return STATUS_SUCCESS;
 }
@@ -2042,7 +2111,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA32 {
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
-  /** MTLPixelFormat */
+
   uint32_t pixel_formats[8];
 };
 
@@ -2323,7 +2392,7 @@ thunk32_SM50GetArgumentsInfo(void *args) {
 
   return STATUS_SUCCESS;
 }
-#endif /* D3D11_M4_NATIVE */
+#endif
 
 static NTSTATUS
 _MTLCommandBuffer_error(void *obj) {
@@ -2457,8 +2526,8 @@ _WMTGetSecondaryDisplayId(void *obj) {
 }
 
 typedef struct icc_XYZ_t {
-  uint32_t sig;      // 0x205a5958
-  uint32_t reserved; // 0
+  uint32_t sig;
+  uint32_t reserved;
   int32_t x;
   int32_t y;
   int32_t z;
@@ -2583,20 +2652,22 @@ _MetalLayer_getEDRValue(void *obj) {
 static NTSTATUS
 _MTLLibrary_newFunctionWithConstants(void *obj) {
   struct unixcall_mtllibrary_newfunction_with_constants *params = obj;
-  id<MTLLibrary> library = (id<MTLLibrary>)params->library;
-  NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
-  struct WMTFunctionConstant *constants = (struct WMTFunctionConstant *)params->constants.ptr;
-  NSError *err = NULL;
-  MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
-  for (uint64_t i = 0; i < params->num_constants; i++)
-    [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
+  @autoreleasepool {
+    id<MTLLibrary> library = (id<MTLLibrary>)params->library;
+    NSString *name = [[NSString alloc] initWithCString:(char *)params->name.ptr encoding:NSUTF8StringEncoding];
+    struct WMTFunctionConstant *constants = (struct WMTFunctionConstant *)params->constants.ptr;
+    NSError *err = NULL;
+    MTLFunctionConstantValues *values = [[MTLFunctionConstantValues alloc] init];
+    for (uint64_t i = 0; i < params->num_constants; i++)
+      [values setConstantValue:constants[i].data.ptr type:(MTLDataType)constants[i].type atIndex:constants[i].index];
 
-  id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&err];
-  d3d11_m4_tag_function(fn, library, name, values);
-  params->ret = (obj_handle_t)fn;
-  params->ret_error = (obj_handle_t)[err retain];
-  [name release];
-  [values release];
+    id<MTLFunction> fn = [library newFunctionWithName:name constantValues:values error:&err];
+    d3d11_m4_tag_function(fn, library, name, values);
+    params->ret = (obj_handle_t)fn;
+    params->ret_error = (obj_handle_t)[err retain];
+    [name release];
+    [values release];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -2685,83 +2756,39 @@ _MTLSharedEvent_signalValue(void *obj) {
 
 #ifndef D3D11_M4_NATIVE
 
-typedef struct {
-  _Atomic(CFRunLoopRef) runloop_ref;
-  MTLSharedEventListener *shared_listener;
-} *shared_event_listener_t;
-
-extern NTSTATUS NtSetEvent(void *handle, void *prev_state);
-
 static NTSTATUS
 _MTLSharedEvent_setWin32EventAtValue(void *obj) {
   struct unixcall_mtlsharedevent_setevent *params = obj;
-  void *nt_event_handle = (shared_event_listener_t)params->event_handle;
-  shared_event_listener_t q = (shared_event_listener_t)params->shared_event_listener;
-  [(id<MTLSharedEvent>)params->shared_event
-      notifyListener:q->shared_listener
-             atValue:params->value
-               block:^(id<MTLSharedEvent> _e, uint64_t _v) {
-                 // NOTE: must ensure no more notification comes after listener been destroyed.
-                 while (!atomic_load_explicit(&q->runloop_ref, memory_order_acquire)) {
-#if defined(__x86_64__)
-                   _mm_pause();
-#elif defined(__aarch64__)
-          __asm__ __volatile__("yield");
-#endif
-                 }
-                 CFRunLoopPerformBlock(q->runloop_ref, kCFRunLoopCommonModes, ^{
-                   NtSetEvent(nt_event_handle, NULL);
-                 });
-                 CFRunLoopWakeUp(q->runloop_ref);
-               }];
+  d3d11_m4_event_listener_notify((id<MTLSharedEvent>)params->shared_event, (uint64_t)params->shared_event_listener,
+                                 (void *)params->event_handle, params->value);
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _SharedEventListener_start(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
-  CFRunLoopRef uninited = NULL;
-  if (q && atomic_compare_exchange_strong(&q->runloop_ref, &uninited, CFRunLoopGetCurrent())) {
-    /* Add a dummy source so the runloop stays running */
-    CFRunLoopSourceContext source_context = {0};
-    CFRunLoopSourceRef source = CFRunLoopSourceCreate(NULL, 0, &source_context);
-    CFRunLoopAddSource(q->runloop_ref, source, kCFRunLoopCommonModes);
-    CFRunLoopRun();
-  }
+  d3d11_m4_event_listener_start((uint64_t)params->handle);
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _SharedEventListener_create(void *obj) {
   struct unixcall_generic_obj_ret *params = obj;
-  shared_event_listener_t q = malloc(sizeof(*q));
-  if (q) {
-    q->runloop_ref = NULL;
-    q->shared_listener = [[MTLSharedEventListener alloc] init];
-  }
-  params->ret = (obj_handle_t)q;
+  params->ret = (obj_handle_t)d3d11_m4_event_listener_create();
   return STATUS_SUCCESS;
 }
 
 static NTSTATUS
 _SharedEventListener_destroy(void *obj) {
   struct unixcall_generic_obj_noret *params = obj;
-  shared_event_listener_t q = (shared_event_listener_t)params->handle;
-  if (q && q->runloop_ref) {
-    CFRunLoopStop(q->runloop_ref);
-    q->runloop_ref = NULL;
-    [q->shared_listener release];
-    q->shared_listener = nil;
-    free(q);
-  }
+  d3d11_m4_event_listener_destroy((uint64_t)params->handle);
   return STATUS_SUCCESS;
 }
 
 #else
 static NTSTATUS
 _MTLSharedEvent_setWin32EventAtValue(void *obj) {
-  // nop
+
   return STATUS_SUCCESS;
 }
 
@@ -2892,7 +2919,7 @@ _MTLDevice_newSharedTexture(void *obj) {
     MTLSharedTextureHandle *handle = [ret newSharedTextureHandle];
     params->ret = (obj_handle_t)ret;
     info->gpu_resource_id = [ret gpuResourceID]._impl;
-    info->mach_port = [handle createMachPort]; // implicitly add ref to underlying IOSurface
+    info->mach_port = [handle createMachPort];
     [handle release];
     [desc release];
   }
@@ -2900,7 +2927,6 @@ _MTLDevice_newSharedTexture(void *obj) {
   return STATUS_SUCCESS;
 }
 
-/* Private API to register a mach port with the bootstrap server */
 extern kern_return_t bootstrap_register2(mach_port_t bp, name_t service_name, mach_port_t sp, int flags);
 
 static NTSTATUS
@@ -2948,12 +2974,9 @@ _MTLSharedEvent_createMachPort(void *obj) {
   id<MTLSharedEvent> event = (id<MTLSharedEvent>)params->event;
   MTLSharedEventHandle *handle = [event newSharedEventHandle];
   mach_port_t port = [handle eventPort];
-  
-  // The eventPort method returns a send right that's owned by the handle.
-  // We need to add our own send right since we're keeping the port but releasing the handle.
-  // This increments the send right count so the port remains valid.
+
   mach_port_mod_refs(mach_task_self(), port, MACH_PORT_RIGHT_SEND, 1);
-  
+
   params->ret_mach_port = port;
   [handle release];
   return STATUS_SUCCESS;
@@ -3015,12 +3038,8 @@ _MTLCounterSampleBuffer_newTimestampBuffer(void *obj) {
 static NTSTATUS
 _MTLCounterSampleBuffer_resolveCounterRange(void *obj) {
   struct unixcall_mtlcountersamplebuffer_resolvecounterrange *params = obj;
-  id<MTLCounterSampleBuffer> sample_buffer = (id<MTLCounterSampleBuffer>)params->sample_buffer;
-
-  NSData *data = [(id)sample_buffer resolveCounterRange:NSMakeRange(params->start, params->len)];
-  if (data && params->data_out.ptr) {
-    [data getBytes:params->data_out.ptr length:params->data_length];
-  }
+  d3d11_m4_resolve_counter_range((id)params->sample_buffer, params->start, params->len,
+                                 params->data_out.ptr, params->data_length);
   return STATUS_SUCCESS;
 }
 
@@ -3080,58 +3099,59 @@ _MTLCommandBuffer_property(void *obj) {
 static NTSTATUS
 _MTLDevice_newTileRenderPipelineState(void *obj) {
   struct unixcall_mtldevice_newrenderpso *params = obj;
-  const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
-  if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
-    NSError *m4err = NULL;
-    id m4pso = d3d11_m4_new_tile_pso((id<MTLDevice>)params->device, info, &m4err);
-    if (m4pso || m4err) {
-      params->ret_pso = (obj_handle_t)m4pso;
-      params->ret_error = (obj_handle_t)[m4err retain];
-      return STATUS_SUCCESS;
+  @autoreleasepool {
+    const struct WMTTileRenderPipelineInfo *info = params->info.ptr;
+    if (d3d11_m4_enabled((id<MTLDevice>)params->device)) {
+      NSError *m4err = NULL;
+      id m4pso = d3d11_m4_new_tile_pso((id<MTLDevice>)params->device, info, &m4err);
+      if (m4pso || m4err) {
+        params->ret_pso = (obj_handle_t)m4pso;
+        params->ret_error = (obj_handle_t)[m4err retain];
+        return STATUS_SUCCESS;
+      }
     }
-  }
-  MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
+    MTLTileRenderPipelineDescriptor *descriptor = [[MTLTileRenderPipelineDescriptor alloc] init];
 
-  for (unsigned i = 0; i < 8; i++) {
-    descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
-  }
-
-  for (unsigned i = 0; i < 31; i++) {
-    if (info->immutable_tile_buffers & (1 << i))
-      descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
-  }
-
-  descriptor.rasterSampleCount = info->raster_sample_count;
-  descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
-
-
-  descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
-
-  MTLPipelineOption options = MTLPipelineOptionNone;
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
-      descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
-                                                      count:info->num_binary_archives_for_lookup];
-    options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
-  }
-#endif
-  NSError *err = NULL;
-  params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
-                                                                                                  options:options
-                                                                                               reflection:nil
-                                                                                                    error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
-  if (@available(macOS 15, *)) {
-    if (!err && info->binary_archive_for_serialization) {
-      [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
-          addTileRenderPipelineFunctionsWithDescriptor:descriptor
-                                                 error:&err];
+    for (unsigned i = 0; i < 8; i++) {
+      descriptor.colorAttachments[i].pixelFormat = to_metal_pixel_format(info->color_formats[i]);
     }
-  }
+
+    for (unsigned i = 0; i < 31; i++) {
+      if (info->immutable_tile_buffers & (1 << i))
+        descriptor.tileBuffers[i].mutability = MTLMutabilityImmutable;
+    }
+
+    descriptor.rasterSampleCount = info->raster_sample_count;
+    descriptor.threadgroupSizeMatchesTileSize = info->tgsize_matches_tile_size;
+
+    descriptor.tileFunction = (id<MTLFunction>)info->tile_function;
+
+    MTLPipelineOption options = MTLPipelineOptionNone;
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (info->num_binary_archives_for_lookup && info->binary_archives_for_lookup.ptr)
+        descriptor.binaryArchives = [NSArray arrayWithObjects:(id<MTLBinaryArchive> *)info->binary_archives_for_lookup.ptr
+                                                        count:info->num_binary_archives_for_lookup];
+      options = info->fail_on_binary_archive_miss ? MTLPipelineOptionFailOnBinaryArchiveMiss : MTLPipelineOptionNone;
+    }
 #endif
-  [descriptor release];
+    NSError *err = NULL;
+    params->ret_pso = (obj_handle_t)[(id<MTLDevice>)params->device newRenderPipelineStateWithTileDescriptor:descriptor
+                                                                                                     options:options
+                                                                                                  reflection:nil
+                                                                                                       error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 150000
+    if (@available(macOS 15, *)) {
+      if (!err && info->binary_archive_for_serialization) {
+        [(id<MTLBinaryArchive>)info->binary_archive_for_serialization
+            addTileRenderPipelineFunctionsWithDescriptor:descriptor
+                                                   error:&err];
+      }
+    }
+#endif
+    [descriptor release];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -3307,7 +3327,7 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
   desc.supportDynamicAttributeStride = info->support_dynamic_attribute_stride;
   desc.supportRayTracing = info->support_ray_tracing;
 
-#if 0 // needs macOS 26 SDK, and we don't really use it at the moment
+#if 0
   desc.inheritCullMode = info->inherit_cull_mode;
   desc.inheritDepthBias = info->inherit_depth_bias;
   desc.inheritDepthClipMode = info->inherit_depth_clip_mode;
@@ -3331,19 +3351,21 @@ _MTLDevice_newIndirectCommandBuffer(void *obj) {
 static NTSTATUS
 _MTLDevice_newLibraryWithSource(void *obj) {
   struct unixcall_mtldevice_newlibrarywithsource *params = obj;
-  id<MTLDevice> device = (id<MTLDevice>)params->device;
-  NSString *source =
-      [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
-  NSError *err = NULL;
-  MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
-  options.languageVersion = MTLLanguageVersion3_1;
-  if (d3d11_m4_enabled(device))
-    params->ret_library = (obj_handle_t)d3d11_m4_new_library_with_source(device, source, options, &err);
-  else
-    params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
-  params->ret_error = (obj_handle_t)[err retain];
-  [source release];
-  [options release];
+  @autoreleasepool {
+    id<MTLDevice> device = (id<MTLDevice>)params->device;
+    NSString *source =
+        [[NSString alloc] initWithBytes:params->source.ptr length:params->length encoding:NSASCIIStringEncoding];
+    NSError *err = NULL;
+    MTLCompileOptions * options = [[MTLCompileOptions alloc] init];
+    options.languageVersion = MTLLanguageVersion3_1;
+    if (d3d11_m4_enabled(device))
+      params->ret_library = (obj_handle_t)d3d11_m4_new_library_with_source(device, source, options, &err);
+    else
+      params->ret_library = (obj_handle_t)[device newLibraryWithSource:source options:options error:&err];
+    params->ret_error = (obj_handle_t)[err retain];
+    [source release];
+    [options release];
+  }
   return STATUS_SUCCESS;
 }
 
@@ -3362,15 +3384,14 @@ _MTLTexture_getBytes(void *obj) {
   return STATUS_SUCCESS;
 }
 
-/*
- * Definition from cache.c
- */
-
 NTSTATUS _CacheReader_alloc_init(void *obj);
 NTSTATUS _CacheReader_get(void *obj);
 NTSTATUS _CacheWriter_alloc_init(void *obj);
 NTSTATUS _CacheWriter_set(void *obj);
 NTSTATUS _WMTSetMetalShaderCachePath(void *obj);
+NTSTATUS _WMTInterop_lookupTexture(void *obj);
+NTSTATUS _WMTInterop_lookupBuffer(void *obj);
+NTSTATUS _WMTInterop_lookupEvent(void *obj);
 
 const void *__wine_unix_call_funcs[] = {
     &_NSObject_retain,
@@ -3519,6 +3540,9 @@ const void *__wine_unix_call_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_WMTInterop_lookupTexture,
+    &_WMTInterop_lookupBuffer,
+    &_WMTInterop_lookupEvent,
 };
 
 #ifndef D3D11_M4_NATIVE
@@ -3669,5 +3693,8 @@ const void *__wine_unix_call_wow64_funcs[] = {
     &_MTLDevice_newIndirectCommandBuffer,
     &_MTLDevice_newLibraryWithSource,
     &_MTLTexture_getBytes,
+    &_WMTInterop_lookupTexture,
+    &_WMTInterop_lookupBuffer,
+    &_WMTInterop_lookupEvent,
 };
 #endif

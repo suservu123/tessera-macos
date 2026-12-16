@@ -1,22 +1,8 @@
-// nvngx.dll replacement: NVIDIA NGX's DLSS Super Resolution, done by MetalFX's temporal scaler through
-// d3d12mtl (SPDX-License-Identifier: LGPL-2.1-or-later).
-//
-// Games built with the DLSS SDK link NVIDIA's small NGX loader statically. At NVSDK_NGX_D3D12_Init it
-// loads the "NGX core" (nvngx.dll next to the game, or _nvngx.dll from the folder named in the registry
-// value HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore\FullPath) and then forwards every NVSDK_NGX_*
-// call to the core's exports of the same name. This DLL is such a core. It reports DLSS Super Resolution
-// as available, answers the optimal-settings callback with the usual DLSS render scales, and records each
-// evaluate into the game's command list as a d3d12mtl MetalFX command (include/d3d12mtl_metalfx.h), the
-// MetalFX's temporal scaler (+ DXM-SR) and ANR frame generation via include/d3d12mtl_metalfx.h.
-//
-// The NGX interface below is written from the public DLSS SDK documentation and headers (names, values
-// and calling conventions only). NVSDK_NGX_Parameter is a C++ interface compiled by the game with MSVC;
-// MSVC lays out overloaded virtual functions in reverse declaration order, so the vtable is built by
-// hand (see kParamVtbl) instead of relying on this compiler's C++ ABI.
 #include <windows.h>
 #include <d3d12.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdarg>
 #include <cstdint>
@@ -29,14 +15,13 @@
 #include <vector>
 
 #include "d3d12mtl_abi.h"
-// llvm-mingw's d3d12.h declares no __uuidof for these
+
 __CRT_UUID_DECL(ID3D12Device, 0x189819f1, 0x1db6, 0x4b57, 0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7)
 __CRT_UUID_DECL(ID3D12Resource, 0x696442be, 0xa72e, 0x4059, 0xbc, 0x79, 0x5b, 0x5c, 0x98, 0x04, 0x0f, 0xad)
 #include "d3d12mtl_metalfx.h"
 
 namespace {
 
-// ---- NGX subset ----
 typedef uint32_t Result;
 constexpr Result kSuccess = 0x1, kFail = 0xBAD00000u, kFeatureNotSupported = kFail | 1, kFeatureNotFound = kFail | 4,
                  kInvalidParameter = kFail | 5;
@@ -53,7 +38,7 @@ enum : uint32_t { kSupportAdapterUnsupported = 4, kSupportNotImplemented = 16 };
 
 struct Handle { unsigned int Id; };
 struct FeatureRequirement { uint32_t FeatureSupported; unsigned int MinHWArchitecture; char MinOSVersion[255]; };
-struct FeatureDiscoveryInfo { int SDKVersion; int FeatureID; /* identifier, path and feature info follow */ };
+struct FeatureDiscoveryInfo { int SDKVersion; int FeatureID;   };
 
 void log(const char *fmt, ...) {
   static int n;
@@ -74,15 +59,12 @@ void log(const char *fmt, ...) {
   else fprintf(stderr, "ngx-metalfx: %s\n", b);
 }
 
-// ---- parameters: a typed key/value map; Get converts between the numeric types as NGX does ----
 enum class Kind : uint8_t { ULL, F, D, UI, I, Ptr };
 struct Value {
   Kind kind;
   union { unsigned long long ull; double d; long long i; void *p; };
 };
 
-// Older DLSS SDKs name some parameters with two-byte codes ("#" + index); they are the same values as
-// the long names, so both spellings map to one key.
 const char *canonical(const char *n) {
   if (!n || n[0] != '#' || !n[1] || n[2]) return n;
   switch ((unsigned char)n[1]) {
@@ -118,9 +100,11 @@ const char *canonical(const char *n) {
 
 struct Params;
 extern void *const kParamVtbl[];
+std::atomic<bool> g_mfg_max_queried{false};
+bool g_fg_seen_mfg_gt1 = false;
 
 struct Params {
-  void *const *vtbl = kParamVtbl;   // must stay the first member: the game calls through it
+  void *const *vtbl = kParamVtbl;
   std::mutex lock;
   std::map<std::string, Value> values;
 
@@ -133,6 +117,7 @@ struct Params {
   bool get(const char *name, Value *out) {
     name = canonical(name);
     if (!name) return false;
+    if (strcmp(name, "DLSSG.MultiFrameCountMax") == 0) g_mfg_max_queried.store(true, std::memory_order_release);
     std::lock_guard<std::mutex> g(lock);
     auto it = values.find(name);
     if (it == values.end()) return false;
@@ -179,7 +164,6 @@ void trace_set(const char *how, const char *n, double v) {
   if (trace() && count++ < 400) log("trace: %s(%s, %g)", how, n ? canonical(n) : "?", v);
 }
 
-// The vtable entries: `this` first, as MSVC's x64 member calls pass it.
 void p_set_ull(Params *t, const char *n, unsigned long long v) { trace_set("v.SetULL", n, (double)v); t->set_ull(n, v); }
 void p_set_f(Params *t, const char *n, float v) { trace_set("v.SetF", n, v); t->set_f(n, v); }
 void p_set_d(Params *t, const char *n, double v) { trace_set("v.SetD", n, v); t->set_d(n, v); }
@@ -194,8 +178,6 @@ Result p_get_i(Params *t, const char *n, int *v) { Result r = t->get_num(n, v); 
 Result p_get_ptr(Params *t, const char *n, void **v) { Result r = t->get_ptr(n, v); trace_get("v.GetPTR", n, r); return r; }
 void p_reset(Params *t) { std::lock_guard<std::mutex> g(t->lock); t->values.clear(); }
 
-// Declared order: Set(ull, float, double, uint, int, ID3D11Resource*, ID3D12Resource*, void*),
-// Get(the same eight, as pointers), Reset(). MSVC reverses each overload group.
 void *const kParamVtbl[] = {
     (void *)p_set_ptr, (void *)p_set_ptr, (void *)p_set_ptr, (void *)p_set_i, (void *)p_set_ui, (void *)p_set_d,
     (void *)p_set_f,   (void *)p_set_ull,
@@ -204,7 +186,6 @@ void *const kParamVtbl[] = {
     (void *)p_reset,
 };
 
-// ---- DLSS behaviour ----
 float scale_for(int quality) {
   switch (quality) {
   case kPerfMaxPerf: return 0.5f;
@@ -223,7 +204,7 @@ Result __cdecl optimal_settings(Params *p) {
   int q = p->i("PerfQualityValue", kPerfMaxQuality);
   if (!w || !h) return kInvalidParameter;
   float s = scale_for(q);
-  // D3D12MTL_DLSS_SCALE overrides the scale for every quality mode (e.g. 0.5).
+
   if (const char *e = getenv("D3D12MTL_DLSS_SCALE")) { float o = (float)atof(e); if (o > 0.2f && o <= 1.0f) s = o; }
   unsigned ow = (unsigned)lroundf(w * s), oh = (unsigned)lroundf(h * s);
   p->set_ui("OutWidth", ow);
@@ -288,14 +269,12 @@ bool has_feature_library(const wchar_t *dll_name) {
   return false;
 }
 
-// MUL-02: Only advertise DLSS Ray Reconstruction when nvngx_dlssd.dll is present for real DLSS games
-// (prevents games like Control from taking the RR path without G-buffers -> kInvalidParameter every frame).
 bool dlss_rr_enabled() {
   if (const char *e = getenv("D3D12MTL_DLSS_RR")) return e[0] != '0';
   if (has_feature_library(L"nvngx_dlss.dll")) return has_feature_library(L"nvngx_dlssd.dll");
   return true;
 }
-// MUL-02: Same library presence check for DLSS Frame Generation (nvngx_dlssg.dll / sl.dlss_g.dll).
+
 bool dlssg_explore() {
   if (const char *e = getenv("D3D12MTL_DLSSG")) return e[0] != '0';
   if (has_feature_library(L"nvngx_dlss.dll"))
@@ -326,7 +305,7 @@ void populate(Params *p) {
   p->set_ui("SuperSampling.MinDriverVersionMajor", 0);
   p->set_ui("SuperSampling.MinDriverVersionMinor", 0);
   p->set_i("SuperSampling.FeatureInitResult", (int)kSuccess);
-  // Not provided: ray reconstruction, DLSS frame generation, image super resolution.
+
   p->set_i("SuperSamplingDenoising.Available", dlss_rr_enabled() ? 1 : 0);
   p->set_i("SuperSamplingDenoising.FeatureInitResult", dlss_rr_enabled() ? (int)kSuccess : (int)kFeatureNotSupported);
   if (dlss_rr_enabled()) {
@@ -336,7 +315,7 @@ void populate(Params *p) {
     p->set_p("DLSSDOptimalSettingsCallback", (void *)optimal_settings);
   }
   p->set_i("FrameGeneration.Available", dlssg_explore() ? 1 : 0);
-  if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", getenv("D3D12MTL_DLSSG_MAXFRAMES") ? (unsigned)atoi(getenv("D3D12MTL_DLSSG_MAXFRAMES")) : 2u); // multi-frame generation: up to 2 generated frames (ANR 3x)
+  if (dlssg_explore()) p->set_ui("DLSSG.MultiFrameCountMax", getenv("D3D12MTL_DLSSG_MAXFRAMES") ? (unsigned)atoi(getenv("D3D12MTL_DLSSG_MAXFRAMES")) : 2u);
   if (dlssg_explore()) {
     p->set_i("FrameGeneration.NeedsUpdatedDriver", 0);
     p->set_i("FrameGeneration.FeatureInitResult", (int)kSuccess);
@@ -359,10 +338,10 @@ struct Feature {
   int kind = kFeatureSuperSampling;
   uint64_t evaluations = 0;
 };
-std::mutex &g_lock = *new std::mutex;   // immortal: games call in during exit
+std::mutex &g_lock = *new std::mutex;
 std::map<unsigned, Feature> &g_features = *new std::map<unsigned, Feature>;
 unsigned g_next_id = 1;
-Params *g_global_params;   // NVSDK_NGX_D3D12_GetParameters (the deprecated shared object)
+Params *g_global_params;
 
 bool is_d3d12mtl(ID3D12GraphicsCommandList *list) {
   static const GUID probe = D3DMTL_METALFX_PROBE_INIT;
@@ -375,7 +354,7 @@ Result init(const char *how, ID3D12Device *device) {
   return kSuccess;
 }
 
-static D3D12_RESOURCE_DESC desc_of(ID3D12Resource *r) { // mingw's headers return it through a pointer
+static D3D12_RESOURCE_DESC desc_of(ID3D12Resource *r) {
   D3D12_RESOURCE_DESC d;
 #if defined(_MSC_VER) || !defined(_WIN32)
   d = r->GetDesc();
@@ -393,20 +372,14 @@ struct SrInputs {
   uint64_t serial;
 };
 SrInputs g_sr = {};
-uint64_t g_sr_used = 0;
 
-// ---- DLSS frame generation (Streamline sl.dlss_g, feature 11) -> ANR through the FG prepare ----
-// Streamline calls evaluate once per generated frame (DLSSG.MultiFrameIndex; 2 per frame with
-// DLSSG.MultiFrameCount 2) and presents Backbuffer's real frame plus its generated ones. We make the
-// frames at present (ANR 2x / 3x, Option+G / F9 switches), so the first call of a frame records the
-// prepare and tells the swap chain to drop Streamline's generated presents (SKIP_ONE / SKIP_TWO).
 const GUID kFgGuid = D3DMTL_METALFX_FG_GUID_INIT;
 float mv_sx() { static const float v = getenv("D3D12MTL_DLSSG_MV_SX") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SX")) : 1.0f; return v; }
 float mv_sy() { static const float v = getenv("D3D12MTL_DLSSG_MV_SY") ? (float)atof(getenv("D3D12MTL_DLSSG_MV_SY")) : 1.0f; return v; }
 LARGE_INTEGER g_fg_last;
 int g_fg_prev_index = 1 << 20;
 uint64_t g_fg_real_seq = 0;
-ID3D12Resource *g_fg_copies[2][3]; // [set][0 depth, 1 motion, 2 hudless]
+ID3D12Resource *g_fg_copies[2][3];
 
 void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Resource *src) {
   const D3D12_RESOURCE_DESC sd = desc_of(src), dd = desc_of(dst);
@@ -419,7 +392,6 @@ void copy_whole(ID3D12GraphicsCommandList *list, ID3D12Resource *dst, ID3D12Reso
   list->CopyTextureRegion(&d, 0, 0, 0, &s, &box);
 }
 
-// A copy of one of Streamline's textures: it reuses them before the present that reads ours.
 ID3D12Resource *frame_copy(ID3D12GraphicsCommandList *list, ID3D12Resource *src, int set, int which) {
   ID3D12Resource *&dst = g_fg_copies[set][which];
   const D3D12_RESOURCE_DESC sd = desc_of(src);
@@ -450,18 +422,22 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   auto *hudless = (ID3D12Resource *)p->p("DLSSG.HUDLess");
   auto *depth = (ID3D12Resource *)p->p("DLSSG.Depth");
   auto *mvec = (ID3D12Resource *)p->p("DLSSG.MVecs");
+  Value mv_tmp;
+  const bool has_mfg_param = p->get("DLSSG.MultiFrameCount", &mv_tmp);
   const int count = std::max(1, p->i("DLSSG.MultiFrameCount", 1)), index = p->i("DLSSG.MultiFrameIndex", 0);
-  const bool first = index <= g_fg_prev_index; // index counts up within a frame, from 0 or 1
+  if (count >= 2) g_fg_seen_mfg_gt1 = true;
+  bool game_has_mfg = g_fg_seen_mfg_gt1 || (has_mfg_param && g_mfg_max_queried.load(std::memory_order_acquire));
+  if (const char *e = getenv("D3D12MTL_GAME_HAS_MFG"); e && *e) game_has_mfg = (e[0] != '0');
+  const bool first = index <= g_fg_prev_index;
   g_fg_prev_index = index;
-  // On the second call of 3x MFG (MultiFrameIndex = 2), Streamline passes OutputReal = nullptr because the real
-  // output was already filled on index 1; failing here made Streamline skip its 2nd present while SKIP_TWO dropped two.
+
   if (!bb || (!first && !interp) || (first && !real && !interp)) {
     static int logged;
     if (logged++ < 5) log("frame generation: no back buffer or outputs (%p, %p, %p)", (void *)bb, (void *)real, (void *)interp);
     return kInvalidParameter;
   }
   { static int dumped; if (dumped++ < 3) dump_params("evaluate: DLSS frame generation", p); }
-  if (!first) { copy_whole(list, interp, bb); return kSuccess; } // never shown (its present is dropped)
+  if (!first) { copy_whole(list, interp, bb); return kSuccess; }
   if (real) copy_whole(list, real, bb);
   else copy_whole(list, interp, bb);
   if (!depth || !mvec) return kSuccess;
@@ -475,30 +451,30 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   d3dmtl_metalfx_fg_params fp = {};
   fp.version = D3DMTL_METALFX_VERSION;
   fp.flags = D3DMTL_MFX_FG_ENABLED | (count >= 2 ? D3DMTL_MFX_FG_SKIP_TWO | D3DMTL_MFX_FG_WANT_3X : D3DMTL_MFX_FG_SKIP_ONE) |
+             (game_has_mfg ? D3DMTL_MFX_FG_GAME_HAS_MFG : 0u) |
              (p->i("DLSSG.Reset") ? D3DMTL_MFX_RESET : 0) | (p->i("DLSSG.DepthInverted") ? D3DMTL_MFX_DEPTH_REVERSED : 0);
-  const int set = (int)(g_fg_real_seq++ & 1); // alternate per real frame (in 3x `n` increments by 2 per frame!)
+  const int set = (int)(g_fg_real_seq++ & 1);
   fp.depth = frame_copy(list, depth, set, 0);
   fp.motion = frame_copy(list, mvec, set, 1);
-  // The HUD-less colour (Cyberpunk's is RG11B10 PQ codes, UE5's is R10G10B10A2); D3D12MTL_DLSSG_HUDLESS=0 leaves it out.
+
   static const bool use_hudless = !(getenv("D3D12MTL_DLSSG_HUDLESS") && getenv("D3D12MTL_DLSSG_HUDLESS")[0] == '0');
   if (hudless && use_hudless) fp.hudless = frame_copy(list, hudless, set, 2);
   fp.render_w = p->ui("DLSSG.DepthSubrectWidth");
   fp.render_h = p->ui("DLSSG.DepthSubrectHeight");
   fp.jitter_x = p->f("DLSSG.JitterOffsetX", 0.0f);
   fp.jitter_y = p->f("DLSSG.JitterOffsetY", 0.0f);
-  // Streamline's sl.dlss_g already converts mvecScale into pixel factors in DLSSG.MvecScaleX/Y:
-  // Cyberpunk UV [0..1] passes (1152, 745); UE5 (Expedition 33) passes pixel-space MVs with (1.0, 1.0), matching DLSS SR.
+
   const float ksx = p->f("DLSSG.MvecScaleX", 1.0f), ksy = p->f("DLSSG.MvecScaleY", 1.0f);
   fp.mv_scale_x = (ksx == 0.0f ? 1.0f : ksx) * mv_sx();
   fp.mv_scale_y = (ksy == 0.0f ? 1.0f : ksy) * mv_sy();
   fp.frame_time_ms = dt_ms > 0 && dt_ms < 250 ? dt_ms : 0;
-  // As Unreal's FSR plugin hands FSR (the clean path): inverted infinite depth, near = FLT_MAX, far = 1.
+
   fp.near_plane = 3.402823466e38f;
   fp.far_plane = 1.0f;
   fp.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
-  if (fp.fov_y > 6.3f) fp.fov_y *= 3.14159265f / 180.0f; // Cyberpunk gives degrees (51)
+  if (fp.fov_y > 6.3f) fp.fov_y *= 3.14159265f / 180.0f;
   const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
-  if (!ok) copy_whole(list, interp, bb); // Streamline presents it then
+  if (!ok) copy_whole(list, interp, bb);
   if (n < 2 || n % 600 == 0)
     log("frame generation (ANR at present): prepare %s: %d generated by the game, render %ux%u, mv scale %.1f %.1f, dt %.1f ms, fov %.3f",
         ok ? "ok" : "REFUSED", count, fp.render_w, fp.render_h, fp.mv_scale_x, fp.mv_scale_y, fp.frame_time_ms, fp.fov_y);
@@ -564,7 +540,7 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
     if (dp.pre_exposure == 0.0f) dp.pre_exposure = 1.0f;
     dp.flags = (p->i("Reset") ? D3DMTL_MFX_RESET : 0) | ((f.flags & kFlagDepthInverted) ? D3DMTL_MFX_DEPTH_REVERSED : 0) |
                ((f.flags & kFlagAutoExposure) || !dp.exposure ? D3DMTL_MFX_AUTO_EXPOSURE : 0);
-    // NGX hands row-major matrices; MetalFX takes column-major simd ones: transpose. Identity when absent.
+
     auto matrix = [&](const char *name, float *out) {
       const float *m = static_cast<const float *>(p->p(name));
       for (int r = 0; r < 4; r++)
@@ -618,7 +594,7 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   m.mv_scale_y = p->f("MV.Scale.Y", 1.0f);
   if (m.mv_scale_x == 0.0f) m.mv_scale_x = 1.0f;
   if (m.mv_scale_y == 0.0f) m.mv_scale_y = 1.0f;
-  // D3D12MTL_MFX_JITTER_SIGN / _MV_SIGN: conventions to try if the picture smears (as for FFX).
+
   static const float jsign = getenv("D3D12MTL_MFX_JITTER_SIGN") ? (float)atof(getenv("D3D12MTL_MFX_JITTER_SIGN")) : 1.0f;
   static const float msign = getenv("D3D12MTL_MFX_MV_SIGN") ? (float)atof(getenv("D3D12MTL_MFX_MV_SIGN")) : 1.0f;
   m.jitter_x *= jsign;
@@ -650,7 +626,7 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
         (void *)m.exposure, p->i("Reset"));
   }
   {
-    std::lock_guard<std::mutex> g(g_lock); // for frame generation (evaluate_fg)
+    std::lock_guard<std::mutex> g(g_lock);
     g_sr = {m.depth, m.motion, m.mv_scale_x, m.mv_scale_y, m.render_w, m.render_h, m.out_w, m.out_h,
             (m.flags & D3DMTL_MFX_DISPLAY_RES_MV) != 0, g_sr.serial + 1};
   }
@@ -658,11 +634,10 @@ Result evaluate(ID3D12GraphicsCommandList *list, const Handle *h, Params *p) {
   return SUCCEEDED(list->SetPrivateData(record, sizeof(m), &m)) ? kSuccess : kFail;
 }
 
-} // namespace
+}
 
 #define NGX_EXPORT extern "C" __declspec(dllexport)
 
-// ---- init / shutdown ----
 NGX_EXPORT Result NVSDK_NGX_D3D12_Init(unsigned long long app_id, const wchar_t *path, ID3D12Device *device,
                                        const void *feature_info, int sdk_version) {
   record_feature_paths(feature_info);
@@ -690,7 +665,6 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_Init_with_ProjectID(const char *project_id, in
 NGX_EXPORT Result NVSDK_NGX_D3D12_Shutdown(void) { log("shutdown"); return kSuccess; }
 NGX_EXPORT Result NVSDK_NGX_D3D12_Shutdown1(ID3D12Device *device) { log("shutdown"); return kSuccess; }
 
-// ---- parameter objects ----
 NGX_EXPORT Result NVSDK_NGX_D3D12_GetParameters(Params **out) {
   if (!out) return kInvalidParameter;
   std::lock_guard<std::mutex> g(g_lock);
@@ -741,13 +715,12 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_GetFeatureRequirements(IUnknown *adapter, cons
   return kSuccess;
 }
 
-// ---- features ----
 NGX_EXPORT Result NVSDK_NGX_D3D12_CreateFeature(ID3D12GraphicsCommandList *list, int feature, Params *p, Handle **out) {
   if (!p || !out) return kInvalidParameter;
   if (feature == kFeatureFrameGeneration && dlssg_explore()) {
     dump_params("create: DLSS frame generation", p);
     Feature f;
-    f.flags = -11; // marks a frame generation feature
+    f.flags = -11;
     unsigned id;
     {
       std::lock_guard<std::mutex> g(g_lock);
@@ -810,9 +783,69 @@ NGX_EXPORT Result NVSDK_NGX_D3D12_EvaluateFeature_C(ID3D12GraphicsCommandList *l
   return evaluate(list, h, p);
 }
 
+NGX_EXPORT Result NVSDK_NGX_D3D11_Init(unsigned long long app_id, const wchar_t *path, void *device,
+                                       const void *feature_info, int sdk_version) {
+  record_feature_paths(feature_info);
+  log("d3d11 init: app id");
+  return kSuccess;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_Init_Ext(unsigned long long app_id, const wchar_t *path, void *device,
+                                           int sdk_version, const void *feature_info) {
+  record_feature_paths(feature_info);
+  log("d3d11 init: ext");
+  return kSuccess;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_Init_ProjectID(const char *project_id, int engine_type, const char *engine_version,
+                                                 const wchar_t *path, void *device, int sdk_version,
+                                                 const void *feature_info) {
+  record_feature_paths(feature_info);
+  log("d3d11 init: project %s", project_id ? project_id : "?");
+  return kSuccess;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_Init_with_ProjectID(const char *project_id, int engine_type, const char *engine_version,
+                                                      const wchar_t *path, void *device, const void *params,
+                                                      int sdk_version) {
+  record_feature_paths(params);
+  log("d3d11 init: with project id");
+  return kSuccess;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_Shutdown(void) { log("d3d11 shutdown"); return kSuccess; }
+NGX_EXPORT Result NVSDK_NGX_D3D11_Shutdown1(void *device) { log("d3d11 shutdown"); return kSuccess; }
+NGX_EXPORT Result NVSDK_NGX_D3D11_GetParameters(Params **out) { return NVSDK_NGX_D3D12_GetParameters(out); }
+NGX_EXPORT Result NVSDK_NGX_D3D11_AllocateParameters(Params **out) { return NVSDK_NGX_D3D12_AllocateParameters(out); }
+NGX_EXPORT Result NVSDK_NGX_D3D11_GetCapabilityParameters(Params **out) { return NVSDK_NGX_D3D12_GetCapabilityParameters(out); }
+NGX_EXPORT Result NVSDK_NGX_D3D11_PopulateParameters_Impl(Params *p) { return NVSDK_NGX_D3D12_PopulateParameters_Impl(p); }
+NGX_EXPORT Result NVSDK_NGX_D3D11_DestroyParameters(Params *p) { return NVSDK_NGX_D3D12_DestroyParameters(p); }
+NGX_EXPORT Result NVSDK_NGX_D3D11_GetScratchBufferSize(int feature, const Params *p, size_t *out) {
+  return NVSDK_NGX_D3D12_GetScratchBufferSize(feature, p, out);
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_GetFeatureRequirements(IUnknown *adapter, const FeatureDiscoveryInfo *info,
+                                                         FeatureRequirement *out) {
+  if (!info || !out) return kInvalidParameter;
+  memset(out, 0, sizeof(*out));
+  out->FeatureSupported = kSupportNotImplemented;
+  out->MinHWArchitecture = 0;
+  snprintf(out->MinOSVersion, sizeof(out->MinOSVersion), "10.0.0");
+  return kSuccess;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_CreateFeature(void *context, int feature, Params *p, Handle **out) {
+  (void)context; (void)feature; (void)p; (void)out;
+  return kFeatureNotSupported;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_ReleaseFeature(Handle *h) {
+  return NVSDK_NGX_D3D12_ReleaseFeature(h);
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_EvaluateFeature(void *context, const Handle *h, Params *p, void *progress) {
+  (void)context; (void)h; (void)p; (void)progress;
+  return kFeatureNotSupported;
+}
+NGX_EXPORT Result NVSDK_NGX_D3D11_EvaluateFeature_C(void *context, const Handle *h, Params *p, void *progress) {
+  (void)context; (void)h; (void)p; (void)progress;
+  return kFeatureNotSupported;
+}
+
 NGX_EXPORT Result NVSDK_NGX_UpdateFeature(const void *app_id, int feature) { return kSuccess; }
 
-// ---- C accessors (the loader forwards NVSDK_NGX_Parameter_* here) ----
 NGX_EXPORT void NVSDK_NGX_Parameter_SetULL(Params *p, const char *n, unsigned long long v) { if (p) p->set_ull(n, v); }
 NGX_EXPORT void NVSDK_NGX_Parameter_SetF(Params *p, const char *n, float v) { if (p) p->set_f(n, v); }
 NGX_EXPORT void NVSDK_NGX_Parameter_SetD(Params *p, const char *n, double v) { if (p) p->set_d(n, v); }
@@ -830,10 +863,9 @@ NGX_EXPORT Result NVSDK_NGX_Parameter_GetD3d11Resource(Params *p, const char *n,
 NGX_EXPORT Result NVSDK_NGX_Parameter_GetD3d12Resource(Params *p, const char *n, void **v) { Result r = p ? p->get_ptr(n, v) : kInvalidParameter; trace_get("c.GetD3d12Resource", n, r); return r; }
 NGX_EXPORT Result NVSDK_NGX_Parameter_GetVoidPointer(Params *p, const char *n, void **v) { Result r = p ? p->get_ptr(n, v) : kInvalidParameter; trace_get("c.GetVoidPointer", n, r); return r; }
 
-// Driver-side queries some loaders make; harmless answers.
 NGX_EXPORT uint32_t NVSDK_NGX_GetAPIVersion(void) { return 0x15; }
 NGX_EXPORT uint32_t NVSDK_NGX_GetSnippetVersion(void) { return 0x03070000; }
-NGX_EXPORT uint32_t NVSDK_NGX_GetGPUArchitecture(void) { return 0x190; }   // Ada
+NGX_EXPORT uint32_t NVSDK_NGX_GetGPUArchitecture(void) { return 0x190; }
 
 BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
   if (reason == DLL_PROCESS_ATTACH) log("loaded");

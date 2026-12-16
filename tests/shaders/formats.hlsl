@@ -1,4 +1,3 @@
-// M3 formats test: typed buffer views (Buffer<T> / RWBuffer<T>).
 Buffer<uint> src : register(t0);
 RWBuffer<float4> dst : register(u0);
 

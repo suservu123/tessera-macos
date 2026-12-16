@@ -1,6 +1,3 @@
-// Phase 2 core verification compute shader:
-// Exercises power-of-2 float fdiv, constant float fdiv, power-of-2 udiv/urem,
-// MUL-03 constant dividend (0xfffffffe / d), and indirect multi-dispatch atomic increment.
 StructuredBuffer<uint> in_vals : register(t0);
 RWStructuredBuffer<uint4> out_res : register(u0);
 RWByteAddressBuffer counter_buf : register(u1);

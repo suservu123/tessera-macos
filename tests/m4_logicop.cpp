@@ -1,6 +1,3 @@
-// M4 D3D12 logic ops on an integer render target (Cyberpunk 2077: XOR into an R8_UINT mask).
-// Two overlapping rectangles XOR 4 and 6 into a target cleared to 0: left 4, overlap 4^6 = 2,
-// right 6. Without emulation Metal writes the value as is (overlap 6).
 #include "test_common.hpp"
 #include "logicop_ps.h"
 #include "logicop_vs.h"
@@ -36,7 +33,6 @@ int main() {
   CHECK(SUCCEEDED(hr) && pso, "logic-op pipeline is created (hr %08x)", (unsigned)hr);
   if (!pso) return finish("m4_logicop");
 
-  // Rectangle A: x -1..0.5, value 4; rectangle B: x -0.5..1, value 6 (two triangles each).
   const V verts[12] = {{-1, -1, 4}, {-1, 1, 4}, {0.5f, -1, 4}, {0.5f, -1, 4}, {-1, 1, 4}, {0.5f, 1, 4},
                        {-0.5f, -1, 6}, {-0.5f, 1, 6}, {1, -1, 6}, {1, -1, 6}, {-0.5f, 1, 6}, {1, 1, 6}};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);

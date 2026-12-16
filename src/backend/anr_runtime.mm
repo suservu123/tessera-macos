@@ -1,4 +1,3 @@
-// SPDX-License-Identifier: MIT
 #include "anr_runtime.hpp"
 #import <CommonCrypto/CommonDigest.h>
 #include <algorithm>
@@ -28,7 +27,6 @@ NSData *load_file(NSString *root, NSString *relative) {
     return [NSData dataWithContentsOfFile:[root stringByAppendingPathComponent:relative]];
 }
 
-// Every hashed asset is capped at 32MB by the manifest check.
 std::string sha256_hex(NSData *data) {
     unsigned char bytes[32];
     CC_SHA256(data.bytes, (CC_LONG)data.length, bytes);
@@ -122,7 +120,7 @@ struct StageArguments {
 
 struct ExternalImage {
     unsigned slot;
-    unsigned source; // color, depth, motion, output
+    unsigned source;
 };
 
 struct Stage {
@@ -131,12 +129,12 @@ struct Stage {
     MTLSize groups = {};
     MTLSize threads = {};
     id<MTLBuffer> constants = nil;
-    // v1 (B14) root descriptor table buffers:
+
     id<MTLBuffer> resources = nil;
     id<MTLBuffer> samplers = nil;
     id<MTLBuffer> root = nil;
-    // v2 (B20) compact Tier-2 argument buffer:
-    id<MTL4ArgumentTable> arguments = nil; // v1
+
+    id<MTL4ArgumentTable> arguments = nil;
     StageArguments parityArgs[2];
     std::vector<ExternalImage> externalImages;
     std::map<std::string, size_t> bufferOffsets;
@@ -261,7 +259,7 @@ bool check_guards(NSArray *guards, const std::vector<int64_t> &vals) {
     return true;
 }
 
-} // namespace
+}
 
 struct Runtime::Impl {
     id<MTLDevice> device = nil;
@@ -322,8 +320,7 @@ struct Runtime::Impl {
 
     id<MTLBuffer> alloc_private(size_t bytes) {
         const bool dumpMode = getenv("ANR_DUMP_BUFFERS") != nullptr;
-        // Metal 3 needs tracked hazards across encoders (in particular the reset
-        // blit before the pair pass). Metal 4 is synchronized explicitly.
+
         const MTLResourceOptions opts = dumpMode ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate;
         return [device newBufferWithLength:std::max(bytes, size_t(256)) options:opts];
     }
@@ -453,7 +450,7 @@ struct Runtime::Impl {
                     case BindKind::Texture:
                     case BindKind::StorageTexture: {
                         const auto &name = stage.images.at(binding.name);
-                        if (!internalTextures.count(name)) break; // bound below
+                        if (!internalTextures.count(name)) break;
                         auto tex = resolve_texture(name, binding.r32uint, error);
                         if (!tex) return false;
                         [encoder setTexture:tex atIndex:binding.index];
@@ -534,8 +531,7 @@ struct Runtime::Impl {
             [encoder endEncoding];
             encoder = nil;
         };
-        // A batch boundary always orders the two dispatches, even when the DAG
-        // for either batch alone has no hazard. This also protects helper I/O.
+
         auto beginDispatch = [&](bool boundary, bool hazard) {
             if (encoder && (!coalesced || (!fuseGroups && boundary))) closeEncoder();
             if (!encoder) {
@@ -665,7 +661,7 @@ struct Runtime::Impl {
                 || [key isEqual:@"phase:0.666667:image"]
                 || [key isEqual:@"phase:0.75:image"];
         }
-        // ThreeX also keeps 0.5 ready so live 2x <-> 3x switches require no reload.
+
         return [key isEqual:@"phase:0.5:image"]
             || [key isEqual:@"phase:0.333333:image"]
             || [key isEqual:@"phase:0.666667:image"];
@@ -872,11 +868,9 @@ struct Runtime::Impl {
         return true;
     }
 
-    // Plan offsets once for all wanted phases. A phase can run on its own, or
-    // after another phase with no intervening pair. Pair features must survive both.
     bool plan_scratch(NSDictionary *variant, PhaseMode mode, const std::vector<size_t> &sizes,
                       std::vector<size_t> &offsets, size_t &arenaBytes, std::string &error) {
-        using Interval = std::pair<size_t, size_t>; // inclusive dispatch ordinals
+        using Interval = std::pair<size_t, size_t>;
         std::vector<std::vector<Interval>> spans(sizes.size());
         NSDictionary *groups = variant[@"stages"];
         NSMutableArray *order = [NSMutableArray arrayWithObject:@"pair"];
@@ -913,11 +907,11 @@ struct Runtime::Impl {
             }
             scratch.push_back(index);
         }
-        // Largest-first, lowest fitting address among already-placed live neighbors.
+
         std::stable_sort(scratch.begin(), scratch.end(), [&](unsigned a, unsigned b) { return sizes[a] > sizes[b]; });
         std::vector<unsigned> placed;
         for (unsigned index : scratch) {
-            std::vector<Interval> occupied; // half-open byte ranges
+            std::vector<Interval> occupied;
             for (unsigned other : placed) {
                 bool overlaps = false;
                 for (auto a : spans[index]) {
@@ -996,7 +990,6 @@ struct Runtime::Impl {
         NSData *weights = load_file(directory, weightsFile);
         if (!weights || !weights.length) return fail(error, "ANR v2 missing weights");
 
-        // Evaluate dynamic resolution variants and find the unique matching variant.
         NSDictionary *selectedVariant = nil;
         std::vector<int64_t> exprVals;
         for (NSDictionary *variant in program[@"variants"]) {
@@ -1022,7 +1015,6 @@ struct Runtime::Impl {
         residency = [device newResidencySetWithDescriptor:rd error:&metalError];
         if (!residency) return fail(error, "ANR residency: " + utf8(metalError.localizedDescription));
 
-        // Allocate Private GPU buffers and upload weights / clear scratch once on a blit pass.
         NSArray *bufSpecs = selectedVariant[@"buffers"];
         if (![bufSpecs isKindOfClass:NSArray.class] || bufSpecs.count < 64 || bufSpecs.count > 256) {
             return fail(error, "ANR v2 invalid buffer inventory");
@@ -1040,7 +1032,7 @@ struct Runtime::Impl {
         if (!initBlit) return fail(error, "ANR v2 init blit encoder failed");
 
         std::vector<size_t> sizes(buffers.size());
-        std::vector<size_t> offsets(buffers.size(), SIZE_MAX); // dedicated unless packed below
+        std::vector<size_t> offsets(buffers.size(), SIZE_MAX);
         for (NSDictionary *record in bufSpecs) {
             unsigned index = [record[@"index"] unsignedIntValue];
             int64_t sizeVal = 0;
@@ -1104,7 +1096,6 @@ struct Runtime::Impl {
             return fail(error, "ANR v2 weight upload GPU failure");
         }
 
-        // Allocate internal textures (tex.color0/1 with R32Uint views, tex.gain0/1).
         NSDictionary *texSpecs = selectedVariant[@"textures"];
         if ([texSpecs isKindOfClass:NSDictionary.class]) {
             for (NSString *texName in texSpecs) {
@@ -1164,8 +1155,6 @@ struct Runtime::Impl {
         sd.sAddressMode = sd.tAddressMode = MTLSamplerAddressModeClampToZero;
         sampler = [device newSamplerStateWithDescriptor:sd];
 
-        // Load single combined metallib if present (cached per device + sha256),
-        // or compile per-kernel MSL sources JIT via Metal.framework when offline xcrun metal was unavailable.
         std::string libSha;
         id<MTLLibrary> library = nil;
         if (hasCombinedMetallib) {
@@ -1185,7 +1174,6 @@ struct Runtime::Impl {
             if (!library) return fail(error, "ANR v2 metallib load failed: " + utf8(metalError.localizedDescription));
         }
 
-        // Optional Metal 4 MPP library for Apple10 / M5+ GPUs (NAX matrix engines).
         const char *mppEnv = getenv("FSR4_ANR_MPP");
         const bool wantMpp = [device supportsFamily:MTLGPUFamilyApple10] && (!mppEnv || strcmp(mppEnv, "0") != 0);
         NSString *metallibMppFile = manifest[@"metallib_mpp"];
@@ -1332,7 +1320,6 @@ struct Runtime::Impl {
             kernels.emplace(utf8(key), std::move(kernel));
         }
 
-        // Build per-slot stages with resolved dispatch sizes and packed uniform blocks.
         for (unsigned slot = 0; slot < 4; ++slot) {
             for (NSString *key in stageRecords) {
                 if (!stage_wanted(key, phaseMode)) continue;
@@ -1358,7 +1345,6 @@ struct Runtime::Impl {
                         return fail(error, "ANR v2 threadgroup exceeds pipeline limit");
                     }
 
-                    // Pack dynamic uniform block.
                     stage.constants = alloc_shared(std::max(kernel.uniformBytes, 16u));
                     if (!add_resident(stage.constants, error)) return false;
                     std::memset(stage.constants.contents, 0, stage.constants.length);
@@ -1424,8 +1410,6 @@ struct Runtime::Impl {
                     slotStages.push_back(std::move(stage));
                 }
 
-                // Compute minimal barrier placement from exact read/write resource DAG
-                // (including exact byte-interval overlap on packed scratchArena buffers).
                 using ByteRange = std::pair<size_t, size_t>;
                 std::set<std::string> dirty, readSinceBar;
                 std::vector<ByteRange> dirtyArena, readArena;
@@ -1782,4 +1766,4 @@ void Runtime::swap_history() {
     else ++r.bufferRevision;
 }
 
-} // namespace anr
+}

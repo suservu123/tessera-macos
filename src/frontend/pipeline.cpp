@@ -1,7 +1,9 @@
-// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
-// Root signatures, their serialization, and graphics pipeline states.
 #include "frontend.hpp"
 #include "dxbc_validate.hpp"
+#include "device_v11_v15.hpp"
+#include "rootsig_cover.hpp"
+#include "mullion_opts.hpp"
+#include "rootsig_deserialize.hpp"
 #include "format_caps.hpp"
 #include "../common/formats.hpp"
 
@@ -17,7 +19,6 @@
 
 namespace d3d12mtl {
 
-// The ABI passes D3D12's values through; the backend checks MSC uses the same ones.
 static_assert(D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE == D3DMTL_ROOT_PARAM_TABLE);
 static_assert(D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS == D3DMTL_ROOT_PARAM_CONSTANTS);
 static_assert(D3D12_ROOT_PARAMETER_TYPE_CBV == D3DMTL_ROOT_PARAM_CBV);
@@ -28,14 +29,7 @@ static_assert(D3D12_DESCRIPTOR_RANGE_TYPE_CBV == D3DMTL_RANGE_CBV && D3D12_DESCR
 static_assert(sizeof(D3D12_STATIC_SAMPLER_DESC) == sizeof(d3dmtl_static_sampler));
 static_assert(offsetof(D3D12_STATIC_SAMPLER_DESC, ShaderVisibility) == offsetof(d3dmtl_static_sampler, visibility));
 static_assert(D3D12_SHADER_VISIBILITY_ALL == 0 && D3D12_SHADER_VISIBILITY_VERTEX == 1 && D3D12_SHADER_VISIBILITY_PIXEL == 5 &&
-              D3D12_SHADER_VISIBILITY_MESH == 7); // = IRShaderVisibility, asserted in backend/shader.mm
-
-// ---- serialized root signature ("D3MR" blob) ----
-//
-// D3D12SerializeRootSignature output is opaque to applications: they hand it back to
-// CreateRootSignature. Our format is a flat copy of the description. Real D3D12 blobs (DXBC
-// container with an RTS0 part, as produced by fxc/dxc for games that precompile root
-// signatures) are not parsed yet — TODO before M3.
+              D3D12_SHADER_VISIBILITY_MESH == 7);
 
 namespace {
 
@@ -44,7 +38,6 @@ template <class Range> d3dmtl_descriptor_range to_range(const Range &r, uint32_t
           r.OffsetInDescriptorsFromTableStart, flags};
 }
 
-// Serializes 1.0 and 1.1 descriptions alike.
 template <class Desc, class Param>
 std::vector<uint8_t> serialize(const Desc &d, bool v11) {
   std::vector<d3dmtl_root_param> params(d.NumParameters);
@@ -85,7 +78,7 @@ std::vector<uint8_t> serialize(const Desc &d, bool v11) {
   memcpy(w, &h, sizeof(h)); w += sizeof(h);
   if (!params.empty()) { memcpy(w, params.data(), params.size() * sizeof(params[0])); w += params.size() * sizeof(params[0]); }
   if (!ranges.empty()) { memcpy(w, ranges.data(), ranges.size() * sizeof(ranges[0])); w += ranges.size() * sizeof(ranges[0]); }
-  // Static samplers (1.1 adds Flags in newer headers; we store the 1.0 layout of the fields we use)
+
   for (UINT i = 0; i < d.NumStaticSamplers; i++) {
     D3D12_STATIC_SAMPLER_DESC s;
     memset(&s, 0, sizeof(s));
@@ -111,19 +104,22 @@ HRESULT make_blobs(const std::vector<uint8_t> &data, ID3DBlob **ppBlob, ID3DBlob
   *ppBlob = new Blob(data.data(), data.size());
   return S_OK;
 }
-} // namespace
+}
 
-// ---- RootSignature ----
-
-RootSignature::RootSignature(Device *device, const void *blob, size_t size)
-    : ComObject(device), blob_((const uint8_t *)blob, (const uint8_t *)blob + size) {
+RootSignature::RootSignature(Device *device, const void *blob, size_t size, bool raw_rts0)
+    : ComObject(device), blob_((const uint8_t *)blob, (const uint8_t *)blob + size), raw_rts0_(raw_rts0) {
   static std::atomic<uint64_t> next_uid{1};
   uid_ = next_uid.fetch_add(1, std::memory_order_relaxed);
 }
 
 HRESULT RootSignature::init() {
   ParsedRootSignature rs;
-  if (blob_.size() >= 4 && !memcmp(blob_.data(), kRootSigBlobMagic, 4)) {
+  if (raw_rts0_) {
+    if (!parse_rts0(blob_.data(), blob_.size(), rs)) {
+      D3D12MTL_ERR("CreateRootSignature: malformed embedded RTS0 root signature");
+      return E_INVALIDARG;
+    }
+  } else if (blob_.size() >= 4 && !memcmp(blob_.data(), kRootSigBlobMagic, 4)) {
     if (!parse_d3mr(blob_, rs)) {
       D3D12MTL_ERR("CreateRootSignature: malformed D3MR root signature blob");
       return E_INVALIDARG;
@@ -136,13 +132,25 @@ HRESULT RootSignature::init() {
     size_t rts0_size = 0;
     const uint8_t *rts0 = find_rts0(blob_.data(), blob_.size(), &rts0_size);
     if (!rts0) {
-      D3D12MTL_ERR("CreateRootSignature: valid DXBC container has no RTS0 chunk");
-      return E_FAIL;
+      RdatRsLookup st = extract_rootsig_from_rdat(blob_.data(), blob_.size(), nullptr, &rts0, &rts0_size);
+      if (st == RdatRsLookup::Ambiguous) return E_INVALIDARG;
+      if (st != RdatRsLookup::Ok || !rts0) {
+        D3D12MTL_ERR("CreateRootSignature: valid DXBC container has no RTS0 chunk");
+        return E_FAIL;
+      }
     }
     if (!parse_rts0(rts0, rts0_size, rs)) {
       D3D12MTL_ERR("CreateRootSignature: malformed RTS0 root signature");
       return E_INVALIDARG;
     }
+  }
+  if (!validate_parsed_root_signature(rs, 2)) return E_INVALIDARG;
+  flags_ = rs.flags;
+  if ((rs.flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) && rs.params.size() > D3DMTL_MAX_ROOT_PARAMS) {
+    params_ = rs.params;
+    ranges_ = rs.ranges;
+    samplers_ = rs.samplers;
+    return S_OK;
   }
   if (rs.params.size() > D3DMTL_MAX_ROOT_PARAMS) return E_INVALIDARG;
   params_ = rs.params;
@@ -151,7 +159,7 @@ HRESULT RootSignature::init() {
   for (auto &p : rs.params) {
     if (p.type != D3DMTL_ROOT_PARAM_TABLE) continue;
     if (p.ranges + p.num_ranges > rs.ranges.size()) return E_INVALIDARG;
-    p.ranges = (uint64_t)(uintptr_t)(rs.ranges.data() + p.ranges); // index -> pointer for the backend
+    p.ranges = (uint64_t)(uintptr_t)(rs.ranges.data() + p.ranges);
   }
 
   d3dmtl_rootsig_create a = {};
@@ -162,6 +170,7 @@ HRESULT RootSignature::init() {
   a.num_static_samplers = (uint32_t)rs.samplers.size();
   a.static_samplers = (uint64_t)(uintptr_t)rs.samplers.data();
   if (backend_call(D3DMTL_CALL_ROOTSIG_CREATE, &a) != D3DMTL_OK) {
+    if (rs.flags & D3D12_ROOT_SIGNATURE_FLAG_LOCAL_ROOT_SIGNATURE) return S_OK;
     D3D12MTL_ERR("CreateRootSignature failed in the backend");
     return E_INVALIDARG;
   }
@@ -324,8 +333,6 @@ RootSignature::~RootSignature() {
   }
 }
 
-// ---- PipelineState ----
-
 PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE_DESC &desc)
     : ComObject(device), desc_(desc) {}
 
@@ -336,7 +343,6 @@ PipelineState::PipelineState(Device *device, const D3D12_GRAPHICS_PIPELINE_STATE
 PipelineState::PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc)
     : ComObject(device), cdesc_(desc), compute_(true) {}
 
-// A root signature compiled into one of the shaders ([RootSignature(...)] in HLSL).
 RootSignature *PipelineState::embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders,
                                                       bool *out_mismatch) {
   if (out_mismatch) *out_mismatch = false;
@@ -384,16 +390,28 @@ HRESULT PipelineState::init_compute() {
     if (hdr[0] != kCachedPsoMagic || hdr[1] != desc_fingerprint_)
       return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
   }
-  if (!validate_shader_container(cdesc_.CS, /*required=*/true, device()->experimental_shaders())) {
+  if (!validate_shader_container(cdesc_.CS,  true, device()->experimental_shaders())) {
+    if (mullion_ignore_failed_pipelines()) { skipped_ = true; handle_ = 0; return S_OK; }
     D3D12MTL_ERR("CreateComputePipelineState: invalid CS container or hash");
+    return E_INVALIDARG;
+  }
+  if (shader_bytecode_stage(cdesc_.CS) != 5) {
+    D3D12MTL_ERR("CreateComputePipelineState: shader bytecode is not CS");
     return E_INVALIDARG;
   }
   bool rs_mismatch = false;
   if (cdesc_.pRootSignature) {
     root_ = static_cast<RootSignature *>(cdesc_.pRootSignature);
-    root_->AddRef();
+    root_->internal_addref();
+    root_com_owned_ = false;
   } else if (!(root_ = embedded_root_signature({&cdesc_.CS}, &rs_mismatch))) {
     D3D12MTL_ERR("CreateComputePipelineState: no valid root signature");
+    return E_INVALIDARG;
+  } else {
+    root_com_owned_ = true;
+  }
+  if (!validate_rootsig_cover(root_, cdesc_.CS, D3D12_SHADER_VISIBILITY_ALL)) {
+    D3D12MTL_ERR("CreateComputePipelineState: root signature does not cover shader bindings");
     return E_INVALIDARG;
   }
   cdesc_.pRootSignature = nullptr;
@@ -403,13 +421,17 @@ HRESULT PipelineState::init_compute() {
   a.cs = (uint64_t)(uintptr_t)cdesc_.CS.pShaderBytecode;
   a.cs_size = dxbc_effective_size(cdesc_.CS.pShaderBytecode, cdesc_.CS.BytecodeLength);
   if (backend_call(D3DMTL_CALL_PSO_CREATE_COMPUTE, &a) != D3DMTL_OK) {
+    if (mullion_ignore_failed_pipelines()) { skipped_ = true; handle_ = 0; return S_OK; }
     D3D12MTL_ERR("CreateComputePipelineState: %s", a.error);
     return E_INVALIDARG;
   }
   handle_ = a.pso;
+  uint32_t tg = a.threads[0] * a.threads[1] * a.threads[2];
+  if (!tg) tg = dxbc_cs_thread_count(cdesc_.CS.pShaderBytecode, a.cs_size);
+  cs_threads_ = tg ? tg : 1u;
   if (trace_enabled() && a.error[0]) {
     const char *want = getenv_any("D3D12MTL_TRACE_PS");
-    // "h:<16 hex digits>": FNV-1a of the DXIL container (names like MainCS are not unique)
+
     uint64_t h = 1469598103934665603ull;
     for (SIZE_T i = 0; i < a.cs_size; i++)
       h = (h ^ static_cast<const uint8_t *>(cdesc_.CS.pShaderBytecode)[i]) * 1099511628211ull;
@@ -426,7 +448,31 @@ HRESULT PipelineState::init_compute() {
 HRESULT PipelineState::init() {
   if (compute_) return init_compute();
   const auto &d = desc_;
-  desc_fingerprint_ = compute_graphics_fingerprint(d, as_, ms_);
+  desc_fingerprint_ = compute_graphics_fingerprint(d, as_, ms_, independent_stencil_masks_,
+                                                   back_stencil_read_mask_, back_stencil_write_mask_, depth_bounds_);
+  has_gs_ = d.GS.BytecodeLength > 0;
+  has_hs_ = d.HS.BytecodeLength > 0;
+  has_ds_ = d.DS.BytecodeLength > 0;
+  has_as_ = as_.BytecodeLength > 0;
+  has_ps_ = d.PS.BytecodeLength > 0;
+  rasterized_ = d.StreamOutput.RasterizedStream != D3D12_SO_NO_RASTERIZED_STREAM;
+  so_num_entries_ = d.StreamOutput.NumEntries;
+  for (UINT i = 0; i < 4; i++) {
+    so_strides_[i] = (i < d.StreamOutput.NumStrides && d.StreamOutput.pBufferStrides) ? d.StreamOutput.pBufferStrides[i] : 0;
+    so_slot_stream_[i] = 0;
+  }
+  if (d.StreamOutput.pSODeclaration) {
+    uint32_t calc_stride[4] = {};
+    for (UINT i = 0; i < d.StreamOutput.NumEntries; i++) {
+      const auto &e = d.StreamOutput.pSODeclaration[i];
+      if (e.OutputSlot < 4) {
+        so_slot_stream_[e.OutputSlot] = e.Stream;
+        calc_stride[e.OutputSlot] += (uint32_t)e.ComponentCount * 4u;
+      }
+    }
+    for (UINT i = 0; i < 4; i++)
+      if (so_strides_[i] == 0) so_strides_[i] = calc_stride[i];
+  }
   if (d.CachedPSO.pCachedBlob || d.CachedPSO.CachedBlobSizeInBytes) {
     if (!d.CachedPSO.pCachedBlob || d.CachedPSO.CachedBlobSizeInBytes != 16)
       return D3D12_ERROR_DRIVER_VERSION_MISMATCH;
@@ -438,56 +484,98 @@ HRESULT PipelineState::init() {
   const bool has_ms = ms_.pShaderBytecode != nullptr || ms_.BytecodeLength != 0;
   const bool exp = device()->experimental_shaders();
   if ((has_ms && (d.VS.BytecodeLength || d.GS.BytecodeLength || d.HS.BytecodeLength || d.DS.BytecodeLength)) ||
-      (!has_ms && !validate_shader_container(d.VS, /*required=*/true, exp)) ||
-      (has_ms && !validate_shader_container(ms_, /*required=*/true, exp)) ||
-      !validate_shader_container(as_, /*required=*/false, exp) ||
-      !validate_shader_container(d.PS, /*required=*/false, exp) ||
-      !validate_shader_container(d.GS, /*required=*/false, exp) ||
-      !validate_shader_container(d.HS, /*required=*/false, exp) ||
-      !validate_shader_container(d.DS, /*required=*/false, exp) ||
+      (!has_ms && !validate_shader_container(d.VS,  true, exp)) ||
+      (has_ms && !validate_shader_container(ms_,  true, exp)) ||
+      !validate_shader_container(as_,  false, exp) ||
+      !validate_shader_container(d.PS,  false, exp) ||
+      !validate_shader_container(d.GS,  false, exp) ||
+      !validate_shader_container(d.HS,  false, exp) ||
+      !validate_shader_container(d.DS,  false, exp) ||
       (bool(d.HS.BytecodeLength) != bool(d.DS.BytecodeLength))) {
+    if (mullion_ignore_failed_pipelines()) { skipped_ = true; handle_ = 0; return S_OK; }
     D3D12MTL_ERR("CreateGraphicsPipelineState: invalid shader stage container or stage combination");
     return E_INVALIDARG;
   }
-  if (d.InputLayout.NumElements > 0 && !d.InputLayout.pInputElementDescs) return E_INVALIDARG;
+  auto stage_ok = [](const D3D12_SHADER_BYTECODE &bc, int want) {
+    if (!bc.pShaderBytecode || !bc.BytecodeLength) return true;
+    const int st = shader_bytecode_stage(bc);
+    return st < 0 || st == want;
+  };
+  if ((!has_ms && !stage_ok(d.VS, 1)) || (has_ms && !stage_ok(ms_, 13)) || !stage_ok(as_, 14) ||
+      !stage_ok(d.PS, 0) || !stage_ok(d.GS, 2) || !stage_ok(d.HS, 3) || !stage_ok(d.DS, 4)) {
+    D3D12MTL_ERR("CreateGraphicsPipelineState: shader bytecode stage mismatch");
+    return E_INVALIDARG;
+  }
+  const uint8_t ps_rt_mask = ps_declared_rt_mask(d.PS);
+  if (d.InputLayout.NumElements > 0 && !d.InputLayout.pInputElementDescs) { D3D12MTL_LOG("PSO reject: null input layout"); return E_INVALIDARG; }
   for (UINT i = 0; i < d.InputLayout.NumElements; i++) {
     const auto &e = d.InputLayout.pInputElementDescs[i];
-    if (!e.SemanticName || e.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) return E_INVALIDARG;
+    if (!e.SemanticName || e.InputSlot >= D3D12_IA_VERTEX_INPUT_RESOURCE_SLOT_COUNT) { D3D12MTL_LOG("PSO reject: bad input elem %u", i); return E_INVALIDARG; }
   }
-  if (d.NumRenderTargets > D3DMTL_MAX_RTS) return E_INVALIDARG;
-  if (d.SampleDesc.Count != 1 && d.SampleDesc.Count != 2 && d.SampleDesc.Count != 4) return E_INVALIDARG;
-  if (!is_valid_dxgi_format_enum(d.DSVFormat)) return E_INVALIDARG;
-  if (d.DSVFormat != DXGI_FORMAT_UNKNOWN && is_typeless_dxgi_format(d.DSVFormat)) return E_INVALIDARG;
-  if (d.BlendState.IndependentBlendEnable && d.BlendState.RenderTarget[0].LogicOpEnable) return E_INVALIDARG;
+  if (d.NumRenderTargets > D3DMTL_MAX_RTS) { D3D12MTL_LOG("PSO reject: num_rts=%u", d.NumRenderTargets); return E_INVALIDARG; }
+  const UINT eff_samples = (d.SampleDesc.Count == 0 && d.SampleDesc.Quality == 0) ? 1u : d.SampleDesc.Count;
+  if (eff_samples != 1 && eff_samples != 2 && eff_samples != 4 && eff_samples != 8) { D3D12MTL_LOG("PSO reject: sample_count=%u", d.SampleDesc.Count); return E_INVALIDARG; }
+  if (d.RasterizerState.FillMode != D3D12_FILL_MODE_SOLID && d.RasterizerState.FillMode != D3D12_FILL_MODE_WIREFRAME)
+    return E_INVALIDARG;
+  if (d.RasterizerState.CullMode < D3D12_CULL_MODE_NONE || d.RasterizerState.CullMode > D3D12_CULL_MODE_BACK)
+    return E_INVALIDARG;
+  {
+    const UINT fsc = d.RasterizerState.ForcedSampleCount;
+    if (fsc != 0 && fsc != 1 && fsc != 4 && fsc != 8) return E_INVALIDARG;
+  }
+  if (d.RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF) {
+    if (d.RasterizerState.ConservativeRaster != D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON ||
+        d.RasterizerState.FillMode != D3D12_FILL_MODE_SOLID)
+      return E_INVALIDARG;
+  }
+  if (!is_valid_dxgi_format_enum(d.DSVFormat)) { D3D12MTL_LOG("PSO reject: bad dsv fmt=%u", d.DSVFormat); return E_INVALIDARG; }
+  if (d.DSVFormat != DXGI_FORMAT_UNKNOWN && is_typeless_dxgi_format(d.DSVFormat)) { D3D12MTL_LOG("PSO reject: typeless dsv=%u", d.DSVFormat); return E_INVALIDARG; }
+  if (d.BlendState.IndependentBlendEnable && d.BlendState.RenderTarget[0].LogicOpEnable) { D3D12MTL_LOG("PSO reject: indep+logicop"); return E_INVALIDARG; }
   for (UINT i = 0; i < D3DMTL_MAX_RTS; i++) {
-    if (!is_valid_dxgi_format_enum(d.RTVFormats[i])) return E_INVALIDARG;
-    if (i < d.NumRenderTargets) {
+    if (!is_valid_dxgi_format_enum(d.RTVFormats[i])) { D3D12MTL_LOG("PSO reject: bad rtv fmt[%u]=%u", i, d.RTVFormats[i]); return E_INVALIDARG; }
+    if (i >= d.NumRenderTargets) {
+      if (d.RTVFormats[i] != DXGI_FORMAT_UNKNOWN) { D3D12MTL_LOG("PSO reject: rtv fmt[%u]=%u past num_rts=%u", i, d.RTVFormats[i], d.NumRenderTargets); return E_INVALIDARG; }
+    } else {
       DXGI_FORMAT rtf = d.RTVFormats[i];
-      if (rtf != DXGI_FORMAT_UNKNOWN && is_typeless_dxgi_format(rtf)) return E_INVALIDARG;
-      if (d.SampleDesc.Count > 1 && rtf != DXGI_FORMAT_UNKNOWN && is_renderable_rt_format(rtf) &&
-          msaa_quality_levels(rtf, d.SampleDesc.Count) == 0)
+      if (eff_samples > 1 && rtf != DXGI_FORMAT_UNKNOWN && is_renderable_rt_format(rtf) &&
+          msaa_quality_levels(rtf, eff_samples) == 0) {
+        D3D12MTL_LOG("PSO reject: msaa %ux fmt=%u", eff_samples, rtf);
         return E_INVALIDARG;
+      }
       const auto &b = d.BlendState.RenderTarget[d.BlendState.IndependentBlendEnable ? i : 0];
-      if (b.LogicOpEnable && d.BlendState.IndependentBlendEnable) return E_INVALIDARG;
-      if (b.LogicOpEnable && b.BlendEnable) return E_INVALIDARG;
-      if (b.LogicOpEnable && rtf != DXGI_FORMAT_UNKNOWN && is_renderable_rt_format(rtf) && !is_integer_dxgi_format(rtf))
-        return E_INVALIDARG;
-      if (b.BlendEnable && is_integer_dxgi_format(rtf)) return E_INVALIDARG;
+      if (b.LogicOpEnable && d.BlendState.IndependentBlendEnable) { D3D12MTL_LOG("PSO reject: logicop+indep[%u]", i); return E_INVALIDARG; }
+      if (b.LogicOpEnable && b.BlendEnable) { D3D12MTL_LOG("PSO reject: logicop+blend[%u]", i); return E_INVALIDARG; }
+      if (b.LogicOpEnable && rtf != DXGI_FORMAT_UNKNOWN && !is_integer_dxgi_format(rtf)) { D3D12MTL_LOG("PSO reject: logicop non-int fmt=%u", rtf); return E_INVALIDARG; }
+      if (b.BlendEnable && is_integer_dxgi_format(rtf) && (ps_rt_mask & (1u << i))) { D3D12MTL_LOG("PSO reject: blend int fmt=%u", rtf); return E_INVALIDARG; }
     }
   }
   bool rs_mismatch = false;
   if (d.pRootSignature) {
-    // Even with an explicit root signature, verify any embedded RTS0 chunks are structurally well-formed
-    // (explicit root signature overrides mismatched embedded signatures, per D3D12 spec).
     root_ = static_cast<RootSignature *>(d.pRootSignature);
-    root_->AddRef();
+    root_->internal_addref();
+    root_com_owned_ = false;
   } else if (!(root_ = embedded_root_signature({&d.VS, &d.PS, &d.GS, &d.HS, &d.DS, &as_, &ms_}, &rs_mismatch))) {
     D3D12MTL_ERR("CreateGraphicsPipelineState: no valid root signature (mismatch=%d)", (int)rs_mismatch);
     return E_INVALIDARG;
+  } else {
+    root_com_owned_ = true;
   }
-  desc_.pRootSignature = nullptr; // do not keep a dangling pointer around
-  // Geometry and hull/domain shaders (including combined HS+DS+GS): MSC's emulation (D3D12MTL_NO_GS=1
-  // turns geometry shaders off, D3D12MTL_NO_TESS=1 tessellation; their PSOs become placeholders).
+  if (d.StreamOutput.NumEntries > 0 && !(root_->flags() & D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT)) {
+    D3D12MTL_ERR("CreateGraphicsPipelineState: stream output requires D3D12_ROOT_SIGNATURE_FLAG_ALLOW_STREAM_OUTPUT");
+    return E_INVALIDARG;
+  }
+  if (!validate_rootsig_cover(root_, d.VS, D3D12_SHADER_VISIBILITY_VERTEX) ||
+      !validate_rootsig_cover(root_, d.PS, D3D12_SHADER_VISIBILITY_PIXEL) ||
+      !validate_rootsig_cover(root_, d.GS, D3D12_SHADER_VISIBILITY_GEOMETRY) ||
+      !validate_rootsig_cover(root_, d.HS, D3D12_SHADER_VISIBILITY_HULL) ||
+      !validate_rootsig_cover(root_, d.DS, D3D12_SHADER_VISIBILITY_DOMAIN) ||
+      !validate_rootsig_cover(root_, as_, D3D12_SHADER_VISIBILITY_AMPLIFICATION) ||
+      !validate_rootsig_cover(root_, ms_, D3D12_SHADER_VISIBILITY_MESH)) {
+    D3D12MTL_ERR("CreateGraphicsPipelineState: root signature does not cover shader bindings");
+    return E_INVALIDARG;
+  }
+  desc_.pRootSignature = nullptr;
+
   static const bool no_gs = getenv_any("D3D12MTL_NO_GS") != nullptr, no_tess = getenv_any("D3D12MTL_NO_TESS") != nullptr;
   const bool want_tess = d.HS.BytecodeLength && d.DS.BytecodeLength;
   const bool tess = want_tess && !no_tess && (!d.GS.BytecodeLength || !no_gs);
@@ -497,10 +585,6 @@ HRESULT PipelineState::init() {
     static int n;
     if (n++ < 10) D3D12MTL_ERR("PSO: shader stages %#x not translated (placeholder)", skipped);
   }
-  if (d.StreamOutput.NumEntries && want_tess)
-    D3D12MTL_ERR("PSO: stream output with tessellation (%u entries) is not supported yet; ignored",
-                 d.StreamOutput.NumEntries);
-
   d3dmtl_graphics_pso_create a = {};
   a.device = device()->handle();
   a.rootsig = root_->handle();
@@ -526,7 +610,7 @@ HRESULT PipelineState::init() {
     a.ds_size = dxbc_effective_size(d.DS.pShaderBytecode, d.DS.BytecodeLength);
   }
   d3dmtl_so_entry so_entries[D3DMTL_MAX_SO_ENTRIES] = {};
-  if (d.StreamOutput.NumEntries && d.StreamOutput.pSODeclaration && !want_tess) {
+  if (d.StreamOutput.NumEntries && d.StreamOutput.pSODeclaration) {
     a.num_so_entries = std::min<UINT>(d.StreamOutput.NumEntries, D3DMTL_MAX_SO_ENTRIES);
     a.so_rasterized_stream = d.StreamOutput.RasterizedStream;
     for (UINT i = 0; i < d.StreamOutput.NumStrides && i < D3DMTL_MAX_SO_SLOTS && d.StreamOutput.pBufferStrides; i++)
@@ -548,23 +632,65 @@ HRESULT PipelineState::init() {
   }
   a.num_rts = std::min<UINT>(d.NumRenderTargets, D3DMTL_MAX_RTS);
   for (UINT i = 0; i < a.num_rts; i++) {
-    a.rt_format[i] = is_renderable_rt_format(d.RTVFormats[i]) ? format_info(d.RTVFormats[i]).mtl : 0;
+    const DXGI_FORMAT rtf = d.RTVFormats[i];
+    const FormatInfo rfi = format_info(rtf);
+    const bool ok_rt = is_renderable_rt_format(rtf) ||
+                       (is_typeless_dxgi_format(rtf) && rfi.mtl && rfi.block == 1 && !is_planar_depth_dxgi_format(rtf));
+    a.rt_format[i] = ok_rt ? rfi.mtl : 0;
     UINT rt = d.BlendState.IndependentBlendEnable ? i : 0;
     a.rt_write_mask[i] = a.rt_format[i] ? d.BlendState.RenderTarget[rt].RenderTargetWriteMask : 0;
   }
-  a.sample_count = d.SampleDesc.Count;
+  const UINT forced_samples = d.RasterizerState.ForcedSampleCount;
+  const UINT pso_samples = (forced_samples > 1 && d.NumRenderTargets == 0 && d.DSVFormat == DXGI_FORMAT_UNKNOWN)
+                               ? std::min<UINT>(forced_samples, 4u)
+                               : eff_samples;
+  a.sample_count = pso_samples;
   a.alpha_to_coverage = d.BlendState.AlphaToCoverageEnable;
+  a.sample_mask = d.SampleMask;
+  a.ib_strip_cut_value = (uint32_t)d.IBStripCutValue;
+  a.pad_strip_cut = (depth_bounds_ ? D3DMTL_PSO_FLAG_DEPTH_BOUNDS : 0u) |
+                    (d.RasterizerState.MultisampleEnable ? D3DMTL_PSO_FLAG_MULTISAMPLE : 0u) |
+                    (d.RasterizerState.FillMode == D3D12_FILL_MODE_WIREFRAME ? D3DMTL_PSO_FLAG_WIREFRAME : 0u) |
+                    (d.RasterizerState.FrontCounterClockwise ? D3DMTL_PSO_FLAG_CCW : 0u) |
+                    (d.RasterizerState.DepthClipEnable ? D3DMTL_PSO_FLAG_DEPTH_CLIP : 0u) |
+                    (d.RasterizerState.ConservativeRaster == D3D12_CONSERVATIVE_RASTERIZATION_MODE_ON ? D3DMTL_PSO_FLAG_CONSERVATIVE : 0u) |
+                    (eff_samples > 1 && d.SampleDesc.Quality == DXGI_CENTER_MULTISAMPLE_QUALITY_PATTERN ? D3DMTL_PSO_FLAG_CENTERED_MSAA : 0u) |
+                    (d.RasterizerState.CullMode == D3D12_CULL_MODE_FRONT ? D3DMTL_PSO_FLAG_CULL_FRONT : 0u) |
+                    (d.RasterizerState.CullMode == D3D12_CULL_MODE_BACK ? D3DMTL_PSO_FLAG_CULL_BACK : 0u) |
+                    (d.DSVFormat == DXGI_FORMAT_D24_UNORM_S8_UINT ? D3DMTL_PSO_FLAG_DSV_D24 : 0u);
+  a.view_pad[0] = (uint8_t)forced_samples;
+  a.view_pad[1] = (uint8_t)eff_samples;
+  a.view_instance_count = vi_count_;
+  a.view_instance_flags = vi_flags_;
+  memcpy(a.view_vp, vi_vp_, 4);
+  memcpy(a.view_rt, vi_rt_, 4);
   for (UINT i = 0; i < a.num_rts; i++) {
     const auto &b = d.BlendState.RenderTarget[d.BlendState.IndependentBlendEnable ? i : 0];
     if (b.LogicOpEnable)
       D3D12MTL_LOG("PSO: logic op %u on RT %u (format %u, write mask %#x, blend %d): emulated in the pixel shader (framebuffer fetch)",
                    (unsigned)b.LogicOp, i, d.RTVFormats[i], b.RenderTargetWriteMask, (int)b.BlendEnable);
-    a.blend[i] = {(uint32_t)b.BlendEnable, (uint32_t)b.SrcBlend, (uint32_t)b.DestBlend, (uint32_t)b.BlendOp,
-                  (uint32_t)b.SrcBlendAlpha, (uint32_t)b.DestBlendAlpha, (uint32_t)b.BlendOpAlpha,
+    const bool eff_blend = b.BlendEnable && !is_integer_dxgi_format(d.RTVFormats[i]);
+    const bool no_alpha_rt = (d.RTVFormats[i] == DXGI_FORMAT_B8G8R8X8_UNORM ||
+                              d.RTVFormats[i] == DXGI_FORMAT_B8G8R8X8_UNORM_SRGB);
+    auto remap_no_alpha = [&](D3D12_BLEND f, bool is_rgb) -> uint32_t {
+      if (no_alpha_rt) {
+        if (f == D3D12_BLEND_DEST_ALPHA) return D3D12_BLEND_ONE;
+        if (f == D3D12_BLEND_INV_DEST_ALPHA) return D3D12_BLEND_ZERO;
+        if (f == D3D12_BLEND_SRC_ALPHA_SAT) return is_rgb ? D3D12_BLEND_ZERO : D3D12_BLEND_ONE;
+      }
+      return (uint32_t)f;
+    };
+    uint32_t sb = remap_no_alpha(b.SrcBlend, true);
+    uint32_t db = remap_no_alpha(b.DestBlend, true);
+    uint32_t sba = remap_no_alpha(b.SrcBlendAlpha, false);
+    uint32_t dba = remap_no_alpha(b.DestBlendAlpha, false);
+    if (b.BlendOp == D3D12_BLEND_OP_MIN || b.BlendOp == D3D12_BLEND_OP_MAX) { sb = D3D12_BLEND_ONE; db = D3D12_BLEND_ONE; }
+    if (b.BlendOpAlpha == D3D12_BLEND_OP_MIN || b.BlendOpAlpha == D3D12_BLEND_OP_MAX) { sba = D3D12_BLEND_ONE; dba = D3D12_BLEND_ONE; }
+    a.blend[i] = {(uint32_t)eff_blend, sb, db, (uint32_t)b.BlendOp,
+                  sba, dba, (uint32_t)b.BlendOpAlpha,
                   b.LogicOpEnable ? 0x100u | (uint32_t)b.LogicOp : 0u};
   }
-  // Input layout: resolve APPEND_ALIGNED offsets per slot, map formats, lower-case semantics
-  // (MSC's reflection names vertex inputs "position0", "texcoord3", ...).
+
   d3dmtl_input_element elems[D3DMTL_MAX_INPUT_ELEMENTS] = {};
   uint32_t slot_end[D3DMTL_MAX_VERTEX_BUFFERS] = {};
   a.num_elements = std::min<UINT>(d.InputLayout.NumElements, D3DMTL_MAX_INPUT_ELEMENTS);
@@ -579,9 +705,8 @@ HRESULT PipelineState::init() {
       return E_INVALIDARG;
     }
     o.slot = std::min<UINT>(e.InputSlot, D3DMTL_MAX_VERTEX_BUFFERS - 1);
-    o.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? ((slot_end[o.slot] + 3) & ~3u) : e.AlignedByteOffset;
     UINT bytes = format_info(e.Format).bytes;
-    if (!bytes) { // vertex-only formats not in the texture table
+    if (!bytes) {
       switch (e.Format) {
       case DXGI_FORMAT_R32G32B32_FLOAT: case DXGI_FORMAT_R32G32B32_UINT: case DXGI_FORMAT_R32G32B32_SINT: bytes = 12; break;
       case DXGI_FORMAT_R32G32B32A32_UINT: case DXGI_FORMAT_R32G32B32A32_SINT: bytes = 16; break;
@@ -590,6 +715,10 @@ HRESULT PipelineState::init() {
       default: bytes = 8; break;
       }
     }
+    UINT align = 1u;
+    while (align < bytes && align < 4u) align <<= 1u;
+    o.offset = e.AlignedByteOffset == D3D12_APPEND_ALIGNED_ELEMENT ? ((slot_end[o.slot] + align - 1u) & ~(align - 1u))
+                                                                   : e.AlignedByteOffset;
     slot_end[o.slot] = o.offset + bytes;
     o.per_instance = e.InputSlotClass == D3D12_INPUT_CLASSIFICATION_PER_INSTANCE_DATA;
     o.step_rate = e.InstanceDataStepRate;
@@ -597,41 +726,44 @@ HRESULT PipelineState::init() {
   }
   a.elements = (uint64_t)(uintptr_t)elems;
   const auto &dsd = d.DepthStencilState;
-  if (d.DSVFormat != DXGI_FORMAT_UNKNOWN) {
-    a.depth_stencil.depth_enable = dsd.DepthEnable;
-    a.depth_stencil.depth_write = dsd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
-    a.depth_stencil.depth_func = dsd.DepthFunc;
-    a.depth_stencil.stencil_enable = dsd.StencilEnable;
-    a.depth_stencil.stencil_read_mask = dsd.StencilReadMask;
-    a.depth_stencil.stencil_write_mask = dsd.StencilWriteMask;
-    const D3D12_DEPTH_STENCILOP_DESC *faces[2] = {&dsd.FrontFace, &dsd.BackFace};
-    uint32_t *outs[2] = {a.depth_stencil.front, a.depth_stencil.back};
-    for (int f = 0; f < 2; f++) {
-      outs[f][0] = faces[f]->StencilFailOp;
-      outs[f][1] = faces[f]->StencilDepthFailOp;
-      outs[f][2] = faces[f]->StencilPassOp;
-      outs[f][3] = faces[f]->StencilFunc;
-    }
+  a.depth_stencil.depth_enable = dsd.DepthEnable;
+  a.depth_stencil.depth_write = dsd.DepthWriteMask == D3D12_DEPTH_WRITE_MASK_ALL;
+  a.depth_stencil.depth_func = dsd.DepthFunc;
+  a.depth_stencil.stencil_enable = dsd.StencilEnable;
+  a.depth_stencil.stencil_read_mask = independent_stencil_masks_
+      ? (static_cast<uint32_t>(dsd.StencilReadMask) | (static_cast<uint32_t>(back_stencil_read_mask_) << 8) | 0x10000u)
+      : dsd.StencilReadMask;
+  a.depth_stencil.stencil_write_mask = independent_stencil_masks_
+      ? (static_cast<uint32_t>(dsd.StencilWriteMask) | (static_cast<uint32_t>(back_stencil_write_mask_) << 8) | 0x10000u)
+      : dsd.StencilWriteMask;
+  const D3D12_DEPTH_STENCILOP_DESC *faces[2] = {&dsd.FrontFace, &dsd.BackFace};
+  uint32_t *outs[2] = {a.depth_stencil.front, a.depth_stencil.back};
+  for (int f = 0; f < 2; f++) {
+    outs[f][0] = faces[f]->StencilFailOp;
+    outs[f][1] = faces[f]->StencilDepthFailOp;
+    outs[f][2] = faces[f]->StencilPassOp;
+    outs[f][3] = faces[f]->StencilFunc;
   }
   switch (d.PrimitiveTopologyType) {
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT: a.topology_class = 1; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_LINE: a.topology_class = 2; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE: a.topology_class = 3; break;
-  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: a.topology_class = 0; break; // a mesh pipeline: no input topology
+  case D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: a.topology_class = 0; break;
   case D3D12_PRIMITIVE_TOPOLOGY_TYPE_UNDEFINED:
-    if (ms_.BytecodeLength) { a.topology_class = 0; break; } // mesh pipelines have no input topology
-    if (a.num_so_entries) { a.topology_class = 1; break; }   // VS-only stream output without explicit topology
+    if (ms_.BytecodeLength) { a.topology_class = 0; break; }
+    if (a.num_so_entries) { a.topology_class = 1; break; }
     [[fallthrough]];
   default:
     D3D12MTL_ERR("PSO: primitive topology type %u not supported", d.PrimitiveTopologyType);
     return E_INVALIDARG;
   }
   if (backend_call(D3DMTL_CALL_PSO_CREATE_GRAPHICS, &a) != D3DMTL_OK) {
+    if (mullion_ignore_failed_pipelines()) { skipped_ = true; handle_ = 0; return S_OK; }
     D3D12MTL_ERR("CreateGraphicsPipelineState: %s", a.error);
     return E_INVALIDARG;
   }
   if (const char *skip = getenv_any("D3D12MTL_SKIP_PS"); skip && a.error[0] && strstr(a.error, skip)) {
-    skipped_ = true; // debugging: draws with this pixel shader are dropped
+    skipped_ = true;
     D3D12MTL_ERR("debug: draws with %s are skipped", a.error);
   }
   if (trace_enabled() && a.error[0]) {
@@ -655,17 +787,16 @@ HRESULT PipelineState::init() {
   }
   handle_ = a.pso;
 
-  // Raster state that Metal sets on the encoder (values asserted in backend.mm)
   const auto &rs = d.RasterizerState;
   cull_ = rs.CullMode == D3D12_CULL_MODE_FRONT ? 1 : rs.CullMode == D3D12_CULL_MODE_BACK ? 2 : 0;
   winding_ = rs.FrontCounterClockwise ? 1 : 0;
   fill_ = rs.FillMode == D3D12_FILL_MODE_WIREFRAME ? 1 : 0;
   clip_ = rs.DepthClipEnable ? 0 : 1;
-  // D3D12's DepthBias is in units of the depth format's minimum resolvable difference; Metal's
-  // setDepthBias takes the same kind of constant (float formats differ slightly).
+
   depth_bias_ = (float)rs.DepthBias;
   depth_bias_slope_ = rs.SlopeScaledDepthBias;
   depth_bias_clamp_ = rs.DepthBiasClamp;
+  dynamic_depth_bias_ = (((uint32_t)d.Flags) & 4u) != 0;
   return S_OK;
 }
 
@@ -674,7 +805,10 @@ PipelineState::~PipelineState() {
     d3dmtl_handle_arg a = {handle_};
     backend_call(D3DMTL_CALL_PSO_DESTROY, &a);
   }
-  if (root_) root_->Release();
+  if (root_) {
+    if (root_com_owned_) root_->Release();
+    else root_->internal_release();
+  }
 }
 
 void PipelineState::fill(d3dmtl_cmd_set_pso *c) const {
@@ -687,8 +821,6 @@ void PipelineState::fill(d3dmtl_cmd_set_pso *c) const {
   c->depth_bias_slope = depth_bias_slope_;
   c->depth_bias_clamp = depth_bias_clamp_;
 }
-
-// ---- Device ----
 
 HRESULT STDMETHODCALLTYPE Device::CreateRootSignature(UINT nodeMask, const void *blob, SIZE_T size, REFIID riid,
                                                       void **ppv) {
@@ -708,7 +840,7 @@ HRESULT STDMETHODCALLTYPE Device::CreateGraphicsPipelineState(const D3D12_GRAPHI
   return create_object<PipelineState>(riid, ppv, this, *pDesc);
 }
 
-} // namespace d3d12mtl
+}
 
 #include "../wine/x64_bridge.hpp"
 
@@ -719,21 +851,16 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12SerializeRootSignature(const D3D1
                                                                       ID3DBlob **ppBlob, ID3DBlob **ppErrorBlob) {
   D3D12MTL_X64_FWD(D3D12SerializeRootSignature, pDesc, Version, ppBlob, ppErrorBlob);
   if (!pDesc) return make_blobs({}, ppBlob, ppErrorBlob, "null root signature description");
-  return make_blobs(serialize<D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_PARAMETER>(*pDesc, false), ppBlob, ppErrorBlob, nullptr);
+  if (Version != D3D_ROOT_SIGNATURE_VERSION_1_0)
+    return make_blobs({}, ppBlob, ppErrorBlob, "D3D12SerializeRootSignature only supports version 1.0");
+  D3D12_VERSIONED_ROOT_SIGNATURE_DESC vd = {};
+  vd.Version = D3D_ROOT_SIGNATURE_VERSION_1_0;
+  vd.Desc_1_0 = *pDesc;
+  return serialize_versioned_rootsig_impl(&vd, ppBlob, ppErrorBlob);
 }
 
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12SerializeVersionedRootSignature(
     const D3D12_VERSIONED_ROOT_SIGNATURE_DESC *pDesc, ID3DBlob **ppBlob, ID3DBlob **ppErrorBlob) {
   D3D12MTL_X64_FWD(D3D12SerializeVersionedRootSignature, pDesc, ppBlob, ppErrorBlob);
-  if (!pDesc) return make_blobs({}, ppBlob, ppErrorBlob, "null root signature description");
-  switch (pDesc->Version) {
-  case D3D_ROOT_SIGNATURE_VERSION_1_0:
-    return make_blobs(serialize<D3D12_ROOT_SIGNATURE_DESC, D3D12_ROOT_PARAMETER>(pDesc->Desc_1_0, false), ppBlob,
-                      ppErrorBlob, nullptr);
-  case D3D_ROOT_SIGNATURE_VERSION_1_1:
-    return make_blobs(serialize<D3D12_ROOT_SIGNATURE_DESC1, D3D12_ROOT_PARAMETER1>(pDesc->Desc_1_1, true), ppBlob,
-                      ppErrorBlob, nullptr);
-  default:
-    return make_blobs({}, ppBlob, ppErrorBlob, "root signature version 1.2 is not supported yet");
-  }
+  return serialize_versioned_rootsig_impl(pDesc, ppBlob, ppErrorBlob);
 }

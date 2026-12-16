@@ -1,7 +1,3 @@
-// Apple Silicon P-core QoS steering for Vulkan / D3D11 / Metal 4 threads.
-// Keeps foreground latency/throughput Tier-0, lifts present/submit threads to USER_INTERACTIVE,
-// and sweeps background/utility game worker threads off E-cores onto Firestorm P-cores.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #include "tessera_post.h"
@@ -51,7 +47,7 @@ bool is_system_helper_thread(const char *name) {
   return false;
 }
 
-} // namespace
+}
 
 extern "C" {
 
@@ -92,7 +88,7 @@ void tessera_qos_promote_thread(const char *role) {
   int policy = 0;
   sched_param sp = {};
   if (rc != 0 && pthread_getschedparam(pthread_self(), &policy, &sp) == 0) {
-    // Wine calls pthread_setschedparam (making set_qos return EPERM); raise sched_priority to max.
+
     sp.sched_priority = sched_get_priority_max(policy);
     pthread_setschedparam(pthread_self(), policy, &sp);
   }
@@ -120,7 +116,7 @@ void tessera_qos_sweep_threads(void) {
   unsigned promoted = 0;
   {
     std::lock_guard<std::mutex> g(ov_lock);
-    // GAP-D-06: prune dead TIDs and release pthread_override_t handles so sweep never stalls at 256.
+
     std::unordered_set<uint64_t> live_tids;
     live_tids.reserve(count);
     for (mach_msg_type_number_t i = 0; i < count; i++) {
@@ -179,4 +175,4 @@ void tessera_qos_sweep_threads(void) {
   }
 }
 
-} // extern "C"
+}

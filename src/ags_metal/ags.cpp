@@ -1,13 +1,3 @@
-// amd_ags_x64.dll replacement (AMD GPU Services 5.0.x): HDR10 through d3d12mtl's EDR presentation
-// (SPDX-License-Identifier: LGPL-2.1-or-later).
-//
-// Some games offer HDR only through a vendor library: Elden Ring asks AMD's AGS (agsInit's display list, HDR10 flag)
-// or NVIDIA's NVAPI and never DXGI's IDXGIOutput6::GetDesc1, so with no AMD driver its HDR setting stays greyed out.
-// This AGS reports one GPU with one display, HDR10-capable when our DXGI output reports HDR10 (an EDR screen), and
-// turns agsSetDisplayMode(PQ / scRGB / SDR) into the swap chain colour space through d3d12.dll
-// (d3d12mtl_set_output_color_space), as a driver-side HDR switch does on Windows.
-// The structures follow AMD's MIT-licensed amd_ags.h (AGS 5.0.5: AGSGPUInfo / AGSDeviceInfo / AGSDisplayInfo of
-// 5.0-5.1). The Steam tool puts it in place only over an AGS 5.0.x DLL; the game's own is kept as .orig.
 #include <windows.h>
 #include <dxgi1_6.h>
 
@@ -79,9 +69,8 @@ struct AGSContext {
   AGSDisplayInfo display;
 };
 
-const char kTag[] = "ags-metal"; // the Steam tool recognises our DLL by this string
+const char kTag[] = "ags-metal";
 
-// Log next to the Steam tool's game log (<log>.ags), a Unix path seen through drive Z:.
 void log(const char *fmt, ...) {
   static int n;
   if (n++ > 100) return;
@@ -98,7 +87,6 @@ void log(const char *fmt, ...) {
   if (f) { fprintf(f, "%s: %s\n", kTag, b); fflush(f); }
 }
 
-// The primary output's description from our DXGI (HDR10 on EDR screens).
 bool output_desc(DXGI_OUTPUT_DESC1 *out) {
   HMODULE m = LoadLibraryA("dxgi.dll");
   auto create = m ? reinterpret_cast<HRESULT(WINAPI *)(REFIID, void **)>(GetProcAddress(m, "CreateDXGIFactory1")) : nullptr;
@@ -162,7 +150,7 @@ void set_color_space(DXGI_COLOR_SPACE_TYPE cs) {
   else log("d3d12.dll has no d3d12mtl_set_output_color_space: colour space %u not applied", (unsigned)cs);
 }
 
-} // namespace
+}
 
 extern "C" {
 
@@ -173,7 +161,7 @@ __declspec(dllexport) AGSReturnCode __cdecl agsInit(AGSContext **context, const 
   if (!c) return AGS_OUT_OF_MEMORY;
   fill_display(&c->display);
   AGSDeviceInfo &d = c->device;
-  // Vendor and device as our DXGI adapter reports them: games match AGS devices to DXGI adapters by ID.
+
   DXGI_ADAPTER_DESC1 ad = {};
   {
     HMODULE m = LoadLibraryA("dxgi.dll");
@@ -228,7 +216,6 @@ __declspec(dllexport) AGSReturnCode __cdecl agsGetCrossfireGPUCount(AGSContext *
   return AGS_SUCCESS;
 }
 
-// No AMD driver extensions.
 __declspec(dllexport) AGSReturnCode __cdecl agsDriverExtensionsDX12_Init(AGSContext *, void *, unsigned int *supported) {
   if (supported) *supported = 0;
   return AGS_EXTENSION_NOT_SUPPORTED;
@@ -240,7 +227,6 @@ __declspec(dllexport) AGSReturnCode __cdecl agsDriverExtensionsDX11_Init(AGSCont
 }
 __declspec(dllexport) AGSReturnCode __cdecl agsDriverExtensionsDX11_DeInit(AGSContext *) { return AGS_SUCCESS; }
 
-} // extern "C"
+}
 
-// Keeps kTag in the binary.
 extern "C" __declspec(dllexport) const char *ags_metal_tag() { return kTag; }

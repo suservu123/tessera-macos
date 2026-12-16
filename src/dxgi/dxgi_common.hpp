@@ -1,5 +1,3 @@
-// d3d12mtl — DXGI pieces shared by dxgi.dll and d3d12.dll's swap chain (Windows/Wine build only).
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 #ifndef _WIN32
 #error "DXGI objects exist only in the Wine (PE) build"
@@ -12,8 +10,6 @@
 
 namespace d3d12mtl {
 
-// Queries the primary display adapter's LUID via Wine/Windows D3DKMT so DXGI, D3D12, DXCore,
-// QueryDisplayConfig, and NVAPI all report one coherent LUID.
 inline LUID primary_adapter_luid() {
   static const LUID cached = []() -> LUID {
     struct D3DKMT_OPENADAPTERFROMGDIDISPLAYNAME {
@@ -56,7 +52,6 @@ inline LUID primary_adapter_luid() {
   return cached;
 }
 
-// IDXGIObject: private data and parent.
 template <class Stub> class DxgiObjectBase : public Stub {
 public:
   void set_parent(IUnknown *parent) {
@@ -151,10 +146,6 @@ private:
   std::vector<PdEntry> pd_;
 };
 
-// MTLPixelFormat of the CAMetalLayer for a swap chain format + DXGI color space (0 = unsupported).
-// Crucial: 10-bit SDR (R10G10B10A2_UNORM with G22_NONE_P709, e.g. Expedition 33) MUST use integer
-// BGR10A2Unorm + sRGB; using RGBA16Float in SDR makes macOS treat gamma-2.2 pixels as linear light
-// and applies gamma a second time (milky gray blacks). Switch to RGBA16Float only when HDR10 PQ is set.
 inline uint32_t layer_format(DXGI_FORMAT f, DXGI_COLOR_SPACE_TYPE cs = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709) {
   switch (f) {
   case DXGI_FORMAT_R8G8B8A8_UNORM:
@@ -169,9 +160,17 @@ inline uint32_t layer_format(DXGI_FORMAT f, DXGI_COLOR_SPACE_TYPE cs = DXGI_COLO
   }
 }
 
-// What d3d12.dll exports for dxgi.dll (looked up with GetProcAddress).
 typedef HRESULT(WINAPI *PFN_d3d12mtl_create_swapchain)(IUnknown *queue, IDXGIFactory *factory, HWND hwnd,
                                                       const DXGI_SWAP_CHAIN_DESC1 *desc, IDXGISwapChain1 **out);
+typedef HRESULT(WINAPI *PFN_d3d12mtl_create_swapchain_fs)(IUnknown *queue, IDXGIFactory *factory, HWND hwnd,
+                                                         const DXGI_SWAP_CHAIN_DESC1 *desc,
+                                                         const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc,
+                                                         IDXGISwapChain1 **out);
+typedef HRESULT(WINAPI *PFN_d3d12mtl_create_swapchain_composition)(IUnknown *queue, IDXGIFactory *factory,
+                                                                   const DXGI_SWAP_CHAIN_DESC1 *desc,
+                                                                   IDXGISwapChain1 **out);
+typedef BOOL(WINAPI *PFN_d3d12mtl_hwnd_flip_acquire)(HWND hwnd);
+typedef void(WINAPI *PFN_d3d12mtl_hwnd_flip_release)(HWND hwnd);
 typedef HRESULT(WINAPI *PFN_d3d12mtl_adapter_info)(d3dmtl_device_create *out);
 
-} // namespace d3d12mtl
+}

@@ -1,17 +1,24 @@
-// d3d12mtl Metal 4 backend — heaps, buffers, textures, tiled resources, views, samplers, and graveyard.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #include "backend.hpp"
+#include "depth_copy.hpp"
+#include "rgb32_copy.hpp"
+#include "min_lod_shadow.hpp"
+#include "bc_cast_shadow.hpp"
+#include "bc_snorm_shadow.hpp"
+#include "atomic64_locks.hpp"
+#include "shared_sync.hpp"
+#include "memory_keeper.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
 #include <utility>
+#include <unistd.h>
 #include <vector>
 
 namespace d3d12mtl::backend {
 
-const d3d12mtl_host_hooks *g_host_hooks = nullptr; // d3d12mtl_set_host_hooks (Linux engine), else null
+const d3d12mtl_host_hooks *g_host_hooks = nullptr;
 
 namespace {
 
@@ -45,7 +52,6 @@ static inline bool decode_view_pool_handle(d3dmtl_handle h, uint32_t *out_gid, u
   return *out_gid != 0;
 }
 
-// Strict lock order: g_view_slab_lock -> d->grave_lock -> d->view_pool.lock.
 API_AVAILABLE(macos(26.0))
 static bool view_pool_alloc_slot(Device *d, id<MTLTextureViewPool> __strong *out_pool, uint32_t *out_slab_idx,
                                  uint32_t *out_slot, d3dmtl_handle *out_handle) {
@@ -66,7 +72,7 @@ static bool view_pool_alloc_slot(Device *d, id<MTLTextureViewPool> __strong *out
     return false;
   };
   if (try_pop()) return true;
-  // Reclaim GPU-finished view slots before allocating another 4096-slot pool.
+
   view_pool_reap(d);
   if (try_pop()) return true;
 
@@ -112,11 +118,6 @@ void placed_fallback(const char *what, uint64_t size, uint64_t offset, uint64_t 
          (unsigned long long)size, (unsigned long long)offset, (unsigned long long)heap_size);
 }
 
-// ID3D12Heap -> MTLHeap of placement type: placed resources go to their D3D12 offsets and alias as
-// in D3D12. Untracked: our barriers order the GPU work. The heap is resident as a whole.
-// D3D12 heaps start 64 KB-aligned in GPU address space (Unreal's transient allocator aligns absolute
-// addresses: heap address + offset). Every heap gets 64 KB more, and placed resources go `pad` bytes
-// further in, so that D3D12 offset 0 is 64 KB-aligned.
 std::mutex &heap_pad_lock = *new std::mutex;
 std::unordered_map<void *, uint64_t> &heap_pads = *new std::unordered_map<void *, uint64_t>;
 
@@ -126,8 +127,10 @@ uint64_t heap_pad(id<MTLHeap> h) {
   return it == heap_pads.end() ? 0 : it->second;
 }
 
-} // namespace
+}
 
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
 bool has_depth(MTLPixelFormat f) {
   return f == MTLPixelFormatDepth16Unorm || f == MTLPixelFormatDepth32Float || f == MTLPixelFormatDepth24Unorm_Stencil8 ||
          f == MTLPixelFormatDepth32Float_Stencil8;
@@ -136,6 +139,7 @@ bool has_depth(MTLPixelFormat f) {
 bool has_stencil(MTLPixelFormat f) {
   return f == MTLPixelFormatStencil8 || f == MTLPixelFormatDepth24Unorm_Stencil8 || f == MTLPixelFormatDepth32Float_Stencil8;
 }
+#pragma clang diagnostic pop
 
 uint64_t views_made() { return g_views_made.load(); }
 
@@ -189,19 +193,17 @@ void view_pool_release(d3dmtl_handle h) {
     d->view_pool.graves.push_back({local_idx, slot, std::move(wait)});
 }
 
-// MUL-11 (KK_WORKAROUND_20): 95% WorkingSet E_OUTOFMEMORY cap on macOS < 27 (or explicit
-// D3D12MTL_VRAM_CAP_PCT) to prevent jetsam / kernel kills under UMA pressure.
 static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   static const int cap_pct = [] {
     if (const char *e = getenv("D3D12MTL_VRAM_CAP_PCT")) return std::clamp(atoi(e), 0, 100);
-    if (@available(macOS 27.0, *)) return 0; // macOS 27+ has improved UMA pager; opt-in via env
+    if (@available(macOS 27.0, *)) return 0;
     return 95;
   }();
   if (cap_pct <= 0 || !d || !d->mtl) return false;
   const uint64_t limit = (uint64_t)d->mtl.recommendedMaxWorkingSetSize * (uint64_t)cap_pct / 100ull;
   if (!limit) return false;
   if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
-  // Reclaim deferred graves & temporary pools before rejecting.
+
   reap_graves(d);
   d->trim_zero_buf(true);
   evict_mem_lib_cache_pressure();
@@ -212,7 +214,6 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   return true;
 }
 
-// MUL-09: one-time probe verifying placement-sparse mip-tail support on first sparse texture.
 static void probe_sparse_tail_once(Device *d) {
   static std::once_flag once;
   std::call_once(once, [d] {
@@ -246,7 +247,7 @@ uint32_t heap_create(d3dmtl_heap_create *a) {
   hd.size = a->size + 65536;
   hd.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-  // Private heaps can back tiles of reserved resources (UpdateTileMappings): 64 KiB sparse pages.
+
   if (@available(macOS 26.4, *))
     if (d->mtl.supportsPlacementSparse && hd.storageMode == MTLStorageModePrivate) {
       hd.maxCompatiblePlacementSparsePageSize = MTLSparsePageSize64;
@@ -276,11 +277,33 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
       (a->storage == D3DMTL_STORAGE_SHARED ? MTLResourceStorageModeShared : MTLResourceStorageModePrivate);
   id<MTLBuffer> b = nil;
   a->placed = 0;
-  // Typed buffer views are texture buffers whose width encodes the element offset (16 k + offset,
-  // see buffer_view_create): they need up to 15 elements (240 bytes) past the view's end.
+
   const uint64_t padded = a->size + kTypedViewTail;
   const bool host_shared = g_host_hooks && a->storage == D3DMTL_STORAGE_SHARED;
-  if (a->sparse) { // a reserved buffer: 64 KiB tiles, mapped by UpdateTileMappings
+  if (a->pad == 1 && a->cpu_address) {
+    uint64_t delta = 0;
+    auto try_import = [&](uint64_t page) -> id<MTLBuffer> {
+      const uint64_t base = a->cpu_address & ~(page - 1);
+      delta = a->cpu_address - base;
+      const uint64_t len = (delta + std::max<uint64_t>(a->size, 1) + page - 1) & ~(page - 1);
+      return [d->mtl newBufferWithBytesNoCopy:(void *)(uintptr_t)base length:(NSUInteger)len
+                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
+                                  deallocator:nil];
+    };
+    const uint64_t sys_page = std::max<uint64_t>(4096ull, (uint64_t)getpagesize());
+    b = try_import(sys_page);
+    if (!b && sys_page != 4096ull) b = try_import(4096ull);
+    if (!b && sys_page != 16384ull) b = try_import(16384ull);
+    if (!b) return D3DMTL_E_OUTOFMEMORY;
+    d->add(b);
+    d->register_buffer(b);
+    a->placed = 1;
+    a->gpu_address = b.gpuAddress + delta;
+    a->cpu_address = a->cpu_address;
+    a->buffer = retain(b);
+    return D3DMTL_OK;
+  }
+  if (a->sparse) {
     if (@available(macOS 26.4, *)) {
       const uint64_t len = (std::max<uint64_t>(a->size, 65536) + 65535) & ~65535ull;
       b = [d->mtl newBufferWithLength:len options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked
@@ -294,7 +317,7 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
     a->buffer = retain(b);
     return D3DMTL_OK;
   }
-  if (a->heap && !host_shared) { // a placed resource: in the heap at its offset (its memory may alias other resources')
+  if (a->heap && !host_shared) {
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     const uint64_t at = a->heap_offset + heap_pad(heap);
     const MTLStorageMode want_mode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
@@ -303,7 +326,7 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
     if (b) a->placed = 1;
     else placed_fallback("buffer", a->size, a->heap_offset, heap.size);
   }
-  if (!b && host_shared) { // memory the PE side can reach (the guest's), wrapped without a copy
+  if (!b && host_shared) {
     const d3d12mtl_host_hooks *h = g_host_hooks;
     const uint64_t page = h->page_size ? h->page_size : 16384;
     const uint64_t len = (padded + page - 1) / page * page;
@@ -325,6 +348,7 @@ uint32_t buffer_create(d3dmtl_buffer_create *a) {
     d->add(b);
   }
   d->register_buffer(b);
+  memory_keeper_track_buffer(d, b);
   a->gpu_address = b.gpuAddress;
   a->cpu_address = a->storage != D3DMTL_STORAGE_SHARED ? 0
                    : g_host_hooks ? g_host_hooks->pe_address(b.contents) : (uint64_t)(uintptr_t)b.contents;
@@ -343,73 +367,118 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   td.pixelFormat = (MTLPixelFormat)a->pixel_format;
   td.width = a->width;
   td.height = a->height;
-  if (a->kind == D3DMTL_TEX_3D) td.depth = a->depth_or_array;
-  else td.arrayLength = a->depth_or_array;
-  td.mipmapLevelCount = a->mip_levels;
+  if (a->kind == D3DMTL_TEX_3D) {
+    td.width = std::min<NSUInteger>(td.width, 2048u);
+    td.height = std::min<NSUInteger>(td.height, 2048u);
+    td.depth = std::min<NSUInteger>(a->depth_or_array, 2048u);
+    NSUInteger m = std::max({td.width, td.height, td.depth});
+    NSUInteger max_mips = 1;
+    while (m > 1) { m >>= 1; max_mips++; }
+    td.mipmapLevelCount = std::min<NSUInteger>(a->mip_levels, max_mips);
+  } else {
+    td.arrayLength = a->depth_or_array;
+    td.mipmapLevelCount = a->mip_levels;
+  }
   td.sampleCount = metal_sample_count(d->mtl, a->sample_count);
   MTLTextureUsage usage = 0;
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_READ) usage |= MTLTextureUsageShaderRead;
   if (a->usage & D3DMTL_TEX_USAGE_SHADER_WRITE) usage |= MTLTextureUsageShaderWrite;
   if (a->usage & D3DMTL_TEX_USAGE_RENDER_TARGET) usage |= MTLTextureUsageRenderTarget;
   if (a->usage & D3DMTL_TEX_USAGE_PIXEL_FORMAT_VIEW) usage |= MTLTextureUsagePixelFormatView;
-  // D3D12MTL_ATOMIC64_EMU=1: a single-level 2D RG32Uint UAV (UE's 64-bit Nanite visibility buffer)
-  // lives in a buffer, so rewritten shaders (dxil_patch.cpp) can reach its words as a raw/ROV buffer.
-  // Compact layout (D3D12MTL_A64_COMPACT=1, default): 256-byte header (row pitch in word 0), texture at
-  // offset 256 with cache-staggered bytesPerRow (58-87% less VRAM, no L1 set aliasing).
+  if (td.sampleCount > 1) usage |= MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
+  if (td.pixelFormat == MTLPixelFormatDepth16Unorm || td.pixelFormat == MTLPixelFormatDepth32Float ||
+      td.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
+    usage |= MTLTextureUsageShaderRead;
+
   if (emulate_atomic64(d) && a->storage != D3DMTL_STORAGE_SHARED && a->pixel_format == MTLPixelFormatRG32Uint &&
-      (usage & MTLTextureUsageShaderWrite) &&
-      a->kind == D3DMTL_TEX_2D && a->mip_levels <= 1 && a->depth_or_array <= 1 && a->sample_count <= 1) {
-    const bool compact = a64_compact();
-    NSUInteger align = std::max<NSUInteger>(kA64HeaderBytes, [d->mtl minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRG32Uint]);
-    NSUInteger pitch = 0, offset = 0;
-    if (compact) {
-      pitch = a64_compact_pitch(a->width);
-      if (pitch % align) pitch = ((pitch + align - 1) / align) * align;
-      offset = align; // 256 on Apple Silicon (alignment is 16)
-    } else if ((uint64_t)a->width * 8 <= a64_pitch()) {
-      pitch = a64_pitch();
-      offset = 0;
-    }
-    const uint64_t size = pitch ? (uint64_t)offset + (uint64_t)pitch * a->height : 0;
-    if (pitch && size <= UINT32_MAX) {
-      if (a->heap_size == UINT64_MAX) { // size query: it gets memory of its own anyway (not placed)
-        a->heap_size = size;
-        a->heap_align = 65536;
+      (usage & MTLTextureUsageShaderWrite) && a->mip_levels <= 1 && a->sample_count <= 1) {
+    const bool is_single_2d = (a->kind == D3DMTL_TEX_2D && a->depth_or_array <= 1);
+    const bool is_other_dim = (a->kind == D3DMTL_TEX_1D || a->kind == D3DMTL_TEX_1D_ARRAY ||
+                               a->kind == D3DMTL_TEX_2D || a->kind == D3DMTL_TEX_2D_ARRAY ||
+                               a->kind == D3DMTL_TEX_3D) &&
+                              !is_single_2d;
+    if (is_single_2d) {
+      const bool compact = a64_compact();
+      NSUInteger align = std::max<NSUInteger>(kA64HeaderBytes, [d->mtl minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatRG32Uint]);
+      NSUInteger pitch = 0, offset = 0;
+      if (compact) {
+        pitch = a64_compact_pitch(a->width);
+        if (pitch % align) pitch = ((pitch + align - 1) / align) * align;
+        offset = align;
+      } else if ((uint64_t)a->width * 8 <= a64_pitch()) {
+        pitch = a64_pitch();
+        offset = 0;
+      }
+      const uint64_t size = pitch ? (uint64_t)offset + (uint64_t)pitch * a->height : 0;
+      if (pitch && size <= UINT32_MAX) {
+        if (a->heap_size == UINT64_MAX) {
+          a->heap_size = size;
+          a->heap_align = 65536;
+          return D3DMTL_OK;
+        }
+        a->placed = 0;
+        id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        if (!buf) return D3DMTL_E_OUTOFMEMORY;
+        td.usage = usage | MTLTextureUsageRenderTarget;
+        td.storageMode = MTLStorageModePrivate;
+        td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:offset bytesPerRow:pitch];
+        if (!t) return D3DMTL_E_OUTOFMEMORY;
+        d->add(buf);
+        d->add(t);
+        d->register_a64_texture(buf.gpuAddress, t);
+        if (compact) {
+          std::lock_guard<std::mutex> g(d->zero_lock);
+          d->a64_init_pending.push_back({buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), size});
+        }
+        atomic64_register_shadow(d, t, buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), a->width, a->height, 1u, false);
+        a->resource_id = t.gpuResourceID._impl;
+        a->texture = retain(t);
+        a->buffer_va = buf.gpuAddress;
+        a->buffer_size = size;
+        static std::atomic<int> logged{0};
+        if (logged++ < 10)
+          BLOG("64-bit atomic emulation: %ux%u RG32Uint UAV texture in a buffer (%s, offset %lu, pitch %lu)", a->width, a->height,
+               compact ? "compact" : "fixed", (unsigned long)offset, (unsigned long)pitch);
         return D3DMTL_OK;
       }
-      a->placed = 0;
-      id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
-      if (!buf) return D3DMTL_E_OUTOFMEMORY;
-      td.usage = usage | MTLTextureUsageRenderTarget;
-      td.storageMode = MTLStorageModePrivate;
-      td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-      id<MTLTexture> t = [buf newTextureWithDescriptor:td offset:offset bytesPerRow:pitch];
-      if (!t) return D3DMTL_E_OUTOFMEMORY;
-      d->add(buf);
-      d->add(t);
-      d->register_a64_texture(buf.gpuAddress, t);
-      if (compact) {
-        std::lock_guard<std::mutex> g(d->zero_lock);
-        d->a64_init_pending.push_back({buf, (uint32_t)pitch, size});
+    } else if (is_other_dim && a->heap_size != UINT64_MAX && !a->heap) {
+      const uint32_t h = std::max<uint32_t>(1u, a->height);
+      const uint32_t dep = std::max<uint32_t>(1u, a->depth_or_array);
+      NSUInteger align = kA64HeaderBytes;
+      NSUInteger row_pitch = std::max<NSUInteger>(align, ((uint64_t)a->width * 8ull + align - 1ull) & ~(align - 1ull));
+      uint64_t slice_pitch = (uint64_t)row_pitch * h;
+      uint64_t size = (uint64_t)align + slice_pitch * dep;
+      if (size <= UINT32_MAX) {
+        id<MTLBuffer> buf = [d->mtl newBufferWithLength:size options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        td.usage = usage;
+        td.storageMode = MTLStorageModePrivate;
+        td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
+        id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
+        if (buf && t) {
+          d->add(buf);
+          d->add(t);
+          atomic64_register_shadow(d, t, buf, (uint32_t)row_pitch, (uint32_t)slice_pitch, a->width, h, dep,
+                                   a->kind == D3DMTL_TEX_3D);
+          {
+            std::lock_guard<std::mutex> g(d->zero_lock);
+            d->a64_init_pending.push_back({buf, (uint32_t)row_pitch, (uint32_t)slice_pitch, size});
+          }
+          a->resource_id = t.gpuResourceID._impl;
+          a->texture = retain(t);
+          a->buffer_va = buf.gpuAddress;
+          a->buffer_size = size;
+          return D3DMTL_OK;
+        }
       }
-      a->resource_id = t.gpuResourceID._impl;
-      a->texture = retain(t);
-      a->buffer_va = buf.gpuAddress;
-      a->buffer_size = size;
-      static std::atomic<int> logged{0};
-      if (logged++ < 10)
-        BLOG("64-bit atomic emulation: %ux%u RG32Uint UAV texture in a buffer (%s, offset %lu, pitch %lu)", a->width, a->height,
-             compact ? "compact" : "fixed", (unsigned long)offset, (unsigned long)pitch);
-      return D3DMTL_OK;
     }
   }
-  const bool size_only = a->heap_size == UINT64_MAX; // D3DMTL_CALL_TEXTURE_SIZE
+  const bool size_only = a->heap_size == UINT64_MAX;
   const bool in_heap = a->heap && !size_only;
-  bool added_rt = false; // render-target usage only for the zero-initialising clear
-  // UAV-only textures are zero-initialised too (see zero_new_textures), which needs a render
-  // pass: common colour formats get render-target usage for that.
+  bool added_rt = false;
+
   if ((usage & MTLTextureUsageShaderWrite) && !(usage & MTLTextureUsageRenderTarget) && a->storage != D3DMTL_STORAGE_SHARED &&
-      !a->heap && !size_only) { // placed textures are not zeroed (D3D12 leaves them undefined; aliases share the memory)
+      !a->heap && !size_only) {
     const auto f = (MTLPixelFormat)a->pixel_format;
     if (f != MTLPixelFormatInvalid && f < 130 && !has_depth(f) && !has_stencil(f)) {
       usage |= MTLTextureUsageRenderTarget;
@@ -419,19 +488,37 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   td.usage = usage;
   td.storageMode = a->storage == D3DMTL_STORAGE_SHARED ? MTLStorageModeShared : MTLStorageModePrivate;
   td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-  if (a->usage & D3DMTL_TEX_USAGE_SPARSE) { // a reserved texture: placement sparse, tiles mapped by UpdateTileMappings
+  if (a->usage & D3DMTL_TEX_USAGE_SPARSE) {
     if (@available(macOS 26.4, *)) {
-      td.placementSparsePageSize = MTLSparsePageSize64;
+      const auto pf = (MTLPixelFormat)a->pixel_format;
+      const bool is_bc = pf >= MTLPixelFormatBC1_RGBA && pf <= MTLPixelFormatBC7_RGBAUnorm_sRGB;
+      const bool npot_bc_tail = is_bc && a->mip_levels > 1 &&
+                                (((a->width & (a->width - 1)) != 0) || ((a->height & (a->height - 1)) != 0));
+      MTLSize ts = [d->mtl sparseTileSizeWithTextureType:td.textureType pixelFormat:td.pixelFormat sampleCount:td.sampleCount
+                                          sparsePageSize:MTLSparsePageSize64];
+      if (!ts.width || !ts.height || !ts.depth) return D3DMTL_E_INVALIDARG;
       td.storageMode = MTLStorageModePrivate;
+      if (!npot_bc_tail) td.placementSparsePageSize = MTLSparsePageSize64;
       id<MTLTexture> t = [d->mtl newTextureWithDescriptor:td];
       if (!t) return D3DMTL_E_OUTOFMEMORY;
       d->add(t);
-      MTLSize ts = [d->mtl sparseTileSizeWithTextureType:td.textureType pixelFormat:td.pixelFormat sampleCount:td.sampleCount
-                                          sparsePageSize:MTLSparsePageSize64];
       a->sparse_tile_w = (uint32_t)ts.width; a->sparse_tile_h = (uint32_t)ts.height; a->sparse_tile_d = (uint32_t)ts.depth;
-      a->first_mip_in_tail = (uint32_t)t.firstMipmapInTail;
-      a->tail_size_bytes = (uint32_t)t.tailSizeInBytes;
-      if (t.tailSizeInBytes > 0) probe_sparse_tail_once(d);
+      if (npot_bc_tail) {
+        uint32_t first_tail = a->mip_levels;
+        for (uint32_t m = 0; m < a->mip_levels; m++) {
+          const uint32_t mw = std::max<uint32_t>(1u, a->width >> m);
+          const uint32_t mh = std::max<uint32_t>(1u, a->height >> m);
+          if (mw < a->sparse_tile_w || mh < a->sparse_tile_h) { first_tail = m; break; }
+        }
+        a->first_mip_in_tail = first_tail;
+        a->tail_size_bytes = first_tail < a->mip_levels ? 65536u : 0u;
+      } else {
+        a->first_mip_in_tail = (uint32_t)t.firstMipmapInTail;
+        a->tail_size_bytes = (uint32_t)t.tailSizeInBytes;
+        if (t.tailSizeInBytes > 0) probe_sparse_tail_once(d);
+      }
+      if (a->usage & D3DMTL_TEX_USAGE_D24_DEPTH) note_d24_depth_texture(t);
+  if (a->usage & D3DMTL_TEX_USAGE_RGB32) note_rgb32_texture(t);
       a->placed = 0;
       a->resource_id = t.gpuResourceID._impl;
       a->texture = retain(t);
@@ -439,13 +526,13 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     }
     return D3DMTL_E_FAIL;
   }
-  // Shader-writable textures without lossless compression: a UAV-written texture read back
-  // through a descriptor returned stale contents while a blit of it saw the written data.
-  if (usage & MTLTextureUsageShaderWrite) {
+
+  const auto tex_pf = (MTLPixelFormat)a->pixel_format;
+  const bool m1_m2_heap_color = d->apple_family < 9 && (in_heap || size_only) && a->sample_count <= 1 && !has_depth(tex_pf) && !has_stencil(tex_pf);
+  if ((usage & MTLTextureUsageShaderWrite) || m1_m2_heap_color) {
     td.allowGPUOptimizedContents = NO;
   } else {
-    // MUL-07: opt-in hardware Lossy RT compression (-dxm-lossy-rt / D3D12MTL_LOSSY_RT=1),
-    // STRICTLY gated on Apple8+ (M2/M3/M4+) — NEVER enabled on Apple7 (M1).
+
     static const bool want_lossy_rt = getenv("D3D12MTL_LOSSY_RT") && atoi(getenv("D3D12MTL_LOSSY_RT")) != 0;
     const auto pf = (MTLPixelFormat)a->pixel_format;
     const bool lossy_fmt = pf == MTLPixelFormatRGBA8Unorm || pf == MTLPixelFormatRGBA8Unorm_sRGB ||
@@ -471,23 +558,38 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     id<MTLHeap> heap = borrow<id<MTLHeap>>(a->heap);
     if (heap.storageMode == td.storageMode) t = [heap newTextureWithDescriptor:td offset:a->heap_offset + heap_pad(heap)];
     if (t) {
+      if (a->usage & D3DMTL_TEX_USAGE_D24_DEPTH) note_d24_depth_texture(t);
+  if (a->usage & D3DMTL_TEX_USAGE_RGB32) note_rgb32_texture(t);
       a->placed = 1;
       a->resource_id = t.gpuResourceID._impl;
       a->texture = retain(t);
-      return D3DMTL_OK; // the heap is resident; no zeroing
+      return D3DMTL_OK;
     }
     placed_fallback("texture", [d->mtl heapTextureSizeAndAlignWithDescriptor:td].size, a->heap_offset, heap.size);
   }
   if (exceeds_working_set_cap(d, (uint64_t)[d->mtl heapTextureSizeAndAlignWithDescriptor:td].size))
     return D3DMTL_E_OUTOFMEMORY;
-  t = [d->mtl newTextureWithDescriptor:td];
-  if (!t && added_rt) { // a format Metal will not render to: no zeroing clear then
-    usage &= ~MTLTextureUsageRenderTarget;
-    td.usage = usage;
+  const bool want_shared = (a->usage & D3DMTL_TEX_USAGE_SHARED) != 0 && !in_heap;
+  if (want_shared) {
+    td.storageMode = MTLStorageModePrivate;
+    t = [d->mtl newSharedTextureWithDescriptor:td];
+    if (!t && added_rt) {
+      usage &= ~MTLTextureUsageRenderTarget;
+      td.usage = usage;
+      t = [d->mtl newSharedTextureWithDescriptor:td];
+    }
+  } else {
     t = [d->mtl newTextureWithDescriptor:td];
+    if (!t && added_rt) {
+      usage &= ~MTLTextureUsageRenderTarget;
+      td.usage = usage;
+      t = [d->mtl newTextureWithDescriptor:td];
+    }
   }
   if (!t) return D3DMTL_E_OUTOFMEMORY;
   d->add(t);
+  if (a->usage & D3DMTL_TEX_USAGE_D24_DEPTH) note_d24_depth_texture(t);
+  if (a->usage & D3DMTL_TEX_USAGE_RGB32) note_rgb32_texture(t);
   if ((usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate) {
     std::lock_guard<std::mutex> g(d->zero_lock);
     d->zero_pending.push_back(t);
@@ -557,7 +659,6 @@ static uint32_t texture_subresource_io(d3dmtl_texture_subresource_io *a, bool wr
     return D3DMTL_OK;
   }
 
-  // Private texture fallback: drain pending zero-clear if this texture is queued, then stage via shared MTLBuffer.
   {
     bool pending = false;
     {
@@ -627,16 +728,15 @@ static uint32_t texture_subresource_io(d3dmtl_texture_subresource_io *a, bool wr
 uint32_t texture_write_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, true); }
 uint32_t texture_read_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, false); }
 
-// Frees the graves whose queues have finished the work submitted before the destroy.
-// Snapshots grow monotonically per queue, so the oldest graves finish first.
 void reap_graves(Device *d) {
+  bool reaped = false;
   {
   std::lock_guard<std::mutex> g(d->grave_lock);
   while (!d->graves.empty()) {
     const Device::Grave &gr = d->graves.front();
     bool done = true;
     for (auto &w : gr.wait) {
-      if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue; // queue gone
+      if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue;
       uint64_t target = std::min<uint64_t>(w.second, w.first->submits);
       if (w.first->timeline.signaledValue < target) { done = false; break; }
     }
@@ -644,8 +744,10 @@ void reap_graves(Device *d) {
     d->remove(borrow<id<MTLAllocation>>(gr.h));
     release(gr.h);
     d->graves.pop_front();
+    reaped = true;
   }
   }
+  if (reaped) d->commit_residency();
   view_pool_reap(d);
 }
 
@@ -659,6 +761,7 @@ void device_bury(Device *d, id<MTLAllocation> obj) {
 
 uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a) {
   Queue *q = que(a->queue);
+  flush_batched_cbs(q);
   std::lock_guard<QueueMutex> g(q->lock);
   if (@available(macOS 26.4, *)) {
     flush_queue_waits_now(q);
@@ -669,18 +772,26 @@ uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a) {
     if (a->is_buffer) {
       id<MTLBuffer> buf = borrow<id<MTLBuffer>>(a->resource);
       std::vector<MTL4UpdateSparseBufferMappingOperation> m(a->count);
-      for (uint32_t i = 0; i < a->count; i++)
+      bool any_unmap = false;
+      for (uint32_t i = 0; i < a->count; i++) {
+        if (!ops[i].map) any_unmap = true;
         m[i] = {mode(ops[i].map), NSMakeRange(ops[i].buf_offset, ops[i].buf_count), (NSUInteger)ops[i].heap_offset};
+      }
       if (!m.empty()) [q->mtl updateBufferMappings:buf heap:heap operations:m.data() count:m.size()];
+      if (any_unmap) q->invalidate_allocators_for_sparse_unmap();
     } else {
       id<MTLTexture> tex = borrow<id<MTLTexture>>(a->resource);
+      if (!tex.isSparse) return D3DMTL_OK;
       std::vector<MTL4UpdateSparseTextureMappingOperation> m(a->count);
+      bool any_unmap = false;
       for (uint32_t i = 0; i < a->count; i++) {
+        if (!ops[i].map) any_unmap = true;
         const bool tail = ops[i].level == tex.firstMipmapInTail;
         m[i] = {mode(ops[i].map), MTLRegionMake3D(ops[i].x, tail ? 0 : ops[i].y, ops[i].z, ops[i].w, tail ? 1 : ops[i].h, ops[i].d),
                 (NSUInteger)ops[i].level, (NSUInteger)ops[i].slice, (NSUInteger)ops[i].heap_offset};
       }
       if (!m.empty()) [q->mtl updateTextureMappings:tex heap:heap operations:m.data() count:m.size()];
+      if (any_unmap) q->invalidate_allocators_for_sparse_unmap();
     }
     q->sparse_dirty.store(true, std::memory_order_release);
     return D3DMTL_OK;
@@ -690,6 +801,7 @@ uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a) {
 
 uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a) {
   Queue *q = que(a->queue);
+  flush_batched_cbs(q);
   std::lock_guard<QueueMutex> g(q->lock);
   if (@available(macOS 26.4, *)) {
     flush_queue_waits_now(q);
@@ -702,6 +814,7 @@ uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a) {
       if (!m.empty()) [q->mtl copyBufferMappingsFromBuffer:src toBuffer:dst operations:m.data() count:m.size()];
     } else {
       id<MTLTexture> src = borrow<id<MTLTexture>>(a->src), dst = borrow<id<MTLTexture>>(a->dst);
+      if (!src.isSparse || !dst.isSparse) return D3DMTL_OK;
       std::vector<MTL4CopySparseTextureMappingOperation> m(a->count);
       for (uint32_t i = 0; i < a->count; i++) {
         const bool stail = ops[i].src_level == src.firstMipmapInTail, dtail = ops[i].dst_level == dst.firstMipmapInTail;
@@ -726,24 +839,39 @@ uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
     id obj = borrow<id>(a->resource);
     if ([obj conformsToProtocol:@protocol(MTLTexture)]) {
       id<MTLTexture> t = (id<MTLTexture>)obj;
+      shared_texture_on_destroy(a->resource);
+      {
+        std::lock_guard<std::mutex> zg(d->zero_lock);
+        auto &zp = d->zero_pending;
+        zp.erase(std::remove(zp.begin(), zp.end(), t), zp.end());
+      }
+      forget_d24_depth_texture(t);
+      forget_rgb32_texture(t);
+      atomic64_unregister_shadow(d, t);
       if (t.buffer && t.textureType == MTLTextureType2D && t.pixelFormat == MTLPixelFormatRG32Uint &&
           d->unregister_a64_texture(t.buffer.gpuAddress, t)) {
-        // texture_create() added both t.buffer and t to d->residency; bury t.buffer too so
-        // reap_graves() removes it from MTLResidencySet and releases the 15-67 MB backing buffer.
+
         a64_buf = t.buffer;
       }
     } else if ([obj conformsToProtocol:@protocol(MTLBuffer)]) {
       id<MTLBuffer> b = (id<MTLBuffer>)obj;
+      memory_keeper_untrack_buffer(d, b);
       d->unregister_buffer(b);
       if (d->mtl.supportsRaytracing) {
-        // acceleration structures built at addresses inside this buffer
+
         const uint64_t lo = b.gpuAddress, hi = lo + b.length;
         std::vector<id<MTLAccelerationStructure>> dead;
         {
           std::lock_guard<std::mutex> g(d->as_lock);
           for (auto it = d->as_by_va.begin(); it != d->as_by_va.end();) {
-            if (it->first >= lo && it->first < hi) { dead.push_back(it->second); it = d->as_by_va.erase(it); }
-            else ++it;
+            id<MTLBuffer> alive = nil;
+            uint64_t alive_off = 0;
+            if (it->first >= lo && it->first < hi && !d->find_buffer(it->first, &alive, &alive_off)) {
+              dead.push_back(it->second);
+              it = d->as_by_va.erase(it);
+            } else {
+              ++it;
+            }
           }
         }
         for (auto as : dead) as_bury(d, as);
@@ -756,7 +884,7 @@ uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
   {
     std::lock_guard<std::mutex> g(d->grave_lock);
     Device::Grave gr{a->resource, {}};
-    // +1: a submit may be encoding on another thread right now
+
     for (Queue *q : d->queues) gr.wait.push_back({q, q->submits + 1});
     if (a64_buf) {
       Device::Grave buf_gr{retain(a64_buf), gr.wait};
@@ -777,22 +905,68 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
   uint64_t base = a->offset & ~(uint64_t)(align - 1);
   uint32_t elem_off = (uint32_t)((a->offset - base) / a->element_size);
   NSUInteger width = (NSUInteger)a->elements + elem_off;
-  if (typed_offset_fix()) {
-    // The shaders decode (width & 15) as element offset and (width & 16) as RGB32 emulation
-    // (dxil_patch.cpp): width = 32 k + tag, k as small as covers the view within the buffer.
-    const bool rgb32 = (a->flags & D3DMTL_BUF_VIEW_RGB32) != 0;
-    const uint32_t tag = elem_off | (rgb32 ? 16u : 0u);
+  const bool rgb32 = (a->flags & D3DMTL_BUF_VIEW_RGB32) != 0;
+  bool rgb32_pad16 = false;
+  if (elem_off != 0 || rgb32) {
+    if (!d->uses_tbo_offset.exchange(true, std::memory_order_acq_rel) && typed_offset_fix()) {
+      std::vector<Device::PreTboView> upgrade;
+      {
+        std::lock_guard<std::mutex> pg(d->pre_tbo_lock);
+        upgrade.swap(d->pre_tbo_views);
+      }
+      if (@available(macOS 26.0, *)) {
+        for (const auto &pv : upgrade) {
+          if (!pv.buf || !pv.pool || !pv.element_size) continue;
+          NSUInteger pa = [d->mtl minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)pv.pixel_format];
+          const NSUInteger max_pw = (pv.buf.length - pv.base) / pv.element_size;
+          const NSUInteger pneed = pv.elements;
+          NSUInteger pk = pneed > 0 ? (pneed + 31) / 32 : 0;
+          if (32 * pk > max_pw) pk = max_pw / 32;
+          if (!pk || 32 * pk > max_pw) continue;
+          const NSUInteger pw = 32 * pk;
+          MTLTextureDescriptor *ptd = [MTLTextureDescriptor
+              textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)pv.pixel_format
+                                               width:pw
+                                     resourceOptions:pv.buf.resourceOptions
+                                               usage:MTLTextureUsageShaderRead | (pv.writable ? MTLTextureUsageShaderWrite : 0)];
+          if (!pv.writable) {
+            if (pv.flags & D3DMTL_BUF_VIEW_ALPHA_ONE)
+              ptd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                          MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
+            else if (pv.flags & D3DMTL_BUF_VIEW_B4G4R4A4)
+              ptd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                          MTLTextureSwizzleAlpha, MTLTextureSwizzleRed);
+          }
+          const NSUInteger prow = (NSUInteger)(((uint64_t)pw * (uint64_t)pv.element_size + (uint64_t)pa - 1ull) & ~(uint64_t)(pa - 1ull));
+          [pv.pool setTextureViewFromBuffer:pv.buf descriptor:ptd offset:pv.base bytesPerRow:prow atIndex:pv.slot];
+        }
+      }
+    }
+  }
+  if (typed_offset_fix() && d->uses_tbo_offset.load(std::memory_order_acquire)) {
     const NSUInteger max_w = (buf.length - base) / a->element_size;
     const NSUInteger need = (NSUInteger)a->elements + elem_off;
-    NSUInteger k = need > tag ? (need - tag + 31) / 32 : 0;
-    if (32 * k + tag > max_w) k = max_w >= tag ? (max_w - tag) / 32 : 0;
-    if (32 * k + tag <= max_w && (k || rgb32)) {
-      width = 32 * k + tag;
-    } else if ((width & 31) != tag) {
-      static std::atomic<int> n{0};
-      if (n++ < 10)
-        BERR("typed buffer view: %u elements at offset %u (rgb32=%d) do not fit a 32 k + %u width in a %lu-byte buffer",
-             a->elements, elem_off, (int)rgb32, tag, (unsigned long)buf.length);
+    if (rgb32) {
+      if ((need & 16u) != 0u) {
+        width = need;
+      } else if (need + 16u <= max_w) {
+        width = need + 16u;
+        rgb32_pad16 = true;
+      } else {
+        width = need;
+      }
+    } else {
+      const uint32_t tag = elem_off;
+      NSUInteger k = need > tag ? (need - tag + 31) / 32 : 0;
+      if (32 * k + tag > max_w) k = max_w >= tag ? (max_w - tag) / 32 : 0;
+      if (32 * k + tag <= max_w && k) {
+        width = 32 * k + tag;
+      } else if ((width & 31) != tag) {
+        static std::atomic<int> n{0};
+        if (n++ < 10)
+          BERR("typed buffer view: %u elements at offset %u (rgb32=%d) do not fit a 32 k + %u width in a %lu-byte buffer",
+               a->elements, elem_off, (int)rgb32, tag, (unsigned long)buf.length);
+      }
     }
   }
   MTLTextureDescriptor *td = [MTLTextureDescriptor
@@ -800,7 +974,20 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
                                        width:width
                              resourceOptions:buf.resourceOptions
                                        usage:MTLTextureUsageShaderRead | (a->writable ? MTLTextureUsageShaderWrite : 0)];
-  NSUInteger row = (width * a->element_size + align - 1) & ~(NSUInteger)(align - 1);
+  if (!a->writable) {
+    if (rgb32)
+      td.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed,
+                                                 (elem_off & 1u) ? MTLTextureSwizzleOne : MTLTextureSwizzleZero,
+                                                 (elem_off & 2u) ? MTLTextureSwizzleOne : MTLTextureSwizzleZero,
+                                                 rgb32_pad16 ? MTLTextureSwizzleOne : MTLTextureSwizzleZero);
+    else if (a->flags & D3DMTL_BUF_VIEW_ALPHA_ONE)
+      td.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleRed, MTLTextureSwizzleGreen,
+                                                 MTLTextureSwizzleBlue, MTLTextureSwizzleOne);
+    else if (a->flags & D3DMTL_BUF_VIEW_B4G4R4A4)
+      td.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleGreen, MTLTextureSwizzleBlue,
+                                                 MTLTextureSwizzleAlpha, MTLTextureSwizzleRed);
+  }
+  NSUInteger row = (NSUInteger)(((uint64_t)width * (uint64_t)a->element_size + (uint64_t)align - 1ull) & ~(uint64_t)(align - 1ull));
   if (view_pool_enabled()) {
     if (@available(macOS 26.0, *)) {
       id<MTLTextureViewPool> pool = nil;
@@ -809,6 +996,12 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
       if (view_pool_alloc_slot(d, &pool, &slab_idx, &slot, &vh)) {
         MTLResourceID rid = [pool setTextureViewFromBuffer:buf descriptor:td offset:base bytesPerRow:row atIndex:slot];
         if (rid._impl != 0) {
+          if (typed_offset_fix() && !d->uses_tbo_offset.load(std::memory_order_acquire) && elem_off == 0 && !rgb32) {
+            std::lock_guard<std::mutex> pg(d->pre_tbo_lock);
+            if (!d->uses_tbo_offset.load(std::memory_order_acquire) && d->pre_tbo_views.size() < 4096) {
+              d->pre_tbo_views.push_back({buf, pool, base, a->pixel_format, a->element_size, a->elements, a->flags, slot, a->writable != 0});
+            }
+          }
           static std::atomic<int> logged{0};
           if (logged++ < 50)
             BLOG("typed buffer view (pool): format %u, offset %llu, alignment %lu -> view at %llu + %u elements",
@@ -831,7 +1024,7 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
     return D3DMTL_E_INVALIDARG;
   }
   static std::atomic<int> logged{0};
-  if (logged++ < 50) // UE creates these every frame
+  if (logged++ < 50)
     BLOG("typed buffer view: format %u, offset %llu, alignment %lu -> view at %llu + %u elements", a->pixel_format,
          (unsigned long long)a->offset, (unsigned long)align, (unsigned long long)base, elem_off);
   a->resource_id = t.gpuResourceID._impl;
@@ -852,6 +1045,73 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   if (a->level_count == 0 || (uint64_t)a->level_start + a->level_count > total_mips) return D3DMTL_E_INVALIDARG;
   if (a->slice_count == 0 || (uint64_t)a->slice_start + a->slice_count > total_slices) return D3DMTL_E_INVALIDARG;
   const bool need_object = (a->view & D3DMTL_TEX_VIEW_NEED_OBJECT) != 0;
+  const bool has_swizzle = (a->view & D3DMTL_TEX_VIEW_HAS_SWIZZLE) != 0;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+  const bool is_depth_srv = !need_object &&
+                            (a->pixel_format == MTLPixelFormatDepth16Unorm ||
+                             a->pixel_format == MTLPixelFormatDepth32Float ||
+                             a->pixel_format == MTLPixelFormatDepth24Unorm_Stencil8 ||
+                             a->pixel_format == MTLPixelFormatDepth32Float_Stencil8);
+#pragma clang diagnostic pop
+  auto decode_swizzle = [&]() -> MTLTextureSwizzleChannels {
+    if (a->pixel_format == MTLPixelFormatX32_Stencil8 || is_depth_srv) {
+      MTLTextureSwizzle base[4] = {
+          is_depth_srv ? MTLTextureSwizzleRed : MTLTextureSwizzleZero,
+          is_depth_srv ? MTLTextureSwizzleZero : MTLTextureSwizzleRed,
+          MTLTextureSwizzleZero,
+          MTLTextureSwizzleOne,
+      };
+      if (!has_swizzle) return MTLTextureSwizzleChannelsMake(base[0], base[1], base[2], base[3]);
+      const uint32_t sw = (uint32_t)((a->view >> 16) & 0xfffu);
+      auto pick = [&](uint32_t c) -> MTLTextureSwizzle {
+        if (c < 4) return base[c];
+        return c == 4 ? MTLTextureSwizzleZero : MTLTextureSwizzleOne;
+      };
+      return MTLTextureSwizzleChannelsMake(pick(sw & 7u), pick((sw >> 3) & 7u), pick((sw >> 6) & 7u), pick((sw >> 9) & 7u));
+    }
+    if (!has_swizzle) return MTLTextureSwizzleChannelsDefault;
+    const uint32_t sw = (uint32_t)((a->view >> 16) & 0xfffu);
+    auto lane = [](uint32_t c) -> MTLTextureSwizzle {
+      switch (c) {
+      case 0: return MTLTextureSwizzleRed;
+      case 1: return MTLTextureSwizzleGreen;
+      case 2: return MTLTextureSwizzleBlue;
+      case 3: return MTLTextureSwizzleAlpha;
+      case 4: return MTLTextureSwizzleZero;
+      default: return MTLTextureSwizzleOne;
+      }
+    };
+    return MTLTextureSwizzleChannelsMake(lane(sw & 7u), lane((sw >> 3) & 7u), lane((sw >> 6) & 7u), lane((sw >> 9) & 7u));
+  };
+  const MTLTextureSwizzleChannels sw_ch = decode_swizzle();
+  const bool use_swizzle = has_swizzle || a->pixel_format == MTLPixelFormatX32_Stencil8 || is_depth_srv;
+  MTLTextureType eff_type = (MTLTextureType)a->texture_type;
+  if (t.sampleCount == 1) {
+    if (eff_type == MTLTextureType2DMultisample) eff_type = MTLTextureType2D;
+    else if (eff_type == MTLTextureType2DMultisampleArray) eff_type = MTLTextureType2DArray;
+  }
+  if ((a->view & D3DMTL_TEX_VIEW_HAS_MIN_LOD_ZERO) != 0) {
+    const uint32_t zero_mips = (uint32_t)((a->view >> 32) & 0xffu);
+    if (min_lod_shadow_create(d, t, (MTLPixelFormat)a->pixel_format, eff_type, a->level_start, a->level_count,
+                              a->slice_start, a->slice_count, zero_mips, use_swizzle, sw_ch, &a->view, &a->resource_id)) {
+      g_views_made.fetch_add(1, std::memory_order_relaxed);
+      g_views_object.fetch_add(1, std::memory_order_relaxed);
+      return D3DMTL_OK;
+    }
+  }
+  if (bc_cast_shadow_create(d, t, (MTLPixelFormat)a->pixel_format, eff_type, a->level_start, a->level_count,
+                            a->slice_start, a->slice_count, use_swizzle, sw_ch, &a->view, &a->resource_id)) {
+    g_views_made.fetch_add(1, std::memory_order_relaxed);
+    g_views_object.fetch_add(1, std::memory_order_relaxed);
+    return D3DMTL_OK;
+  }
+  if (bc_snorm_shadow_create(d, t, (MTLPixelFormat)a->pixel_format, eff_type, a->level_start, a->level_count,
+                             a->slice_start, a->slice_count, use_swizzle, sw_ch, &a->view, &a->resource_id)) {
+    g_views_made.fetch_add(1, std::memory_order_relaxed);
+    g_views_object.fetch_add(1, std::memory_order_relaxed);
+    return D3DMTL_OK;
+  }
   if (!need_object && view_pool_enabled()) {
     if (@available(macOS 26.0, *)) {
       id<MTLTextureViewPool> pool = nil;
@@ -860,14 +1120,10 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
       if (view_pool_alloc_slot(d, &pool, &slab_idx, &slot, &vh)) {
         MTLTextureViewDescriptor *vd = [MTLTextureViewDescriptor new];
         vd.pixelFormat = (MTLPixelFormat)a->pixel_format;
-        vd.textureType = (MTLTextureType)a->texture_type;
+        vd.textureType = eff_type;
         vd.levelRange = NSMakeRange(a->level_start, a->level_count);
         vd.sliceRange = NSMakeRange(a->slice_start, a->slice_count);
-        if (a->pixel_format == MTLPixelFormatX32_Stencil8)
-          vd.swizzle = MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleRed,
-                                                     MTLTextureSwizzleZero, MTLTextureSwizzleOne);
-        else
-          vd.swizzle = MTLTextureSwizzleChannelsDefault;
+        vd.swizzle = sw_ch;
         MTLResourceID rid = [pool setTextureView:t descriptor:vd atIndex:slot];
         if (rid._impl != 0) {
           a->resource_id = rid._impl;
@@ -881,15 +1137,14 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
     }
   }
   id<MTLTexture> v;
-  if (a->pixel_format == MTLPixelFormatX32_Stencil8) // D3D12 stencil SRVs return the value in G
-    v = [t newTextureViewWithPixelFormat:MTLPixelFormatX32_Stencil8 textureType:(MTLTextureType)a->texture_type
+  if (use_swizzle)
+    v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format textureType:eff_type
                                   levels:NSMakeRange(a->level_start, a->level_count)
                                   slices:NSMakeRange(a->slice_start, a->slice_count)
-                                 swizzle:MTLTextureSwizzleChannelsMake(MTLTextureSwizzleZero, MTLTextureSwizzleRed,
-                                                                       MTLTextureSwizzleZero, MTLTextureSwizzleOne)];
+                                 swizzle:sw_ch];
   else
     v = [t newTextureViewWithPixelFormat:(MTLPixelFormat)a->pixel_format
-                             textureType:(MTLTextureType)a->texture_type
+                             textureType:eff_type
                                   levels:NSMakeRange(a->level_start, a->level_count)
                                   slices:NSMakeRange(a->slice_start, a->slice_count)];
   if (!v) {
@@ -904,17 +1159,8 @@ uint32_t texture_view_create(d3dmtl_texture_view_create *a) {
   return D3DMTL_OK;
 }
 
-// D3D12_SAMPLER_DESC -> MTLSamplerState usable from argument buffers, cached by description.
 uint32_t sampler_create(d3dmtl_sampler_create *a) {
   Device *d = dev(a->device);
-  static std::mutex &lock = *new std::mutex;
-  static std::vector<std::pair<std::vector<uint8_t>, id<MTLSamplerState>>> cache;
-  std::vector<uint8_t> key((const uint8_t *)&a->filter, (const uint8_t *)&a->resource_id);
-  std::lock_guard<std::mutex> g(lock);
-  for (auto &e : cache)
-    if (e.first == key) { a->resource_id = e.second.gpuResourceID._impl; return D3DMTL_OK; }
-
-  // V5: driver-level 16x Anisotropic Filtering override (D3D12MTL_FORCE_AF) & LOD bias (D3D12MTL_LOD_BIAS).
   static const uint32_t force_af = [] {
     const char *e = getenv("D3D12MTL_FORCE_AF");
     if (!e) e = getenv("TESSERA_FORCE_AF");
@@ -931,13 +1177,12 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
   sd.mipFilter = (f & 0x1) ? MTLSamplerMipFilterLinear : MTLSamplerMipFilterNearest;
   sd.magFilter = (f & 0x4) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
   sd.minFilter = (f & 0x10) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
-  uint32_t reduction = (f >> 7) & 3; // 1 = comparison (2/3 = min/max: not on Metal)
-  if (f & 0x40) { // anisotropic
+  uint32_t reduction = (f >> 7) & 3;
+  if (f & 0x40) {
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     sd.mipFilter = MTLSamplerMipFilterLinear;
     sd.maxAnisotropy = std::clamp<uint32_t>(std::max(a->max_anisotropy, force_af), 1, 16);
   } else if (force_af > 1 && reduction != 1 && (f & 0x15u) != 0u) {
-    // Only upgrade linear-filtered non-comparison samplers (preserves point/LUT/shadow samplers).
     sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
     sd.mipFilter = MTLSamplerMipFilterLinear;
     sd.maxAnisotropy = force_af;
@@ -956,19 +1201,64 @@ uint32_t sampler_create(d3dmtl_sampler_create *a) {
   sd.sAddressMode = mode(a->address_u);
   sd.tAddressMode = mode(a->address_v);
   sd.rAddressMode = mode(a->address_w);
-  // Metal has three border colours; take the nearest.
-  const float *b = a->border_color;
-  sd.borderColor = b[3] < 0.5f ? MTLSamplerBorderColorTransparentBlack
-                 : (b[0] + b[1] + b[2]) > 1.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
-  if (getenv("D3D12MTL_TEST_BORDER_BLACK")) sd.borderColor = MTLSamplerBorderColorOpaqueBlack; // experiment
-  sd.lodMinClamp = std::clamp(a->min_lod + lod_bias, 0.0f, std::max(0.0f, a->max_lod));
-  sd.lodMaxClamp = a->max_lod;
+
+  const bool uint_border = (a->pad & 1u) != 0;
+  const bool non_norm = (a->pad & 2u) != 0;
+  if (uint_border) {
+    uint32_t ub[4] = {};
+    memcpy(ub, a->border_color, sizeof(ub));
+    sd.borderColor = ub[3] == 0 ? MTLSamplerBorderColorTransparentBlack
+                   : (ub[0] | ub[1] | ub[2]) != 0 ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
+  } else {
+    const float *b = a->border_color;
+    sd.borderColor = b[3] < 0.5f ? MTLSamplerBorderColorTransparentBlack
+                   : (b[0] + b[1] + b[2]) > 1.5f ? MTLSamplerBorderColorOpaqueWhite : MTLSamplerBorderColorOpaqueBlack;
+  }
+  if (getenv("D3D12MTL_TEST_BORDER_BLACK")) sd.borderColor = MTLSamplerBorderColorOpaqueBlack;
+  if (non_norm) {
+    sd.normalizedCoordinates = NO;
+    sd.mipFilter = MTLSamplerMipFilterNotMipmapped;
+    sd.maxAnisotropy = 1;
+    sd.lodMinClamp = 0.0f;
+    sd.lodMaxClamp = 0.0f;
+    if (sd.sAddressMode != MTLSamplerAddressModeClampToEdge && sd.sAddressMode != MTLSamplerAddressModeClampToBorderColor)
+      sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+    if (sd.tAddressMode != MTLSamplerAddressModeClampToEdge && sd.tAddressMode != MTLSamplerAddressModeClampToBorderColor)
+      sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+    if (sd.rAddressMode != MTLSamplerAddressModeClampToEdge && sd.rAddressMode != MTLSamplerAddressModeClampToBorderColor)
+      sd.rAddressMode = MTLSamplerAddressModeClampToEdge;
+  } else {
+    const float min_lod = std::clamp(a->min_lod + lod_bias, 0.0f, 16.0f);
+    const float max_lod = std::clamp(a->max_lod, min_lod, 16.0f);
+    sd.lodMinClamp = min_lod;
+    sd.lodMaxClamp = max_lod;
+  }
   sd.supportArgumentBuffers = YES;
+
+  struct SamplerKey {
+    uintptr_t dev_ptr;
+    uint32_t mip, mag, min, aniso, cmp, s, t, r, border, norm;
+    uint32_t lod_min_bits, lod_max_bits;
+    bool operator==(const SamplerKey &) const = default;
+  };
+  uint32_t min_bits = 0, max_bits = 0;
+  float lmin = sd.lodMinClamp, lmax = sd.lodMaxClamp;
+  memcpy(&min_bits, &lmin, 4);
+  memcpy(&max_bits, &lmax, 4);
+  SamplerKey sk{(uintptr_t)(__bridge void *)d->mtl, (uint32_t)sd.mipFilter, (uint32_t)sd.magFilter,
+                (uint32_t)sd.minFilter, (uint32_t)sd.maxAnisotropy, (uint32_t)sd.compareFunction,
+                (uint32_t)sd.sAddressMode, (uint32_t)sd.tAddressMode, (uint32_t)sd.rAddressMode,
+                (uint32_t)sd.borderColor, (uint32_t)sd.normalizedCoordinates, min_bits, max_bits};
+  static std::mutex &lock = *new std::mutex;
+  static std::vector<std::pair<SamplerKey, id<MTLSamplerState>>> cache;
+  std::lock_guard<std::mutex> g(lock);
+  for (auto &e : cache)
+    if (e.first == sk) { a->resource_id = e.second.gpuResourceID._impl; return D3DMTL_OK; }
   id<MTLSamplerState> s = [d->mtl newSamplerStateWithDescriptor:sd];
   if (!s) return D3DMTL_E_FAIL;
-  cache.emplace_back(key, s);
+  cache.emplace_back(sk, s);
   a->resource_id = s.gpuResourceID._impl;
   return D3DMTL_OK;
 }
 
-} // namespace d3d12mtl::backend
+}

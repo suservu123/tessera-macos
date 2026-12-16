@@ -1,4 +1,3 @@
-// d3d12mtl — ARM64EC -> pure x86-64 frontend dispatch table. SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
 #if defined(__arm64ec__) || defined(_M_ARM64EC)
@@ -24,17 +23,26 @@ struct X64FrontendTable {
   uint64_t (*pd3d12mtl_debug_backend_calls)(void);
   HRESULT(WINAPI *pd3d12mtl_create_swapchain)(IUnknown *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC1 *,
                                               IDXGISwapChain1 **);
+  HRESULT(WINAPI *pd3d12mtl_create_swapchain_fs)(IUnknown *, IDXGIFactory *, HWND, const DXGI_SWAP_CHAIN_DESC1 *,
+                                                 const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *, IDXGISwapChain1 **);
+  HRESULT(WINAPI *pd3d12mtl_create_swapchain_composition)(IUnknown *, IDXGIFactory *, const DXGI_SWAP_CHAIN_DESC1 *,
+                                                          IDXGISwapChain1 **);
+  BOOL(WINAPI *pd3d12mtl_hwnd_flip_acquire)(HWND);
+  void(WINAPI *pd3d12mtl_hwnd_flip_release)(HWND);
   HRESULT(WINAPI *pd3d12mtl_adapter_info)(d3dmtl_device_create *);
   void(WINAPI *pd3d12mtl_set_output_color_space)(int);
   void(WINAPI *pd3d12mtl_set_reflex_latency)(int);
   uint32_t(WINAPI *pd3d12mtl_get_present_hold_us)(uint64_t *);
   void(WINAPI *pd3d12mtl_set_reflex_mode)(int);
   void(WINAPI *pd3d12mtl_note_reflex_sleep)(uint32_t);
+  HRESULT(WINAPI *pd3d12mtl_on12_export_resource)(IUnknown *, char[64], uint8_t *, uint64_t *, D3D12_RESOURCE_DESC *,
+                                                  D3D12_HEAP_TYPE *);
+  HRESULT(WINAPI *pd3d12mtl_on12_export_fence)(IUnknown *, char[64]);
 };
 
 const X64FrontendTable *x64_frontend();
 
-} // namespace d3d12mtl
+}
 
 #define D3D12MTL_X64_FWD(fn, ...)                                                                                      \
   do {                                                                                                                 \

@@ -1,4 +1,3 @@
-/* SM50 (airconv) stubs for the native test build: the tests exercise the Metal 4 encoders, not shader conversion. */
 #include "airconv_public.h"
 
 AIRCONV_API int SM50Initialize(const void *b, size_t n, sm50_shader_t *s, struct MTL_SHADER_REFLECTION *r, sm50_error_t *e) { return 1; }

@@ -1,8 +1,3 @@
-// Tessera shared Metal 4 Post-Processing, Frame Generation (built-in DXM-FG Next v3.2 +
-// legacy ANR FG-V.B20 fallback), HDR10 PQ->EDR, Metal HUD & Present Watchdog Engine.
-// Reuses DXM-SR / FXAA kernels from src/backend/metalfx_cnn.inc, built-in DxmFgRuntime from
-// src/backend/dxm_fg_next.mm, and legacy anr::Runtime from src/backend/anr_runtime.mm.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
@@ -101,7 +96,6 @@ inline void device_bury(Device *d, id<MTLAllocation> a) {
   if (d && a) d->remove(a);
 }
 
-// Directly reuse DXM-SR (v4, v5, MS2L-C8, V4.1) + FXAA 3.11 shaders and pre-trained weights.
 #include "metalfx_cnn.inc"
 
 NSString *const kPostPresentSource = @R"(
@@ -265,11 +259,9 @@ kernel void fg_pq_to_scrgb(texture2d<float, access::read> src [[texture(0)]],
 }
 )";
 
-// ---- App Lifecycle Guard (Cmd+Tab protection, safe against dylib teardown) ----
 std::atomic<bool> g_app_active{true};
 std::atomic<uint32_t> g_post_shader_tasks{0};
 
-// ---- Metal Performance HUD custom labels (unified minimal & -dxm-hud-opt layout) ----
 struct HudState {
   std::string api_label;
   std::string backend_label = "Metal 4";
@@ -321,7 +313,7 @@ struct HudState {
     char b[96];
     std::vector<tessera_hud::HudLine> lines;
     if (!detail) {
-      // Minimal gaming HUD (3-6 lines):
+
       lines.push_back({"io.github.tessera-macos.api", api, shader_buf,
                        compiling ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, 0.0, cpu_w, false);
@@ -340,7 +332,7 @@ struct HudState {
         lines.push_back({"io.github.tessera-macos.hdr", "HDR", hdr_mode == 2 ? "HDR10" : "scRGB", tessera_hud::kHudGreen});
       }
     } else {
-      // Full optimization HUD (-dxm-hud-opt):
+
       lines.push_back({"io.github.tessera-macos.api", api, shader_buf,
                        compiling ? tessera_hud::kHudOrange : UINT32_MAX});
       tessera_hud::format_pct_power(b, sizeof(b), cpu_pct, cpu_mhz, cpu_w, true);
@@ -430,7 +422,7 @@ struct FlowFgState {
   std::unique_ptr<anr::Runtime> anr_rt;
 };
 
-} // namespace tessera_post_internal
+}
 
 using namespace tessera_post_internal;
 
@@ -469,7 +461,6 @@ struct TesseraPost {
   double last_present_t = 0.0;
   double dt_ema = 1.0 / 60.0;
 
-  // Private copy + FXAA + MetalFX 4 Spatial + DXM-SR scratch textures
   id<MTLTexture> priv_src = nil;
   id<MTLTexture> aa_tex = nil;
   id<MTL4FXSpatialScaler> up_sc = nil;
@@ -477,7 +468,6 @@ struct TesseraPost {
   id<MTLTexture> up_sr = nil;
   id<MTLFence> up_fence = nil;
 
-  // Optical Flow + Frame Generation (built-in DXM-FG Next v3.2 default, legacy ANR fallback)
   std::unique_ptr<FlowFgState> fg;
 
   id obs_resign = nil;
@@ -612,7 +602,7 @@ bool ensure_fg_state(TesseraPost *P, uint32_t w, uint32_t h, TesseraColorSpace c
   MTLPixelFormat fg_cfmt = (enc == anr::Encoding::PQ10) ? MTLPixelFormatRGB10A2Unorm
                          : (enc == anr::Encoding::SCRGB16) ? MTLPixelFormatRGBA16Float
                          : MTLPixelFormatRGBA8Unorm;
-  // GAP-D-02: when scRGB runs through DxmFgRuntime via PQ round-trip, use perceptual RGB10A2Unorm internally.
+
   MTLPixelFormat rt_cfmt = F->scrgb_pq ? MTLPixelFormatRGB10A2Unorm : fg_cfmt;
 
   std::string err_str;
@@ -808,7 +798,7 @@ void present_single_texture(TesseraPost *P, id<MTLTexture> tex, id<CAMetalDrawab
   }
 }
 
-} // namespace
+}
 
 extern "C" {
 
@@ -877,7 +867,7 @@ TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, cons
   P->hud.api_label = P->api_label_str;
 
   NSError *err = nil;
-  // MUL-04: reuse caller's or per-MTLDevice shared MTL4Compiler to prevent duplicate compilers per device.
+
   static char kPostSharedCompilerKey = 0;
   static std::mutex &post_comp_lock = *new std::mutex;
   if (P->cfg.shared_compiler) {
@@ -933,7 +923,6 @@ TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, cons
   layer.allowsNextDrawableTimeout = YES;
   layer.displaySyncEnabled = P->cfg.allow_tearing ? NO : YES;
 
-  // Background Present Watchdog thread (1 s default, or test_stall_ms when testing stall recovery).
   P->watchdog_thread = std::thread([P] {
     const double limit_s = P->cfg.test_stall_ms > 0 ? (P->cfg.test_stall_ms / 1000.0) : 1.0;
     const useconds_t sleep_us = P->cfg.test_stall_ms > 0 ? 10000 : 100000;
@@ -984,7 +973,7 @@ void tessera_post_wait_event(TesseraPost *P, id<MTLSharedEvent> event, uint64_t 
 
 static void refresh_post_edr_headroom(TesseraPost *P, bool force = false) {
   if (!P || !P->hdr_params) return;
-  // Preserve deterministic 4.0x headroom for headless probe tests unless explicitly overridden.
+
   const char *ov = getenv("TESSERA_POST_HDR_HEADROOM");
   if (!ov) ov = getenv("D3D12MTL_HDR_HEADROOM");
   if (ov && atof(ov) >= 1.0) {
@@ -1019,7 +1008,7 @@ static void refresh_post_edr_headroom(TesseraPost *P, bool force = false) {
   const float tonemap = getenv("D3D12MTL_HDR_TONEMAP") ? (float)atof(getenv("D3D12MTL_HDR_TONEMAP")) : 1.0f;
   float hr_val = P->edr_headroom->load(std::memory_order_relaxed);
   if (!P->cfg.probe_pixel) {
-    // P6: optional battery EDR headroom cap (saves mini-LED backlight wattage on battery).
+
     static double bat_t = 0.0;
     static bool bat_on = false;
     const double now_b = CACurrentMediaTime();
@@ -1052,7 +1041,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     rebuild_queue_after_watchdog(P);
   }
 
-  // Cmd+Tab background guard (skip drawable stalls while app is inactive, unless probing).
   if (!g_app_active.load(std::memory_order_acquire) && !P->cfg.probe_pixel) {
     P->layer.displaySyncEnabled = NO;
     if (P->fg) {
@@ -1065,11 +1053,9 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   }
   P->layer.displaySyncEnabled = P->cfg.allow_tearing ? NO : YES;
 
-  // Ensure imported Metal texture & its backing heap/buffer are resident.
   if (backing_alloc) P->dev.add(backing_alloc);
   P->dev.add(src_tex);
 
-  // Sync HDR10 PQ -> Extended Linear EDR and scRGB Linear EDR modes (GAP-D-03).
   const bool want_hdr10 = (color_space == TESSERA_CS_HDR10_PQ) || P->cfg.force_hdr10;
   const bool want_scrgb = !want_hdr10 && (color_space == TESSERA_CS_SCRGB_LINEAR);
   if (want_hdr10 != P->hdr10_active || want_scrgb != P->scrgb_active) {
@@ -1108,7 +1094,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   }
   if ((P->hdr10_active && !P->pso_pq_edr) || (!P->hdr10_active && !P->pso_sdr)) return false;
 
-  // Determine target output resolution (for MetalFX Spatial + DXM-SR upscale).
   CGSize b = P->layer.bounds.size;
   CGFloat scale = P->layer.contentsScale > 0 ? P->layer.contentsScale : 1.0;
   NSUInteger target_w = (b.width > 0) ? (NSUInteger)lround(b.width * scale) : src_tex.width;
@@ -1129,7 +1114,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     }
   }
 
-  // Step 1: Private texture conversion + FXAA + MetalFX 4 Spatial + DXM-SR in one Metal 4 command buffer.
   id<MTLTexture> current = src_tex;
   bool need_pre_cb = (src_tex.storageMode != MTLStorageModePrivate && (want_upscale || want_aa || P->cfg.fg_mode >= 2)) ||
                      want_aa || want_upscale;
@@ -1179,7 +1163,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     [pre_cb beginCommandBufferWithAllocator:pre_alloc];
     if (P->dev.residency) [pre_cb useResidencySet:P->dev.residency];
 
-    // FXAA or Private copy
     if (want_aa && cnn && cnn->pso_aa && cnn_args && P->aa_tex) {
       DxmCnnParams *pp = (DxmCnnParams *)P->cnn_params.contents;
       pp->strength = std::min(P->cfg.aa_amount, 1.0f);
@@ -1216,7 +1199,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       [ce endEncoding];
     }
 
-    // MetalFX 4 Spatial + DXM-SR
     if (want_upscale && P->up_sc && P->up_tex) {
       P->up_sc.colorTexture = current;
       P->up_sc.outputTexture = P->up_tex;
@@ -1267,7 +1249,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     P->dev.commit_residency();
   }
 
-  // Track smoothed real-frame interval for adaptive FG frame pacing (GAP-D-04).
   const double now_present = CACurrentMediaTime();
   if (P->last_present_t > 0.0) {
     const double dt = now_present - P->last_present_t;
@@ -1276,7 +1257,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   P->last_present_t = now_present;
   double fg_real_min_dur = 0.0;
 
-  // Step 2: Optional Optical-Flow Neural Frame Generation (built-in DXM-FG Next v3.2 default, legacy ANR fallback).
   if (P->cfg.fg_mode >= 2 && ensure_fg_state(P, (uint32_t)current.width, (uint32_t)current.height, color_space)) {
     FlowFgState *F = P->fg.get();
     struct FlowP { uint32_t radius, has_init, enc; float lambda; };
@@ -1345,8 +1325,8 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       std::string err_str;
       if (F->use_next) {
         if (phase_cnt > 0) {
-          if (F->dxm_rt->encode_frame(fg_cb, F->anr_motion, 1.0f, 1.0f, /*depthRev=*/true,
-                                      /*hudLock=*/true, /*hudThresh=*/0.004f,
+          if (F->dxm_rt->encode_frame(fg_cb, F->anr_motion, 1.0f, 1.0f,  true,
+                                       true,  0.004f,
                                       phases, outs, phase_cnt, err_str)) {
             produced = true;
           } else {
@@ -1366,7 +1346,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
           BERR("ANR FG encode_frame failed: %s", err_str.c_str());
         }
       }
-      // GAP-D-02: decode DxmFgRuntime perceptual PQ outputs back into scRGB linear RGBA16F.
+
       if (produced && F->scrgb_pq && F->pso_pq_scrgb) {
         id<MTL4ComputeCommandEncoder> pce = [fg_cb computeCommandEncoder];
         [pce barrierAfterQueueStages:MTLStageDispatch beforeStages:MTLStageDispatch
@@ -1394,8 +1374,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     F->cur = prev;
     F->have_prev = true;
 
-    // GAP-D-04: no CPU waitUntilSignaledValue stall — present_single_texture submits FIFO
-    // on the same P->q.mtl queue, and uses EMA frame-period pacing instead of fixed 0.004 s.
     if (produced) {
       const double slot_dur = (P->cfg.allow_tearing || P->cfg.probe_pixel)
                                   ? 0.0
@@ -1411,7 +1389,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     }
   }
 
-  // Step 3: Present final real frame (with optional watchdog stall injection on frame 2).
   id<CAMetalDrawable> drawable = [P->layer nextDrawable];
   if (!drawable) return true;
   const bool sim_stall = (P->cfg.test_stall_ms > 0 && !P->stall_tested && P->stats.presented_frames >= 1);
@@ -1581,9 +1558,7 @@ void tessera_bg_helper_pace(void *ca_metal_layer) {
         bool throttle = false;
         @autoreleasepool {
           const pid_t my_pid = getpid();
-          // Only throttle launcher helpers once a real Wine game process is actually running;
-          // throttling during launcher boot/auth (when Steam or another app is frontmost, or
-          // on offscreen CEF surfaces) slows Rockstar/Epic/EA startup handoff by 20-30+ s.
+
           bool game_running = false;
           NSArray<NSRunningApplication *> *apps = [NSWorkspace sharedWorkspace].runningApplications;
           for (NSRunningApplication *app in apps) {
@@ -1689,4 +1664,4 @@ void tessera_post_destroy(TesseraPost *P) {
   delete P;
 }
 
-} // extern "C"
+}

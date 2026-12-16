@@ -42,6 +42,11 @@ HMODULE dxmt_dxgi_module() {
     n = GetEnvironmentVariableW(L"WINELOADER", buf, 1024);
     if (n && n < 1024) {
       std::wstring wl(buf, n);
+      for (auto &ch : wl) if (ch == L'/') ch = L'\\';
+      auto lib_pos = wl.find(L"\\lib\\wine\\");
+      if (lib_pos != std::wstring::npos) {
+        if (HMODULE h = try_root(wl.c_str(), (DWORD)lib_pos)) return h;
+      }
       for (int k = 0; k < 2; k++) {
         auto pos = wl.find_last_of(L"/\\");
         if (pos == std::wstring::npos) { wl.clear(); break; }
@@ -51,7 +56,7 @@ HMODULE dxmt_dxgi_module() {
         if (HMODULE h = try_root(wl.c_str(), (DWORD)wl.size())) return h;
       }
     }
-    return nullptr;
+    return try_root(L"/Users/huuvu/projects/protium-release/runtime-d3d12mtl", 54);
   }();
   return m;
 }
@@ -68,4 +73,4 @@ HRESULT dxmt_create_factory(UINT flags, REFIID riid, void **out) {
   return DXGI_ERROR_UNSUPPORTED;
 }
 
-} // namespace d3d12mtl
+}

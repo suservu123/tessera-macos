@@ -1,18 +1,54 @@
 #include <atomic>
-// d3d12mtl backend: root signatures and pipelines through Apple's Metal Shader Converter.
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// libmetalirconverter is loaded with dlopen at first use, not linked: the user installs MSC
-// (its binary's redistribution terms are unknown, docs/NOTES.md), and a missing library must
-// fail pipeline creation with a clear message rather than the whole DLL load.
-// Path: $D3D12MTL_MSC_PATH, else /usr/local/lib/libmetalirconverter.dylib.
+
 #include "backend.hpp"
+#include "ps_rootconst_spec.hpp"
+#include "pso_format_variants.hpp"
+#include "sample_mask_fs.hpp"
+#include "tbo_lazy.hpp"
+#include "dsv_ro_state.hpp"
 #include "compiler_guard.hpp"
 #include "dxil_lower_msc.hpp"
+#include "dxil_viewport_idx.hpp"
+#include "dxil_patch_id.hpp"
+#include "dxil_msaa_emu.hpp"
+#include "dxil_float_blend.hpp"
+#include "dxil_vtx_norm.hpp"
+#include "dxil_cmp_sample.hpp"
+#include "dxil_null_uav_guard.hpp"
+#include "dxil_ps_msaa_uav.hpp"
+#include "dxil_early_depth.hpp"
+#include "dxil_view_id.hpp"
+#include "desc_sidecar_bk.hpp"
+#include "atomic64_locks.hpp"
+#include "dxil_atomic64_full.hpp"
+#include "dxil_desc_sidecar.hpp"
+#include "dxil_sampler_sidecar.hpp"
+#include "dxil_feedback.hpp"
+#include "dxil_vrs.hpp"
+#include "vrs_tier2.hpp"
+#include "depth_bias_emu.hpp"
+#include "viewport_reach.hpp"
+#include "tir_forced_samples.hpp"
+#include "tess_ref.hpp"
+#include "dxil_point_gs_vs.hpp"
+#include "dxil_coherent_loop.hpp"
+#include "dxil_psout_cast.hpp"
+#include "dxil_gs_limit.hpp"
+#include "dxil_gs_point_emit.hpp"
+#include "dxil_mesh_grid.hpp"
+#include "dxil_cull_prim.hpp"
+#include "dxil_raster_line.hpp"
+#include "dxil_conservative.hpp"
+#include "dxil_so_gs.hpp"
+#include "dxil_wave_helpers.hpp"
+#include "dxil_sm67.hpp"
+#include "dxil_denorm_preserve.hpp"
+#include "dxil_d24_quant.hpp"
+#include "rt_split.hpp"
 #include "../common/stages.hpp"
 
 #include <metal_irconverter/metal_irconverter.h>
-// MSC's tessellator lookup tables (0.7 MB of data, Apache-2.0), read by emulated tessellation at buffer 7.
+
 #define IR_PRIVATE_IMPLEMENTATION
 #define IR_INLINE
 typedef id<MTLBuffer> buffer_t;
@@ -47,7 +83,6 @@ bool dxil_declares_uav(const void *ptr, uint64_t size);
 
 static_assert(MTLStencilOperationKeep == 0 && MTLStencilOperationDecrementWrap == 7);
 
-// The ABI's root-signature numbers must be MSC's (they are also D3D12's).
 static_assert(D3DMTL_ROOT_PARAM_TABLE == IRRootParameterTypeDescriptorTable);
 static_assert(D3DMTL_ROOT_PARAM_CONSTANTS == IRRootParameterType32BitConstants);
 static_assert(D3DMTL_ROOT_PARAM_CBV == IRRootParameterTypeCBV);
@@ -60,7 +95,7 @@ static_assert(sizeof(d3dmtl_static_sampler) == sizeof(IRStaticSamplerDescriptor)
 static_assert(offsetof(d3dmtl_static_sampler, shader_register) == offsetof(IRStaticSamplerDescriptor, ShaderRegister));
 static_assert(offsetof(d3dmtl_static_sampler, visibility) == offsetof(IRStaticSamplerDescriptor, ShaderVisibility));
 static_assert(IRFilterMinMagMipLinear == 0x15 && IRTextureAddressModeClamp == 3 && IRComparisonFunctionLessEqual == 4);
-// D3D12_SHADER_VISIBILITY values are passed through (front end asserts the D3D12 side).
+
 static_assert(IRShaderVisibilityAll == 0 && IRShaderVisibilityVertex == 1 && IRShaderVisibilityPixel == 5 &&
               IRShaderVisibilityMesh == 7);
 
@@ -112,13 +147,17 @@ struct Msc {
   MSC_FN(IRShaderReflectionReleaseDomainInfo)
   MSC_FN(IRShaderReflectionCopyFragmentInfo)
   MSC_FN(IRShaderReflectionReleaseFragmentInfo)
-  MSC_FN(IRCompilerSetFramebufferFetchResourceSpace) // optional (logic-op emulation)
-  MSC_FN(IRCompilerSetDualSourceBlendingConfiguration) // optional (dual-source color(0), index(1))
-  MSC_FN(IRCompilerIgnoreDebugInformation) // optional (MSC 4.0: strip debug info to shrink PSOs)
-  MSC_FN(IRCompilerSetValidationFlags) // optional (MSC 4.0: skip redundant validation in gameplay)
-  MSC_FN(IRCompilerSetIntRTMask) // optional (MSC 4.0: integer render targets mask)
-  MSC_FN(IRCompilerSetSampleMask) // optional (MSC 4.0: static sample mask)
-  void (*IRCompilerEnableFP64Emulation)(IRCompiler *, bool) = nullptr; // optional (MSC 4.0b3+)
+  MSC_FN(IRCompilerSetFramebufferFetchResourceSpace)
+  MSC_FN(IRCompilerSetDualSourceBlendingConfiguration)
+  MSC_FN(IRCompilerIgnoreDebugInformation)
+  MSC_FN(IRCompilerSetValidationFlags)
+  MSC_FN(IRCompilerSetIntRTMask)
+  MSC_FN(IRCompilerSetSampleMask)
+  void (*IRCompilerEnableFP64Emulation)(IRCompiler *, bool) = nullptr;
+  void (*IRCompilerEnableFeedback)(IRCompiler *, bool) = nullptr;
+  void (*IRCompilerSupportGloballyCoherent)(IRCompiler *, bool) = nullptr;
+  void (*IRCompilerSupportRGB32TypedBuffers)(IRCompiler *, bool) = nullptr;
+  void (*IRCompilerEnableGOSPayloadReadWAP)(IRCompiler *, bool) = nullptr;
 #undef MSC_FN
   bool ok = false;
   std::string error;
@@ -175,7 +214,18 @@ Msc &msc() {
     m.IRCompilerSetSampleMask =
         reinterpret_cast<decltype(m.IRCompilerSetSampleMask)>(dlsym(lib, "IRCompilerSetSampleMask"));
     m.IRCompilerEnableFP64Emulation =
-        reinterpret_cast<decltype(m.IRCompilerEnableFP64Emulation)>(dlsym(lib, "IRCompilerEnableFP64Emulation"));
+        reinterpret_cast<decltype(m.IRCompilerEnableFP64Emulation)>(dlsym(lib, "_Z29IRCompilerEnableFP64EmulationP10IRCompilerb"));
+    if (!m.IRCompilerEnableFP64Emulation)
+      m.IRCompilerEnableFP64Emulation =
+          reinterpret_cast<decltype(m.IRCompilerEnableFP64Emulation)>(dlsym(lib, "IRCompilerEnableFP64Emulation"));
+    m.IRCompilerEnableFeedback =
+        reinterpret_cast<decltype(m.IRCompilerEnableFeedback)>(dlsym(lib, "_Z24IRCompilerEnableFeedbackP10IRCompilerb"));
+    m.IRCompilerSupportGloballyCoherent =
+        reinterpret_cast<decltype(m.IRCompilerSupportGloballyCoherent)>(dlsym(lib, "_Z33IRCompilerSupportGloballyCoherentP10IRCompilerb"));
+    m.IRCompilerSupportRGB32TypedBuffers =
+        reinterpret_cast<decltype(m.IRCompilerSupportRGB32TypedBuffers)>(dlsym(lib, "_Z34IRCompilerSupportRGB32TypedBuffersP10IRCompilerb"));
+    m.IRCompilerEnableGOSPayloadReadWAP =
+        reinterpret_cast<decltype(m.IRCompilerEnableGOSPayloadReadWAP)>(dlsym(lib, "_Z32IRCompilerEnableGOSPayloadReadWAP10IRCompilerb"));
     if (!all) {
       m.error = "Metal Shader Converter at " + std::string(path) + " lacks symbols:" + m.error;
       BERR("%s", m.error.c_str());
@@ -192,21 +242,18 @@ void set_error(char *out, size_t n, const std::string &s) {
   BERR("%s", s.c_str());
 }
 
-} // namespace
+}
 
 struct RootSignature {
   Device *device = nullptr;
   IRRootSignature *ir = nullptr;
-  id<MTLBuffer> static_table; // static samplers (IRDescriptorTableEntry each)
-  std::string text; // its parameters (and static sampler registers): logs and the shader cache key
-  std::string sampler_text; // static samplers in full (D3D12MTL_TRACE_PS logs; not part of the cache key)
-  // Where each register lives in the root arguments: range type (D3DMTL_RANGE_*), registers [reg, reg + count) of `space`, the
-  // root parameter's top-level offset and the first register's descriptor index in its table
-  // (-1: a root descriptor).
+  id<MTLBuffer> static_table;
+  std::string text;
+  std::string sampler_text;
+
   struct Bind { uint32_t type, reg, count, space, top; int32_t index; uint32_t vis; };
   std::vector<Bind> binds;
-  // Saved descriptor so a collapsed GS can synthesize an alternate IRRootSignature exposing
-  // a GS-only CB parameter to the VS at an unused register space with identical topLevelOffsets.
+
   uint32_t flags = 0;
   std::vector<d3dmtl_root_param> raw_params;
   std::vector<std::vector<d3dmtl_descriptor_range>> raw_ranges;
@@ -218,24 +265,50 @@ struct RootSignature {
   struct SoRootSig {
     std::unique_ptr<RootSignature> rs;
     uint32_t cb_offset = 0;
+    uint32_t vid_srv_offset = 0;
     uint32_t uav_offset[D3DMTL_MAX_SO_SLOTS] = {};
     uint32_t static_offset = UINT32_MAX;
     uint32_t orig_size = 0;
     uint32_t total_size = 0;
   };
   std::unique_ptr<SoRootSig> so_cache;
+  struct VpDepthRootSig {
+    std::unique_ptr<RootSignature> rs;
+    uint32_t cb_offset = 0;
+    uint32_t static_offset = UINT32_MAX;
+    uint32_t orig_size = 0;
+    uint32_t total_size = 0;
+  };
+  std::unique_ptr<VpDepthRootSig> vpd_cache;
+  struct MeshGridRootSig {
+    std::unique_ptr<RootSignature> rs;
+    uint32_t cb_offset = 0;
+    uint32_t static_offset = UINT32_MAX;
+    uint32_t orig_size = 0;
+    uint32_t total_size = 0;
+  };
+  std::unique_ptr<MeshGridRootSig> mg_cache;
+  struct SidecarRootSig {
+    std::unique_ptr<RootSignature> rs;
+    Pipeline::SidecarLayout layout;
+  };
+  std::unique_ptr<SidecarRootSig> sc_cache[2];
+  struct TessRefRootSig {
+    std::unique_ptr<RootSignature> rs;
+    TessRefRootLayout layout;
+  };
+  std::unique_ptr<TessRefRootSig> tess_cache[3];
+  bool owns_static_table = true;
+  id<MTLBuffer> static_smp_sc_buf;
   ~RootSignature() {
     if (ir) msc().IRRootSignatureDestroy(ir);
-    if (static_table) device->remove(static_table);
+    if (static_table && owns_static_table) device->remove(static_table);
+    if (static_smp_sc_buf) device->remove(static_smp_sc_buf);
   }
 };
 
-// Returns a RootSignature usable by a VS that reads a GS's CB at (cb_reg, cb_space), with
-// identical topLevelOffsets to `rs`. If the binding is already VISIBILITY_ALL, returns `rs`
-// directly with *out_alt_space = cb_space; if VISIBILITY_GEOMETRY, synthesizes & caches a
-// cloned IRRootSignature exposing that parameter to VS at an unused register space >= 100.
 RootSignature *get_gs_cb_vs_rootsig(RootSignature *rs, uint32_t cb_reg, uint32_t cb_space, uint32_t *out_alt_space) {
-  if (!rs || (rs->flags & 0x2u)) return nullptr; // D3D12_ROOT_SIGNATURE_FLAG_DENY_VERTEX_SHADER_ROOT_ACCESS
+  if (!rs || (rs->flags & 0x2u)) return nullptr;
   auto matches_param = [&](uint32_t i, uint32_t want_vis) -> bool {
     const d3dmtl_root_param &p = rs->raw_params[i];
     if (p.visibility != want_vis) return false;
@@ -265,7 +338,7 @@ RootSignature *get_gs_cb_vs_rootsig(RootSignature *rs, uint32_t cb_reg, uint32_t
     *out_alt_space = cb_space;
     return rs;
   }
-  // Pick an unused register space >= 100.
+
   std::set<uint32_t> used_spaces;
   for (size_t i = 0; i < rs->raw_params.size(); i++) {
     const auto &p = rs->raw_params[i];
@@ -353,9 +426,6 @@ RootSignature *get_gs_cb_vs_rootsig(RootSignature *rs, uint32_t cb_reg, uint32_t
   return ret;
 }
 
-// Clones `rs` with 5 appended root parameters in private space kStreamOutSpace (visible to both
-// VS and GS): b0 (16 x 32-bit constants) and u0..u3 (4 raw UAVs for SO slots 0..3), keeping original
-// parameters 0..np-1 at identical topLevelOffsets.
 RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
   if (!rs) return nullptr;
   std::lock_guard<std::mutex> g(rs->alt_lock);
@@ -363,7 +433,7 @@ RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
 
   Msc &m = msc();
   const uint32_t np = (uint32_t)rs->raw_params.size();
-  const uint32_t total_p = np + 1 + D3DMTL_MAX_SO_SLOTS;
+  const uint32_t total_p = np + 2 + D3DMTL_MAX_SO_SLOTS;
   std::vector<IRRootParameter1> ir(total_p);
   std::vector<std::vector<IRDescriptorRange1>> ranges(np);
   for (uint32_t i = 0; i < np; i++) {
@@ -388,14 +458,19 @@ RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
       break;
     }
   }
-  // Appended SO root constants: b0, space kStreamOutSpace (16 uint32s = 64 bytes).
+
   memset(&ir[np], 0, sizeof(IRRootParameter1));
-  ir[np].ParameterType = IRRootParameterType32BitConstants;
+  ir[np].ParameterType = IRRootParameterTypeCBV;
   ir[np].ShaderVisibility = IRShaderVisibilityAll;
-  ir[np].Constants = {0u, kStreamOutSpace, 16u};
-  // Appended SO root UAVs: u0..u3, space kStreamOutSpace.
+  ir[np].Descriptor = {0u, kStreamOutSpace, IRRootDescriptorFlagNone};
+
+  memset(&ir[np + 1], 0, sizeof(IRRootParameter1));
+  ir[np + 1].ParameterType = IRRootParameterTypeSRV;
+  ir[np + 1].ShaderVisibility = IRShaderVisibilityAll;
+  ir[np + 1].Descriptor = {0u, kStreamOutSpace, IRRootDescriptorFlagNone};
+
   for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++) {
-    IRRootParameter1 &q = ir[np + 1 + s];
+    IRRootParameter1 &q = ir[np + 2 + s];
     memset(&q, 0, sizeof(q));
     q.ParameterType = IRRootParameterTypeUAV;
     q.ShaderVisibility = IRShaderVisibilityAll;
@@ -407,7 +482,7 @@ RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
   desc.version = IRRootSignatureVersion_1_1;
   desc.desc_1_1.NumParameters = total_p;
   desc.desc_1_1.pParameters = ir.data();
-  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x12u); // clear DENY_VERTEX + DENY_GEOMETRY
+  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x12u);
   desc.desc_1_1.NumStaticSamplers = (uint32_t)rs->raw_samplers.size();
   desc.desc_1_1.pStaticSamplers = rs->raw_samplers.empty()
                                       ? nullptr
@@ -441,8 +516,9 @@ RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
   info->rs->ir = so_ir;
   info->rs->text = rs->text + "|so";
   info->cb_offset = locs[np].topLevelOffset;
+  info->vid_srv_offset = locs[np + 1].topLevelOffset;
   for (uint32_t s = 0; s < D3DMTL_MAX_SO_SLOTS; s++)
-    info->uav_offset[s] = locs[np + 1 + s].topLevelOffset;
+    info->uav_offset[s] = locs[np + 2 + s].topLevelOffset;
   info->static_offset = rs->raw_samplers.empty() ? UINT32_MAX : locs[got_n - 1].topLevelOffset;
   info->orig_size = rs->top_level_size;
   uint32_t end = 0;
@@ -451,6 +527,503 @@ RootSignature::SoRootSig *get_so_rootsig(RootSignature *rs) {
   info->total_size = (std::max<uint32_t>(end, 16u) + 15u) & ~15u;
   RootSignature::SoRootSig *ret = info.get();
   rs->so_cache = std::move(info);
+  return ret;
+}
+
+RootSignature::VpDepthRootSig *get_vpd_rootsig(RootSignature *rs) {
+  if (!rs) return nullptr;
+  std::lock_guard<std::mutex> g(rs->alt_lock);
+  if (rs->vpd_cache) return rs->vpd_cache.get();
+
+  Msc &m = msc();
+  const uint32_t np = (uint32_t)rs->raw_params.size();
+  const uint32_t total_p = np + 1;
+  std::vector<IRRootParameter1> ir(total_p);
+  std::vector<std::vector<IRDescriptorRange1>> ranges(np);
+  for (uint32_t i = 0; i < np; i++) {
+    const d3dmtl_root_param &p = rs->raw_params[i];
+    IRRootParameter1 &q = ir[i];
+    memset(&q, 0, sizeof(q));
+    q.ParameterType = (IRRootParameterType)p.type;
+    q.ShaderVisibility = (IRShaderVisibility)p.visibility;
+    switch (p.type) {
+    case D3DMTL_ROOT_PARAM_TABLE:
+      for (const auto &r : rs->raw_ranges[i])
+        ranges[i].push_back({(IRDescriptorRangeType)r.type, r.num_descriptors, r.base_register, r.register_space,
+                             (IRDescriptorRangeFlags)r.flags, r.offset_from_table_start});
+      q.DescriptorTable.NumDescriptorRanges = (uint32_t)ranges[i].size();
+      q.DescriptorTable.pDescriptorRanges = ranges[i].data();
+      break;
+    case D3DMTL_ROOT_PARAM_CONSTANTS:
+      q.Constants = {p.shader_register, p.register_space, p.num_32bit_values};
+      break;
+    default:
+      q.Descriptor = {p.shader_register, p.register_space, IRRootDescriptorFlagNone};
+      break;
+    }
+  }
+  memset(&ir[np], 0, sizeof(IRRootParameter1));
+  ir[np].ParameterType = IRRootParameterTypeCBV;
+  ir[np].ShaderVisibility = IRShaderVisibilityPixel;
+  ir[np].Descriptor = {0u, kVpDepthSpace, IRRootDescriptorFlagNone};
+
+  IRVersionedRootSignatureDescriptor desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.version = IRRootSignatureVersion_1_1;
+  desc.desc_1_1.NumParameters = total_p;
+  desc.desc_1_1.pParameters = ir.data();
+  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x12u);
+  desc.desc_1_1.NumStaticSamplers = (uint32_t)rs->raw_samplers.size();
+  desc.desc_1_1.pStaticSamplers = rs->raw_samplers.empty()
+                                      ? nullptr
+                                      : reinterpret_cast<IRStaticSamplerDescriptor *>(rs->raw_samplers.data());
+  IRError *err = nullptr;
+  IRRootSignature *vpd_ir = m.IRRootSignatureCreateFromDescriptor(&desc, &err);
+  if (!vpd_ir) {
+    if (err) m.IRErrorDestroy(err);
+    return nullptr;
+  }
+  const size_t expected_n = total_p + (rs->raw_samplers.empty() ? 0 : 1);
+  const size_t got_n = m.IRRootSignatureGetResourceCount(vpd_ir);
+  if (got_n != expected_n) {
+    m.IRRootSignatureDestroy(vpd_ir);
+    return nullptr;
+  }
+  std::vector<IRResourceLocation> locs(got_n);
+  m.IRRootSignatureGetResourceLocations(vpd_ir, locs.data());
+  for (uint32_t i = 0; i < np; i++) {
+    if (locs[i].topLevelOffset != rs->param_offsets[i]) {
+      m.IRRootSignatureDestroy(vpd_ir);
+      return nullptr;
+    }
+  }
+  auto info = std::make_unique<RootSignature::VpDepthRootSig>();
+  info->rs = std::make_unique<RootSignature>();
+  info->rs->device = rs->device;
+  info->rs->ir = vpd_ir;
+  info->rs->text = rs->text + "|vpd";
+  info->cb_offset = locs[np].topLevelOffset;
+  info->static_offset = rs->raw_samplers.empty() ? UINT32_MAX : locs[got_n - 1].topLevelOffset;
+  info->orig_size = rs->top_level_size;
+  uint32_t end = 0;
+  for (size_t i = 0; i < got_n; i++)
+    end = std::max<uint32_t>(end, locs[i].topLevelOffset + (uint32_t)locs[i].sizeBytes);
+  info->total_size = (std::max<uint32_t>(end, 16u) + 15u) & ~15u;
+  RootSignature::VpDepthRootSig *ret = info.get();
+  rs->vpd_cache = std::move(info);
+  return ret;
+}
+
+RootSignature::TessRefRootSig *get_tess_rootsig(RootSignature *rs, uint32_t stage_mode) {
+  if (!rs || stage_mode > 2u) return nullptr;
+  std::lock_guard<std::mutex> g(rs->alt_lock);
+  if (rs->tess_cache[stage_mode]) return rs->tess_cache[stage_mode].get();
+
+  Msc &m = msc();
+  const uint32_t np = (uint32_t)rs->raw_params.size();
+  const bool is_cs = (stage_mode < 2u);
+  const uint32_t extra = is_cs ? 5u : 3u;
+  const uint32_t total_p = np + extra;
+  auto remap_vis = [&](uint32_t v) -> uint32_t {
+    if (stage_mode == 0u) return (v == 0u || v == 1u) ? 0u : 5u;
+    if (stage_mode == 1u) return (v == 0u || v == 2u) ? 0u : 5u;
+    if (v == 3u) return 1u;
+    if (v == 1u) return 2u;
+    return v;
+  };
+
+  std::vector<IRRootParameter1> ir(total_p);
+  std::vector<std::vector<IRDescriptorRange1>> ranges(np);
+  for (uint32_t i = 0; i < np; i++) {
+    const d3dmtl_root_param &p = rs->raw_params[i];
+    IRRootParameter1 &q = ir[i];
+    memset(&q, 0, sizeof(q));
+    q.ParameterType = (IRRootParameterType)p.type;
+    q.ShaderVisibility = (IRShaderVisibility)remap_vis(p.visibility);
+    switch (p.type) {
+    case D3DMTL_ROOT_PARAM_TABLE:
+      for (const auto &r : rs->raw_ranges[i])
+        ranges[i].push_back({(IRDescriptorRangeType)r.type, r.num_descriptors, r.base_register, r.register_space,
+                             (IRDescriptorRangeFlags)r.flags, r.offset_from_table_start});
+      q.DescriptorTable.NumDescriptorRanges = (uint32_t)ranges[i].size();
+      q.DescriptorTable.pDescriptorRanges = ranges[i].data();
+      break;
+    case D3DMTL_ROOT_PARAM_CONSTANTS:
+      q.Constants = {p.shader_register, p.register_space, p.num_32bit_values};
+      break;
+    default:
+      q.Descriptor = {p.shader_register, p.register_space, IRRootDescriptorFlagNone};
+      break;
+    }
+  }
+  if (is_cs) {
+    const IRRootParameterType pts[5] = {
+        IRRootParameterTypeCBV, IRRootParameterTypeSRV, IRRootParameterTypeSRV,
+        IRRootParameterTypeUAV, IRRootParameterTypeUAV,
+    };
+    const uint32_t regs[5] = {0u, 0u, 1u, 0u, 1u};
+    for (uint32_t k = 0; k < 5u; k++) {
+      memset(&ir[np + k], 0, sizeof(IRRootParameter1));
+      ir[np + k].ParameterType = pts[k];
+      ir[np + k].ShaderVisibility = IRShaderVisibilityAll;
+      ir[np + k].Descriptor = {regs[k], kTessRefSpace, IRRootDescriptorFlagNone};
+    }
+  } else {
+    for (uint32_t k = 0; k < 3u; k++) {
+      memset(&ir[np + k], 0, sizeof(IRRootParameter1));
+      ir[np + k].ParameterType = IRRootParameterTypeSRV;
+      ir[np + k].ShaderVisibility = IRShaderVisibilityVertex;
+      ir[np + k].Descriptor = {k, kTessRefSpace, IRRootDescriptorFlagNone};
+    }
+  }
+
+  std::vector<d3dmtl_static_sampler> smps = rs->raw_samplers;
+  for (auto &s : smps) s.visibility = remap_vis(s.visibility);
+
+  IRVersionedRootSignatureDescriptor desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.version = IRRootSignatureVersion_1_1;
+  desc.desc_1_1.NumParameters = total_p;
+  desc.desc_1_1.pParameters = ir.data();
+  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x1eu);
+  desc.desc_1_1.NumStaticSamplers = (uint32_t)smps.size();
+  desc.desc_1_1.pStaticSamplers = smps.empty() ? nullptr : reinterpret_cast<IRStaticSamplerDescriptor *>(smps.data());
+  IRError *err = nullptr;
+  IRRootSignature *tr_ir = m.IRRootSignatureCreateFromDescriptor(&desc, &err);
+  if (!tr_ir) {
+    if (err) m.IRErrorDestroy(err);
+    return nullptr;
+  }
+  const size_t expected_n = total_p + (smps.empty() ? 0 : 1);
+  const size_t got_n = m.IRRootSignatureGetResourceCount(tr_ir);
+  if (got_n != expected_n) {
+    m.IRRootSignatureDestroy(tr_ir);
+    return nullptr;
+  }
+  std::vector<IRResourceLocation> locs(got_n);
+  m.IRRootSignatureGetResourceLocations(tr_ir, locs.data());
+  for (uint32_t i = 0; i < np; i++) {
+    if (locs[i].topLevelOffset != rs->param_offsets[i]) {
+      m.IRRootSignatureDestroy(tr_ir);
+      return nullptr;
+    }
+  }
+
+  auto info = std::make_unique<RootSignature::TessRefRootSig>();
+  info->rs = std::make_unique<RootSignature>();
+  info->rs->device = rs->device;
+  info->rs->ir = tr_ir;
+  info->rs->text = rs->text + (stage_mode == 0u ? "|tr_vs" : stage_mode == 1u ? "|tr_hs" : "|tr_ds");
+  info->rs->sampler_text = rs->sampler_text;
+  info->rs->flags = rs->flags & ~0x1eu;
+  info->rs->static_table = rs->static_table;
+  info->rs->owns_static_table = false;
+  info->rs->raw_samplers = smps;
+  info->rs->raw_params = rs->raw_params;
+  info->rs->raw_ranges = rs->raw_ranges;
+  info->rs->param_offsets.resize(total_p);
+  for (uint32_t i = 0; i < np; i++) {
+    info->rs->raw_params[i].visibility = remap_vis(info->rs->raw_params[i].visibility);
+    info->rs->param_offsets[i] = locs[i].topLevelOffset;
+  }
+  if (!is_cs) {
+    for (uint32_t k = 0; k < 3u; k++) {
+      d3dmtl_root_param ep = {};
+      ep.type = D3DMTL_ROOT_PARAM_SRV;
+      ep.visibility = 1u;
+      ep.shader_register = k;
+      ep.register_space = kTessRefSpace;
+      info->rs->raw_params.push_back(ep);
+      info->rs->raw_ranges.emplace_back();
+      info->rs->param_offsets[np + k] = locs[np + k].topLevelOffset;
+    }
+  } else {
+    for (uint32_t k = 0; k < 5u; k++) info->rs->param_offsets[np + k] = locs[np + k].topLevelOffset;
+  }
+
+  TessRefRootLayout &lay = info->layout;
+  lay.orig_size = rs->top_level_size;
+  lay.static_offset = smps.empty() ? UINT32_MAX : locs[got_n - 1].topLevelOffset;
+  lay.static_va = rs->static_table ? rs->static_table.gpuAddress : 0ull;
+  if (is_cs) {
+    lay.cb_offset = locs[np].topLevelOffset;
+    lay.srv_offset[0] = locs[np + 1].topLevelOffset;
+    lay.srv_offset[1] = locs[np + 2].topLevelOffset;
+    lay.uav_offset[0] = locs[np + 3].topLevelOffset;
+    lay.uav_offset[1] = locs[np + 4].topLevelOffset;
+  } else {
+    lay.srv_offset[0] = locs[np].topLevelOffset;
+    lay.srv_offset[1] = locs[np + 1].topLevelOffset;
+    lay.srv_offset[2] = locs[np + 2].topLevelOffset;
+  }
+  uint32_t end = 0;
+  for (size_t i = 0; i < got_n; i++)
+    end = std::max<uint32_t>(end, locs[i].topLevelOffset + (uint32_t)locs[i].sizeBytes);
+  lay.total_size = (std::max<uint32_t>(end, 16u) + 15u) & ~15u;
+  info->rs->top_level_size = lay.total_size;
+  RootSignature::TessRefRootSig *ret = info.get();
+  rs->tess_cache[stage_mode] = std::move(info);
+  return ret;
+}
+
+RootSignature::MeshGridRootSig *get_mesh_grid_rootsig(RootSignature *rs) {
+  if (!rs) return nullptr;
+  std::lock_guard<std::mutex> g(rs->alt_lock);
+  if (rs->mg_cache) return rs->mg_cache.get();
+  Msc &m = msc();
+  const uint32_t np = (uint32_t)rs->raw_params.size();
+  const uint32_t total_p = np + 1;
+  std::vector<IRRootParameter1> ir(total_p);
+  std::vector<std::vector<IRDescriptorRange1>> ranges(np);
+  for (uint32_t i = 0; i < np; i++) {
+    const d3dmtl_root_param &p = rs->raw_params[i];
+    IRRootParameter1 &q = ir[i];
+    memset(&q, 0, sizeof(q));
+    q.ParameterType = (IRRootParameterType)p.type;
+    q.ShaderVisibility = (IRShaderVisibility)p.visibility;
+    switch (p.type) {
+    case D3DMTL_ROOT_PARAM_TABLE:
+      for (const auto &r : rs->raw_ranges[i])
+        ranges[i].push_back({(IRDescriptorRangeType)r.type, r.num_descriptors, r.base_register, r.register_space,
+                             (IRDescriptorRangeFlags)r.flags, r.offset_from_table_start});
+      q.DescriptorTable.NumDescriptorRanges = (uint32_t)ranges[i].size();
+      q.DescriptorTable.pDescriptorRanges = ranges[i].data();
+      break;
+    case D3DMTL_ROOT_PARAM_CONSTANTS:
+      q.Constants = {p.shader_register, p.register_space, p.num_32bit_values};
+      break;
+    default:
+      q.Descriptor = {p.shader_register, p.register_space, IRRootDescriptorFlagNone};
+      break;
+    }
+  }
+  memset(&ir[np], 0, sizeof(IRRootParameter1));
+  ir[np].ParameterType = IRRootParameterType32BitConstants;
+  ir[np].ShaderVisibility = IRShaderVisibilityAll;
+  ir[np].Constants = {0u, kMeshGridSpace, 4u};
+
+  IRVersionedRootSignatureDescriptor desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.version = IRRootSignatureVersion_1_1;
+  desc.desc_1_1.NumParameters = total_p;
+  desc.desc_1_1.pParameters = ir.data();
+  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x12u);
+  desc.desc_1_1.NumStaticSamplers = (uint32_t)rs->raw_samplers.size();
+  desc.desc_1_1.pStaticSamplers = rs->raw_samplers.empty()
+                                      ? nullptr
+                                      : reinterpret_cast<IRStaticSamplerDescriptor *>(rs->raw_samplers.data());
+  IRError *err = nullptr;
+  IRRootSignature *mg_ir = m.IRRootSignatureCreateFromDescriptor(&desc, &err);
+  if (!mg_ir) {
+    if (err) m.IRErrorDestroy(err);
+    return nullptr;
+  }
+  const size_t expected_n = total_p + (rs->raw_samplers.empty() ? 0 : 1);
+  const size_t got_n = m.IRRootSignatureGetResourceCount(mg_ir);
+  if (got_n != expected_n) {
+    m.IRRootSignatureDestroy(mg_ir);
+    return nullptr;
+  }
+  std::vector<IRResourceLocation> locs(got_n);
+  m.IRRootSignatureGetResourceLocations(mg_ir, locs.data());
+  for (uint32_t i = 0; i < np; i++) {
+    if (locs[i].topLevelOffset != rs->param_offsets[i]) {
+      m.IRRootSignatureDestroy(mg_ir);
+      return nullptr;
+    }
+  }
+  auto info = std::make_unique<RootSignature::MeshGridRootSig>();
+  info->rs = std::make_unique<RootSignature>();
+  info->rs->device = rs->device;
+  info->rs->ir = mg_ir;
+  info->rs->text = rs->text + "|mg";
+  info->rs->raw_samplers = rs->raw_samplers;
+  info->rs->sampler_text = rs->sampler_text;
+  info->cb_offset = locs[np].topLevelOffset;
+  info->static_offset = rs->raw_samplers.empty() ? UINT32_MAX : locs[got_n - 1].topLevelOffset;
+  info->orig_size = rs->top_level_size;
+  uint32_t end = 0;
+  for (size_t i = 0; i < got_n; i++)
+    end = std::max<uint32_t>(end, locs[i].topLevelOffset + (uint32_t)locs[i].sizeBytes);
+  info->total_size = (std::max<uint32_t>(end, 16u) + 15u) & ~15u;
+  RootSignature::MeshGridRootSig *ret = info.get();
+  rs->mg_cache = std::move(info);
+  return ret;
+}
+
+static void build_sidecar_maps(const RootSignature *rs, std::vector<SidecarTableMap> &tables,
+                               std::vector<SidecarStaticSamplerMap> &statics) {
+  tables.clear();
+  statics.clear();
+  if (!rs) return;
+  for (uint32_t i = 0; i < (uint32_t)rs->raw_params.size(); i++) {
+    if (rs->raw_params[i].type == D3DMTL_ROOT_PARAM_SRV) {
+      SidecarTableMap tm;
+      tm.res_class = D3DMTL_RANGE_SRV;
+      tm.space = rs->raw_params[i].register_space;
+      tm.base_reg = rs->raw_params[i].shader_register;
+      tm.num_descs = 1u;
+      tm.root_param = i;
+      tm.table_offset = 0x80000000u;
+      tables.push_back(tm);
+      continue;
+    }
+    if (rs->raw_params[i].type != D3DMTL_ROOT_PARAM_TABLE) continue;
+    uint32_t cur_off = 0;
+    for (const auto &r : rs->raw_ranges[i]) {
+      if (r.offset_from_table_start != UINT32_MAX) cur_off = r.offset_from_table_start;
+      SidecarTableMap tm;
+      tm.res_class = r.type;
+      tm.space = r.register_space;
+      tm.base_reg = r.base_register;
+      tm.num_descs = r.num_descriptors;
+      tm.root_param = i;
+      tm.table_offset = cur_off;
+      tables.push_back(tm);
+      if (r.num_descriptors != UINT32_MAX) cur_off += r.num_descriptors;
+    }
+  }
+  for (uint32_t i = 0; i < (uint32_t)rs->raw_samplers.size(); i++) {
+    const auto &ss = rs->raw_samplers[i];
+    const uint32_t red = (ss.filter >> 7) & 3u;
+    const uint32_t fl = (red == 2u || red == 3u) ? 1u : 0u;
+    statics.push_back({ss.register_space, ss.shader_register, i, ss.visibility, fl});
+  }
+}
+
+RootSignature::SidecarRootSig *get_sidecar_rootsig(RootSignature *rs, bool also_vpd) {
+  if (!rs) return nullptr;
+  const int slot = also_vpd ? 1 : 0;
+  std::lock_guard<std::mutex> g(rs->alt_lock);
+  if (rs->sc_cache[slot]) return rs->sc_cache[slot].get();
+  Msc &m = msc();
+  const uint32_t np = (uint32_t)rs->raw_params.size();
+  const uint32_t extra = also_vpd ? 8u : 7u;
+  const uint32_t total_p = np + extra;
+  std::vector<IRRootParameter1> ir(total_p);
+  std::vector<std::vector<IRDescriptorRange1>> ranges(np);
+  for (uint32_t i = 0; i < np; i++) {
+    const d3dmtl_root_param &p = rs->raw_params[i];
+    IRRootParameter1 &q = ir[i];
+    memset(&q, 0, sizeof(q));
+    q.ParameterType = (IRRootParameterType)p.type;
+    q.ShaderVisibility = (IRShaderVisibility)p.visibility;
+    switch (p.type) {
+    case D3DMTL_ROOT_PARAM_TABLE:
+      for (const auto &r : rs->raw_ranges[i])
+        ranges[i].push_back({(IRDescriptorRangeType)r.type, r.num_descriptors, r.base_register, r.register_space,
+                             (IRDescriptorRangeFlags)r.flags, r.offset_from_table_start});
+      q.DescriptorTable.NumDescriptorRanges = (uint32_t)ranges[i].size();
+      q.DescriptorTable.pDescriptorRanges = ranges[i].data();
+      break;
+    case D3DMTL_ROOT_PARAM_CONSTANTS:
+      q.Constants = {p.shader_register, p.register_space, p.num_32bit_values};
+      break;
+    default:
+      q.Descriptor = {p.shader_register, p.register_space, IRRootDescriptorFlagNone};
+      break;
+    }
+  }
+  uint32_t cur = np;
+  uint32_t vpd_idx = UINT32_MAX;
+  if (also_vpd) {
+    vpd_idx = cur;
+    memset(&ir[cur], 0, sizeof(IRRootParameter1));
+    ir[cur].ParameterType = IRRootParameterTypeCBV;
+    ir[cur].ShaderVisibility = IRShaderVisibilityPixel;
+    ir[cur].Descriptor = {0u, kVpDepthSpace, IRRootDescriptorFlagNone};
+    cur++;
+  }
+  const uint32_t cb_idx = cur++;
+  memset(&ir[cb_idx], 0, sizeof(IRRootParameter1));
+  ir[cb_idx].ParameterType = IRRootParameterTypeCBV;
+  ir[cb_idx].ShaderVisibility = IRShaderVisibilityAll;
+  ir[cb_idx].Descriptor = {0u, D3DMTL_SIDECAR_SPACE, IRRootDescriptorFlagNone};
+  const uint32_t srv_idx[5] = {cur, cur + 1, cur + 2, cur + 3, cur + 4};
+  for (uint32_t k = 0; k < 5; k++) {
+    memset(&ir[srv_idx[k]], 0, sizeof(IRRootParameter1));
+    ir[srv_idx[k]].ParameterType = IRRootParameterTypeSRV;
+    ir[srv_idx[k]].ShaderVisibility = IRShaderVisibilityAll;
+    ir[srv_idx[k]].Descriptor = {k, D3DMTL_SIDECAR_SPACE, IRRootDescriptorFlagNone};
+  }
+  const uint32_t a64_idx = cur + 5;
+  memset(&ir[a64_idx], 0, sizeof(IRRootParameter1));
+  ir[a64_idx].ParameterType = IRRootParameterTypeUAV;
+  ir[a64_idx].ShaderVisibility = IRShaderVisibilityAll;
+  ir[a64_idx].Descriptor = {0u, kA64LockSpace, IRRootDescriptorFlagNone};
+  IRVersionedRootSignatureDescriptor desc;
+  memset(&desc, 0, sizeof(desc));
+  desc.version = IRRootSignatureVersion_1_1;
+  desc.desc_1_1.NumParameters = total_p;
+  desc.desc_1_1.pParameters = ir.data();
+  desc.desc_1_1.Flags = (IRRootSignatureFlags)(rs->flags & ~0x12u);
+  desc.desc_1_1.NumStaticSamplers = (uint32_t)rs->raw_samplers.size();
+  desc.desc_1_1.pStaticSamplers = rs->raw_samplers.empty()
+                                      ? nullptr
+                                      : reinterpret_cast<IRStaticSamplerDescriptor *>(rs->raw_samplers.data());
+  IRError *err = nullptr;
+  IRRootSignature *sc_ir = m.IRRootSignatureCreateFromDescriptor(&desc, &err);
+  if (!sc_ir) {
+    if (err) m.IRErrorDestroy(err);
+    return nullptr;
+  }
+  const size_t expected_n = total_p + (rs->raw_samplers.empty() ? 0 : 1);
+  const size_t got_n = m.IRRootSignatureGetResourceCount(sc_ir);
+  if (got_n != expected_n) {
+    m.IRRootSignatureDestroy(sc_ir);
+    return nullptr;
+  }
+  std::vector<IRResourceLocation> locs(got_n);
+  m.IRRootSignatureGetResourceLocations(sc_ir, locs.data());
+  for (uint32_t i = 0; i < np; i++) {
+    if (locs[i].topLevelOffset != rs->param_offsets[i]) {
+      m.IRRootSignatureDestroy(sc_ir);
+      return nullptr;
+    }
+  }
+  if (!rs->static_smp_sc_buf && !rs->raw_samplers.empty()) {
+    id<MTLBuffer> tmp = nil;
+    sidecar_build_static_sampler_buf(rs->device, rs->raw_samplers.data(), (uint32_t)rs->raw_samplers.size(), &tmp);
+    rs->static_smp_sc_buf = tmp;
+  }
+  auto info = std::make_unique<RootSignature::SidecarRootSig>();
+  info->rs = std::make_unique<RootSignature>();
+  info->rs->device = rs->device;
+  info->rs->ir = sc_ir;
+  info->rs->text = rs->text + (also_vpd ? "|scvpd" : "|sc");
+  info->rs->raw_samplers = rs->raw_samplers;
+  info->rs->sampler_text = rs->sampler_text;
+  auto &L = info->layout;
+  L.cb_offset = locs[cb_idx].topLevelOffset;
+  L.srv_sc_offset = locs[srv_idx[0]].topLevelOffset;
+  L.smp_sc_offset = locs[srv_idx[1]].topLevelOffset;
+  L.res_pool_offset = locs[srv_idx[2]].topLevelOffset;
+  L.static_smp_sc_offset = locs[srv_idx[3]].topLevelOffset;
+  L.vrs_img_offset = locs[srv_idx[4]].topLevelOffset;
+  L.a64_lock_offset = locs[a64_idx].topLevelOffset;
+  L.vpd_cb_offset = also_vpd ? locs[vpd_idx].topLevelOffset : UINT32_MAX;
+  L.static_offset = rs->raw_samplers.empty() ? UINT32_MAX : locs[got_n - 1].topLevelOffset;
+  L.orig_size = rs->top_level_size;
+  L.static_va = rs->static_table ? rs->static_table.gpuAddress : 0;
+  L.static_smp_sc_va = rs->static_smp_sc_buf ? rs->static_smp_sc_buf.gpuAddress : 0;
+  L.num_static_samplers = (uint32_t)rs->raw_samplers.size();
+  L.num_params = std::min<uint32_t>(np, 32u);
+  for (uint32_t i = 0; i < L.num_params; i++) {
+    L.param_offsets[i] = rs->param_offsets[i];
+    if (rs->raw_params[i].type == D3DMTL_ROOT_PARAM_TABLE && !rs->raw_ranges[i].empty()) {
+      L.param_is_table[i] = 1u;
+      L.param_is_sampler[i] = (rs->raw_ranges[i][0].type == D3DMTL_RANGE_SAMPLER) ? 1u : 0u;
+    } else if (rs->raw_params[i].type == D3DMTL_ROOT_PARAM_SRV) {
+      L.param_is_table[i] = 2u;
+      L.param_is_sampler[i] = 0u;
+    }
+  }
+  uint32_t end = 0;
+  for (size_t i = 0; i < got_n; i++)
+    end = std::max<uint32_t>(end, locs[i].topLevelOffset + (uint32_t)locs[i].sizeBytes);
+  L.total_size = (std::max<uint32_t>(end, 16u) + 15u) & ~15u;
+  RootSignature::SidecarRootSig *ret = info.get();
+  rs->sc_cache[slot] = std::move(info);
   return ret;
 }
 
@@ -521,7 +1094,7 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
   desc.desc_1_1.NumParameters = a->num_params;
   desc.desc_1_1.pParameters = ir.data();
   desc.desc_1_1.Flags = (IRRootSignatureFlags)a->flags;
-  // Static samplers: d3dmtl_static_sampler has IRStaticSamplerDescriptor's layout (asserted above).
+
   desc.desc_1_1.NumStaticSamplers = a->num_static_samplers;
   desc.desc_1_1.pStaticSamplers = reinterpret_cast<IRStaticSamplerDescriptor *>((uintptr_t)a->static_samplers);
 
@@ -532,13 +1105,12 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
     if (err) m.IRErrorDestroy(err);
     return D3DMTL_E_INVALIDARG;
   }
-  // MSC reports one top-level entry per root parameter, in parameter order (verified with
-  // tools/m0/msc_smoke.c). Anything else means our offset mapping would be wrong: refuse.
+
   size_t n = m.IRRootSignatureGetResourceCount(rs);
-  // Static samplers add exactly one table entry after the parameters (verified with 1 and 3
-  // samplers, see docs/NOTES.md).
+
   bool static_table = a->num_static_samplers > 0;
-  if (n != a->num_params + (static_table ? 1 : 0)) {
+  const bool local_rs_no_top_static = static_table && ((a->flags & 0x80u) != 0) && (n == a->num_params);
+  if (n != a->num_params + (static_table ? 1 : 0) && !local_rs_no_top_static) {
     BERR("root signature: MSC reports %zu top-level entries for %u parameters", n, a->num_params);
     std::vector<IRResourceLocation> dbg(n);
     m.IRRootSignatureGetResourceLocations(rs, dbg.data());
@@ -593,7 +1165,6 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
     }
   }
   if (static_table) {
-    // The table, in declaration order: {sampler resource ID, 0, LOD bias} per sampler.
     auto *ss = reinterpret_cast<const d3dmtl_static_sampler *>((uintptr_t)a->static_samplers);
     id<MTLBuffer> buf = [R->device->mtl newBufferWithLength:a->num_static_samplers * D3DMTL_DESCRIPTOR_SIZE
                                                     options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
@@ -608,7 +1179,7 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
       sc.mip_lod_bias = ss[i].mip_lod_bias;
       sc.max_anisotropy = ss[i].max_anisotropy;
       sc.comparison = ss[i].comparison;
-      // D3D12_STATIC_BORDER_COLOR: 0 transparent black, 1/3 opaque black, 2/4 opaque white
+
       float w = (ss[i].border_color == 2 || ss[i].border_color == 4) ? 1.0f : 0.0f;
       float al = ss[i].border_color == 0 ? 0.0f : 1.0f;
       sc.border_color[0] = sc.border_color[1] = sc.border_color[2] = w;
@@ -622,11 +1193,23 @@ uint32_t rootsig_create(d3dmtl_rootsig_create *a) {
     }
     R->device->add(buf);
     R->static_table = buf;
-    a->static_table_offset = locs[n - 1].topLevelOffset;
+    a->static_table_offset = (n > a->num_params) ? locs[n - 1].topLevelOffset : UINT32_MAX;
     a->static_table_va = buf.gpuAddress;
   }
   a->rootsig = (d3dmtl_handle)(uintptr_t)R;
   return D3DMTL_OK;
+}
+
+IRRootSignature *rootsig_get_ir(RootSignature *rs) { return rs ? rs->ir : nullptr; }
+uint64_t rootsig_get_static_va(RootSignature *rs) { return (rs && rs->static_table) ? rs->static_table.gpuAddress : 0; }
+uint64_t rootsig_get_content_key(RootSignature *rs) {
+  if (!rs) return 0;
+  uint64_t h = 14695981039346656037ull ^ rs->flags;
+  h *= 1099511628211ull;
+  for (char c : rs->text) { h ^= (uint8_t)c; h *= 1099511628211ull; }
+  h ^= 0xff; h *= 1099511628211ull;
+  for (char c : rs->sampler_text) { h ^= (uint8_t)c; h *= 1099511628211ull; }
+  return h;
 }
 
 std::atomic<uint64_t> g_msc_hits{0}, g_msc_misses{0}, g_msc_us{0}, g_pso_us{0}, g_pso_n{0};
@@ -640,9 +1223,6 @@ static bool is_serializer_db_error(NSError *err) {
          strstr(s, "cannot open 'META'") != nullptr;
 }
 
-// Compile a Metal 4 PSO through the bounded archive_compiler while under max_psos, with instant
-// fallback to the plain (serializer-free) compiler if the cap is reached or Apple's gpuarchiver
-// LMDB hits MDB_MAP_FULL/MDB_BAD_TXN. Never calls flush_pso_archive_state() while holding shared_lock.
 template <class F>
 auto compile_pso_with_state(id<MTL4Compiler> plain_compiler, const std::shared_ptr<PsoArchiveState> &st,
                             NSError **out_err, F fn) {
@@ -684,7 +1264,7 @@ auto compile_pso_with_state(id<MTL4Compiler> plain_compiler, const std::shared_p
             BERR("MTL4Archive serializer hit LMDB/archiver limit (%s); disabling serializer capture and retrying on plain MTL4Compiler",
                  local_err && local_err.localizedDescription ? local_err.localizedDescription.UTF8String : "unknown");
           flush_pso_archive_state(st, false);
-          // Fall through immediately to plain compiler below.
+
         } else {
           if (out_err) *out_err = local_err;
           return r;
@@ -704,7 +1284,7 @@ auto compile_pso_with_state(id<MTL4Compiler> plain_compiler, const std::shared_p
 template <class F> auto compile_pso(Device *d, NSError **out_err, F fn) {
   return compile_pso_with_state(d->compiler, d ? d->pso_archive_state : nullptr, out_err, std::move(fn));
 }
-// Shader cache counters (cumulative): served from the on-disk cache, converted by MSC, MSC time.
+
 void pso_stats(uint64_t *n, uint64_t *us) {
   *n = g_pso_n;
   *us = g_pso_us;
@@ -722,13 +1302,7 @@ uint32_t rootsig_destroy(d3dmtl_handle_arg *a) {
 
 namespace {
 
-// ---- On-disk cache of Metal Shader Converter output ----
-// MSC costs CPU time per shader (UE creates thousands of PSOs while loading); the converted
-// metallib, entry point name and reflection are stored under ~/Library/Caches/d3d12mtl/msc (or
-// D3D12MTL_CACHE_DIR), keyed by SHA-256 of everything that affects the output. Metal's own shader
-// cache then skips the GPU back-end compile for the same metallib. D3D12MTL_NO_SHADER_CACHE=1 turns
-// it off. Bump kCacheVersion when convert() changes what it asks MSC for.
-constexpr uint32_t kCacheVersion = 3; // 2: bounds checks, 3: D3DMetal default flags
+constexpr uint32_t kCacheVersion = 8;
 
 const std::string &cache_dir() {
   static const std::string dir = [] {
@@ -810,8 +1384,6 @@ static std::string macho_uuid_from_file(const char *path) {
   return macho_uuid_from_header(reinterpret_cast<const struct mach_header_64 *>(buf.data()), buf.size());
 }
 
-// Identifies the converter build via immutable Mach-O LC_UUID (codesign/cp/mtime invariant),
-// falling back to path:size:mtime only if LC_UUID cannot be read.
 const std::string &msc_identity() {
   static const std::string id = [] {
     const char *path = getenv("D3D12MTL_MSC_PATH");
@@ -853,7 +1425,6 @@ std::string cache_key(const std::string &head, const void *dxil, size_t size) {
   return hex;
 }
 
-// File: "D3MC", version, stage, threads[3], name, vertex inputs, metallib.
 struct CacheEntry {
   uint32_t stage = 0, threads[3] = {1, 1, 1};
   std::string fn;
@@ -899,14 +1470,10 @@ void cache_write(const std::string &path, const CacheEntry &e) {
   if (!f) return;
   bool ok = fwrite(b.data(), 1, b.size(), f) == b.size();
   ok = fclose(f) == 0 && ok;
-  if (ok) rename(tmp.c_str(), path.c_str()); // atomic: readers see a whole file or none
+  if (ok) rename(tmp.c_str(), path.c_str());
   else unlink(tmp.c_str());
 }
 
-// ---- DXBC (shader model 5.x, FXC) -> DXIL ----
-// D3D12 accepts SM 5.x bytecode, MSC reads only DXIL. DXC's DXBC converter (projects/dxilconv,
-// ported to macOS in third_party/dxc-src, built as libdxilconv.dylib) translates it first. Looked
-// up next to this library, then D3D12MTL_DXILCONV_PATH, then /usr/local/lib.
 bool is_dxbc_sm5(const void *code, size_t size) {
   const uint8_t *b = (const uint8_t *)code;
   if (size < 32 || memcmp(b, "DXBC", 4)) return false;
@@ -959,42 +1526,75 @@ DxbcConv &dxbc_conv() {
   return c;
 }
 
-// DxbcConverter is single-use (no Reset(); member maps like m_HandleMap / m_IndexableRegs /
-// m_pIcbGV retain LLVM Value* pointers from prior modules). Create and release one instance per
-// conversion so worker threads run in parallel with a clean LLVMContext and zero stale state.
 bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std::string &error) {
-  DxbcConv &c = dxbc_conv();
-  if (!c.create) { error = "Unsupported DXBC (shader model 5) bytecode: no converter"; return false; }
-  static const DxbcConv::GUIDx clsid = {0x4900391e, 0xb752, 0x4edd, {0xa8, 0x85, 0x6f, 0xb7, 0x6e, 0x25, 0xad, 0xdb}};
-  static const DxbcConv::GUIDx iid = {0x5f956ed5, 0x78d1, 0x4b15, {0x82, 0x47, 0xf7, 0x18, 0x76, 0x14, 0xa0, 0x41}};
-  void *conv = nullptr;
-  if (c.create(clsid, iid, &conv) < 0 || !conv) {
-    error = "Unsupported DXBC (shader model 5) bytecode: no converter";
-    return false;
+  if (code && size) {
+    unsigned char md[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(code, (CC_LONG)size, md);
+    std::string key((const char *)md, sizeof(md));
+    static std::mutex &mu = *new std::mutex;
+    static std::unordered_map<std::string, std::vector<uint8_t>> &cache =
+        *new std::unordered_map<std::string, std::vector<uint8_t>>;
+    static std::deque<std::string> &fifo = *new std::deque<std::string>;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      auto it = cache.find(key);
+      if (it != cache.end()) {
+        *out = it->second;
+        return true;
+      }
+    }
+    DxbcConv &c = dxbc_conv();
+    if (!c.create) { error = "Unsupported DXBC (shader model 5) bytecode: no converter"; return false; }
+    static const DxbcConv::GUIDx clsid = {0x4900391e, 0xb752, 0x4edd, {0xa8, 0x85, 0x6f, 0xb7, 0x6e, 0x25, 0xad, 0xdb}};
+    static const DxbcConv::GUIDx iid = {0x5f956ed5, 0x78d1, 0x4b15, {0x82, 0x47, 0xf7, 0x18, 0x76, 0x14, 0xa0, 0x41}};
+    void *conv = nullptr;
+    if (c.create(clsid, iid, &conv) < 0 || !conv) {
+      error = "Unsupported DXBC (shader model 5) bytecode: no converter";
+      return false;
+    }
+    double t0 = CACurrentMediaTime();
+    void *dxil = nullptr;
+    uint32_t n = 0;
+    wchar_t *diag = nullptr;
+    void **vt = *(void ***)conv;
+    int32_t hr = -1;
+    std::string guard_err;
+    const bool ok = run_compiler_guarded(
+        [&]() -> bool {
+          hr = ((DxbcConv::ConvertFn)vt[3])(conv, code, (uint32_t)size, nullptr, &dxil, &n, &diag);
+          return true;
+        },
+        guard_err, "dxbc_to_dxil");
+    if (ok) ((DxbcConv::ReleaseFn)vt[2])(conv);
+    if (diag) free(diag);
+    c.us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
+    if (!ok || hr < 0 || !dxil) {
+      error = !ok ? ("Unsupported DXBC (shader model 5) bytecode: " + guard_err)
+                  : ("Unsupported DXBC (shader model 5) bytecode: conversion failed (hr " + std::to_string(hr) + ")");
+      return false;
+    }
+    out->assign((const uint8_t *)dxil, (const uint8_t *)dxil + n);
+    free(dxil);
+    c.converted++;
+    {
+      std::lock_guard<std::mutex> g(mu);
+      auto [it, inserted] = cache.emplace(key, *out);
+      if (inserted) {
+        fifo.push_back(key);
+        while (cache.size() > 1024 && !fifo.empty()) {
+          cache.erase(fifo.front());
+          fifo.pop_front();
+        }
+      }
+    }
+    return true;
   }
-  double t0 = CACurrentMediaTime();
-  void *dxil = nullptr;
-  uint32_t n = 0;
-  wchar_t *diag = nullptr;
-  void **vt = *(void ***)conv;
-  int32_t hr = ((DxbcConv::ConvertFn)vt[3])(conv, code, (uint32_t)size, nullptr, &dxil, &n, &diag);
-  ((DxbcConv::ReleaseFn)vt[2])(conv);
-  if (diag) free(diag);
-  c.us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
-  if (hr < 0 || !dxil) {
-    error = "Unsupported DXBC (shader model 5) bytecode: conversion failed (hr " + std::to_string(hr) + ")";
-    return false;
-  }
-  out->assign((const uint8_t *)dxil, (const uint8_t *)dxil + n);
-  free(dxil); // CoTaskMemAlloc outside Windows is malloc (DXC's WinAdapter)
-  c.converted++;
-  return true;
+  error = "Unsupported DXBC (shader model 5) bytecode: empty";
+  return false;
 }
 
 using CompilerPtr = std::unique_ptr<IRCompiler, void (*)(IRCompiler *)>;
 
-// An MSC compiler set up the way every d3d12mtl shader is compiled.
-// SFI0 shader feature flags of a DXIL container (0 when absent).
 uint64_t dxil_sfi0(const void *ptr, uint64_t size) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return 0;
@@ -1011,15 +1611,16 @@ uint64_t dxil_sfi0(const void *ptr, uint64_t size) {
   }
   return 0;
 }
-// D3D12MTL_NO_BOUNDS_NATIVE16=1 (measurement): no bounds checks in shaders that use native 16-bit
-// types (none of Expedition 33's; HelixSR's FSR 4 kernels all do).
-// D3D12MTL_RO_NOBOUNDS: 0 = off, 1 = default (read-only fragment shaders with no UAVs — keeps
-// robust OOB zero reads on UE5 vertex/compute shaders such as VSM), 2 = all read-only stages.
+
+static thread_local bool g_tess_ref_no_bounds = false;
+static thread_local int g_tbo_override = -1;
+
 bool no_bounds_for(const void *dxil, size_t size, IRShaderStage want) {
+  if (g_tess_ref_no_bounds) return true;
   static const bool on16 = getenv("D3D12MTL_NO_BOUNDS_NATIVE16") && getenv("D3D12MTL_NO_BOUNDS_NATIVE16")[0] == '1';
   static const int ro_mode = [] {
     const char *e = getenv("D3D12MTL_RO_NOBOUNDS");
-    return e ? atoi(e) : 1;
+    return e ? atoi(e) : 0;
   }();
   if (on16 && (dxil_sfi0(dxil, size) & 0x40000)) return true;
   if (ro_mode >= 2 && !::d3d12mtl::backend::dxil_declares_uav(dxil, size)) return true;
@@ -1028,7 +1629,7 @@ bool no_bounds_for(const void *dxil, size_t size, IRShaderStage want) {
 }
 
 static bool no_sample_nan0_on() {
-  static const bool on = !(getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '0');
+  static const bool on = getenv("D3D12MTL_NO_SAMPLE_NAN0") && getenv("D3D12MTL_NO_SAMPLE_NAN0")[0] == '1';
   return on;
 }
 
@@ -1042,7 +1643,7 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, u
   static const bool msc_validate = (getenv("MTL_DEBUG_LAYER") && getenv("MTL_DEBUG_LAYER")[0] != '0') ||
                                    (getenv("D3D12MTL_MSC_VALIDATE") && getenv("D3D12MTL_MSC_VALIDATE")[0] == '1');
   CompilerPtr c(m.IRCompilerCreate(), m.IRCompilerDestroy);
-  // GAP-D-07: clamp GPU family enum to IRGPUFamilyApple10 so Apple11+ hardware never passes an invalid enum.
+
   const uint32_t fam = std::clamp<uint32_t>(d->apple_family, 7u, 10u);
   m.IRCompilerSetMinimumGPUFamily(c.get(), (IRGPUFamily)(1000 + fam));
   m.IRCompilerSetMinimumDeploymentTarget(c.get(), IROperatingSystem_macOS, "26.0.0");
@@ -1051,22 +1652,10 @@ CompilerPtr new_compiler(Device *d, RootSignature *rs, bool no_bounds = false, u
   if (m.IRCompilerSetValidationFlags && !msc_validate) m.IRCompilerSetValidationFlags(c.get(), IRCompilerValidationFlagNone);
   if (m.IRCompilerSetIntRTMask && int_rt_mask) m.IRCompilerSetIntRTMask(c.get(), int_rt_mask);
   if (m.IRCompilerEnableFP64Emulation && fp64_emu) m.IRCompilerEnableFP64Emulation(c.get(), true);
-  // HLSL may read an array view through a Texture2D declaration and a 2D view through a
-  // Texture2DArray one (UE 5.4's TSR does both with its history); Metal needs the view type to
-  // match the shader. With this flag every 1D/2D texture is a 2D array in the shader (cubes are
-  // cube arrays, MS textures MS arrays), and descriptors always hold array views
-  // (descriptors.cpp, array_view_type).
-  // The compatibility flags Apple's D3DMetal turns on by default (D3DM_BOUNDS_CHECK,
-  // D3DM_FLUSH_POS_INF_TO_NAN, D3DM_MIN_LOD_CLAMP, D3DM_LOD_BIAS, D3DM_POSITION_INVARIANCE,
-  // D3DM_SAMPLE_NAN_TO_ZERO all default to 1 in its option parser), plus ForceTextureArray:
-  // - bounds checks: D3D12 buffer views are robust (reads past the view return 0, writes are
-  //   dropped); without them out-of-range writes land in the next allocation (intermittent garbage,
-  //   230 ms skin-cache passes and VSM timeouts in Expedition 33 with FSR);
-  // - min LOD clamp / LOD bias: the SRV's ResourceMinLODClamp and the sampler's MipLODBias, both
-  //   already in our descriptors' metadata (upscalers use a negative bias);
-  // - position invariance: a depth pre-pass and the base pass compute identical positions;
-  // - NaN to zero on sampling, +-Inf positions to NaN (D3D hardware behaviour).
-  // D3D12MTL_COMPAT=<hex mask> replaces the set (experiments).
+  if (m.IRCompilerEnableFeedback) m.IRCompilerEnableFeedback(c.get(), true);
+  if (m.IRCompilerSupportGloballyCoherent) m.IRCompilerSupportGloballyCoherent(c.get(), true);
+  if (m.IRCompilerEnableGOSPayloadReadWAP) m.IRCompilerEnableGOSPayloadReadWAP(c.get(), true);
+
   static const bool no_sample_nan0 = no_sample_nan0_on();
   static const uint32_t compat = getenv("D3D12MTL_COMPAT") ? (uint32_t)strtoul(getenv("D3D12MTL_COMPAT"), nullptr, 16)
       : (getenv("D3D12MTL_NO_BOUNDS_CHECK") ? 0u : (uint32_t)IRCompatibilityFlagBoundsCheck) |
@@ -1102,14 +1691,33 @@ static bool is_integer_mtl_format(uint32_t f) {
   }
 }
 
-// D3D12 silently ignores BlendEnable on integer and non-blendable RTV formats (e.g. RE Engine
-// PSOs with RGBA8_UINT + BlendEnable=TRUE, or IndependentBlendEnable=FALSE broadcasting RT0);
-// Metal aborts during pipeline validation if blendingState is enabled on a non-blendable format.
 static bool is_blendable_mtl_format(uint32_t f) {
   if (!f) return false;
   if (is_integer_mtl_format(f)) return false;
   if ((MTLPixelFormat)f == MTLPixelFormatRGB9E5Float) return false;
   return true;
+}
+
+static uint8_t mtl_rt_out_kind(uint32_t f) {
+  if (!f) return 0u;
+  switch ((MTLPixelFormat)f) {
+  case MTLPixelFormatR8Sint: case MTLPixelFormatR16Sint: case MTLPixelFormatRG8Sint:
+  case MTLPixelFormatR32Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA8Sint:
+  case MTLPixelFormatRG32Sint: case MTLPixelFormatRGBA16Sint: case MTLPixelFormatRGBA32Sint:
+    return 2u;
+  case MTLPixelFormatR8Uint: case MTLPixelFormatR16Uint: case MTLPixelFormatRG8Uint:
+  case MTLPixelFormatR32Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA8Uint:
+  case MTLPixelFormatRGB10A2Uint: case MTLPixelFormatRG32Uint: case MTLPixelFormatRGBA16Uint:
+  case MTLPixelFormatRGBA32Uint:
+    return 3u;
+  default: return 1u;
+  }
+}
+
+static void compute_rt_out_kinds(const d3dmtl_graphics_pso_create *a, uint8_t out[8]) {
+  memset(out, 0, 8);
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
+    out[i] = mtl_rt_out_kind(a->rt_format[i]);
 }
 
 static uint8_t compute_int_rt_mask(const d3dmtl_graphics_pso_create *a) {
@@ -1126,7 +1734,6 @@ static MTL4CompilerTaskOptions *pso_task_options(Device *d) {
   return opts;
 }
 
-// DXIL -> metallib -> MTLLibrary, with the function name MSC gave the entry point.
 struct MemLib {
   id<MTLLibrary> lib;
   NSString *fn;
@@ -1142,11 +1749,9 @@ std::unordered_map<std::string, MemLib> &mem_lib_cache() {
   static auto *c = new std::unordered_map<std::string, MemLib>;
   return *c;
 }
-// The cache held every library of the run (Elden Ring: ~8000, ~150 MB of metallibs). Above D3D12MTL_LIB_CACHE_MB
-// (live, default 32; 0 = no cap) the oldest go (pipelines keep their own code; a later miss reads the disk cache).
-// shortcut: first in, first out, hits do not refresh an entry; an LRU only if misses show up in the log.
+
 std::deque<std::pair<std::string, size_t>> &mem_lib_order() { static auto *q = new std::deque<std::pair<std::string, size_t>>; return *q; }
-void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under mem_lib_lock
+void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) {
   if (!mem_lib_cache().emplace(key, std::move(ml)).second) return;
   mem_lib_order().emplace_back(key, bytes);
   g_mem_lib_bytes += bytes;
@@ -1160,10 +1765,8 @@ void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) { // under m
   }
 }
 
-} // namespace
+}
 
-// UMA-01: evict compiled MTLLibrary memory cache down to <= 8 MB under macOS memory pressure
-// (pipelines retain their compiled GPU binaries; subsequent misses reload from disk cache).
 void evict_mem_lib_cache_pressure() {
   std::lock_guard<std::mutex> g(mem_lib_lock());
   constexpr uint64_t kPressureCap = 8ull << 20;
@@ -1237,7 +1840,10 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                    bool dual_source = false, bool *out_a64_hsr = nullptr,
                    bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
                    uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr,
-                   uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr);
+                   uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr, uint32_t sample_mask = ~0u,
+                   uint32_t rt_sample_count = 1, const FloatBlendEmul *float_zsub = nullptr,
+                   const uint8_t *rt_out_kinds = nullptr, bool a2c_guard = false,
+                   IRInputTopology input_topology = IRInputTopologyUndefined, uint32_t msaa_flags = 0);
 
 bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
              NSString **fn, std::string &error, uint32_t *threads = nullptr,
@@ -1246,11 +1852,15 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
              bool dual_source = false, bool *out_a64_hsr = nullptr,
              bool allow_a64_fbf = false, bool *out_a64_fbf = nullptr,
              uint32_t *out_a64_fbf_space = nullptr, uint32_t *out_a64_fbf_reg = nullptr,
-             uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr) {
+             uint8_t int_rt_mask = 0, std::string *out_cache_key = nullptr, uint32_t sample_mask = ~0u,
+             uint32_t rt_sample_count = 1, const FloatBlendEmul *float_zsub = nullptr,
+             const uint8_t *rt_out_kinds = nullptr, bool a2c_guard = false,
+             IRInputTopology input_topology = IRInputTopologyUndefined, uint32_t msaa_flags = 0) {
   return run_compiler_guarded([&]() {
     return convert_inner(d, rs, dxil, size, want, lib, fn, error, threads, vertex_inputs, logic_ops,
                          writes_no_attachment, dual_source, out_a64_hsr, allow_a64_fbf, out_a64_fbf,
-                         out_a64_fbf_space, out_a64_fbf_reg, int_rt_mask, out_cache_key);
+                         out_a64_fbf_space, out_a64_fbf_reg, int_rt_mask, out_cache_key, sample_mask,
+                         rt_sample_count, float_zsub, rt_out_kinds, a2c_guard, input_topology, msaa_flags);
   }, error, "MSC shader convert");
 }
 
@@ -1261,7 +1871,9 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                    bool dual_source, bool *out_a64_hsr,
                    bool allow_a64_fbf, bool *out_a64_fbf,
                    uint32_t *out_a64_fbf_space, uint32_t *out_a64_fbf_reg,
-                   uint8_t int_rt_mask, std::string *out_cache_key) {
+                   uint8_t int_rt_mask, std::string *out_cache_key, uint32_t sample_mask,
+                   uint32_t rt_sample_count, const FloatBlendEmul *float_zsub,
+                   const uint8_t *rt_out_kinds, bool a2c_guard, IRInputTopology input_topology, uint32_t msaa_flags) {
   if (out_a64_hsr) *out_a64_hsr = false;
   if (out_a64_fbf) *out_a64_fbf = false;
   if (out_a64_fbf_space) *out_a64_fbf_space = 0;
@@ -1275,6 +1887,12 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   static const bool fp64_emu = getenv("D3D12MTL_FP64_EMU") && getenv("D3D12MTL_FP64_EMU")[0] == '1';
   static const bool dxbc_minprec = getenv("D3D12MTL_DXBC_MINPREC") && getenv("D3D12MTL_DXBC_MINPREC")[0] != '0';
   static const std::string compat_env = getenv("D3D12MTL_COMPAT") ? getenv("D3D12MTL_COMPAT") : "-";
+  bool has_cmp_static_sampler = false;
+  if (rs) {
+    for (const auto &ss : rs->raw_samplers) {
+      if (ss.comparison >= 1 && ss.comparison <= 8) { has_cmp_static_sampler = true; break; }
+    }
+  }
   std::string head = "v" + std::to_string(kCacheVersion) + "|" + msc_identity() + "|fam " + std::to_string(std::clamp<uint32_t>(d->apple_family, 7u, 10u)) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size, want) ? "|nobounds16" : "") +
@@ -1282,12 +1900,24 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                      (disable_nan_inf ? "|nonaninf" : "") +
                      (fp64_emu ? "|fp64" : "") +
                      (int_rt_mask ? "|intrt " + std::to_string(int_rt_mask) : "") +
+                     (want == IRShaderStageFragment && sample_mask != ~0u ? "|smask " + std::to_string(sample_mask) : "") +
+                     (want == IRShaderStageFragment && rt_sample_count > 1 ? "|rtsc " + std::to_string(rt_sample_count) : "") +
+                     (want == IRShaderStageFragment && msaa_flags ? "|mf " + std::to_string(msaa_flags) : "") +
                      (const_div_fix() ? "|cdiv1" : "") +
-                     (dxil_opt_enabled() ? "|dopt1" : "") +
-                     "|msclow1" +
+                     (dxil_opt_enabled() ? "|dopt8" : "") +
+                     "|msclow81" +
+                     (want == IRShaderStageVertex && input_topology == IRInputTopologyPoint ? "|itop 1" : "") +
+                     (want == IRShaderStageFragment && rt_out_kinds
+                          ? "|rtk " + std::to_string((uint32_t)rt_out_kinds[0] | ((uint32_t)rt_out_kinds[1] << 2) |
+                                                     ((uint32_t)rt_out_kinds[2] << 4) | ((uint32_t)rt_out_kinds[3] << 6) |
+                                                     ((uint32_t)rt_out_kinds[4] << 8) | ((uint32_t)rt_out_kinds[5] << 10) |
+                                                     ((uint32_t)rt_out_kinds[6] << 12) | ((uint32_t)rt_out_kinds[7] << 14))
+                          : "") +
+                     (want == IRShaderStageFragment && a2c_guard ? "|a2cg1" : "") +
+                     (has_cmp_static_sampler ? "|cmpsmp " + rs->sampler_text : "") +
                      "|compat " + compat_env + "|stage " + std::to_string(want) + "|vin " +
                      std::to_string(vertex_inputs != nullptr) + "|rs " + (rs ? rs->text : std::string("none")) + "|";
-  // SM 5.x: what dxilconv makes of it (GAP-D-07: include D3D12MTL_DXBC_MINPREC in cache key).
+
   if (is_dxbc_sm5(dxil, size)) head += dxbc_minprec ? "dxbc 3 minprec|" : "dxbc 3|";
   if (emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size)) {
     const bool is_ps = want == IRShaderStageFragment;
@@ -1307,15 +1937,26 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     else if (a64_pitch() != 32768) head += " pitch " + std::to_string(a64_pitch());
     head += "|";
   }
-  if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) head += "tbo 6|";
+  const bool use_tbo = typed_offset_fix() && (g_tbo_override >= 0 ? (g_tbo_override != 0) : d->uses_tbo_offset.load(std::memory_order_acquire));
+  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) head += "tbo 8|";
   const bool cull_dist = cull_distance_fix() && dxil_uses_cull_distance(dxil, size);
-  if (cull_dist) head += "cull2clip 1|";
-  // D3D12 logic ops (pixel shaders of PSOs that use them): rewritten to framebuffer fetch.
+  if (cull_dist) head += "cull2clip 2|";
+
   std::string lop_tag;
   if (logic_ops && logic_op_emulation())
     for (int i = 0; i < D3DMTL_MAX_RTS; i++)
-      if (logic_ops[i]) lop_tag += std::to_string(i) + ":" + std::to_string(logic_ops[i] & 0xff) + " ";
+      if (logic_ops[i]) lop_tag += std::to_string(i) + ":" + std::to_string(logic_ops[i] & 0xff) + "." + std::to_string((logic_ops[i] >> 16) & 0xff) + " ";
   if (!lop_tag.empty()) head += "lop 1 " + lop_tag + "|";
+  std::string fz_tag;
+  bool fz_needs_fbf = false;
+  if (float_zsub && want == IRShaderStageFragment)
+    for (int i = 0; i < D3DMTL_MAX_RTS; i++)
+      if (float_zsub[i].mode) {
+        const auto &fb = float_zsub[i];
+        fz_tag += std::to_string(i) + ":" + std::to_string(fb.mode) + " ";
+        if (fb.mode == 4) fz_needs_fbf = true;
+      }
+  if (!fz_tag.empty()) head += "fzsub 5 " + fz_tag + "|";
   const bool ret_disc = writes_no_attachment && want == IRShaderStageFragment && ps_return_fix();
   if (ret_disc) head += "retdisc 1|";
   const bool vsm_ez = vsm_earlyz_enabled() && dxil_uses_tex_uav(dxil, size);
@@ -1325,7 +1966,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   if (use_dsb) head += "dsb 1|";
   const std::string key = cache_key(head, dxil, size);
   const std::string mem_key = std::to_string((uintptr_t)(__bridge void *)d->mtl) + ":" + key;
-  {
+  auto lookup_mem_lib = [&]() -> bool {
     std::lock_guard<std::mutex> g(mem_lib_lock());
     auto it = mem_lib_cache().find(mem_key);
     if (it != mem_lib_cache().end() && it->second.stage == (uint32_t)want) {
@@ -1341,9 +1982,34 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       g_msc_hits++;
       return true;
     }
-  }
+    return false;
+  };
+  if (lookup_mem_lib()) return true;
+  struct FlightGuard {
+    static std::mutex &mu() { static auto *m = new std::mutex; return *m; }
+    static std::condition_variable &cv() { static auto *c = new std::condition_variable; return *c; }
+    static std::unordered_set<std::string> &active() { static auto *s = new std::unordered_set<std::string>; return *s; }
+    std::string k;
+    bool owned = false;
+    explicit FlightGuard(const std::string &mk) : k(mk) {
+      std::unique_lock<std::mutex> l(mu());
+      cv().wait(l, [&] { return active().find(k) == active().end(); });
+      active().insert(k);
+      owned = true;
+    }
+    ~FlightGuard() {
+      if (!owned) return;
+      {
+        std::lock_guard<std::mutex> l(mu());
+        active().erase(k);
+      }
+      cv().notify_all();
+    }
+  };
+  FlightGuard flight_guard(mem_key);
+  if (lookup_mem_lib()) return true;
   std::string cpath;
-  std::vector<uint8_t> converted; // SM 5.x bytecode as DXIL (the cache key stays the original bytes)
+  std::vector<uint8_t> converted;
   if (!cache_dir().empty()) {
     cpath = cache_dir() + "/" + key + ".bin";
     CacheEntry e;
@@ -1376,16 +2042,65 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     }
   }
   struct MscTimer { double t0 = CACurrentMediaTime(); ~MscTimer() { g_msc_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_msc_misses++; } } timer;
-  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? int_rt_mask : 0, want);
-
   if (is_dxbc_sm5(dxil, size)) {
     if (!dxbc_to_dxil(dxil, size, &converted, error)) return false;
     dxil = converted.data();
     size = converted.size();
   }
-  // D3D12MTL_ATOMIC64_EMU=1: 64-bit atomics (Nanite) rewritten as FBF / ROV (PS) or atomic/early-z (CS/PS) (dxil_patch.cpp).
-  // For FBF candidates, convert early returns to discards BEFORE adding SV_Target0 storeOutput so masked shaders
-  // keep accurate quad derivatives while FBF's storeOutput before ret void stays intact.
+  std::vector<uint8_t> d24_buf;
+  if (want == IRShaderStageFragment && (msaa_flags & 8u) != 0u) {
+    int d24_rep = 0;
+    std::string d24_err;
+    if (dxil_ps_quantize_d24_depth(dxil, size, &d24_buf, &d24_rep, d24_err) && d24_rep > 0) {
+      dxil = d24_buf.data();
+      size = d24_buf.size();
+    }
+  }
+  std::vector<uint8_t> psout_buf;
+  uint8_t eff_int_rt = int_rt_mask;
+  if (want == IRShaderStageFragment && (rt_out_kinds != nullptr || a2c_guard)) {
+    uint8_t rk_zero[8] = {};
+    int poc_rep = 0;
+    std::string poc_err;
+    if (dxil_patch_psout_cast(dxil, size, rt_out_kinds ? rt_out_kinds : rk_zero, dual_source, a2c_guard,
+                              &psout_buf, &poc_rep, poc_err)) {
+      if (poc_rep > 0) {
+        dxil = psout_buf.data();
+        size = psout_buf.size();
+      }
+      if (rt_out_kinds != nullptr) eff_int_rt = 0;
+    }
+  }
+  CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? eff_int_rt : 0, want);
+  if (want == IRShaderStageVertex && input_topology != IRInputTopologyUndefined)
+    m.IRCompilerSetInputTopology(c.get(), input_topology);
+  std::vector<uint8_t> msaa_q;
+  bool msaa_fbf_cov = false;
+  const uint32_t hw_sc_here = (uint32_t)metal_sample_count(d->mtl, rt_sample_count);
+  if (want == IRShaderStageFragment && (rt_sample_count > 1 || (msaa_flags & 7u) != 0u || dxil_uses_rt_sample_query(dxil, size))) {
+    int replaced = 0;
+    std::string why;
+    if (dxil_emulate_rt_sample_query(dxil, size, rt_sample_count, &msaa_q, &replaced, why, hw_sc_here, msaa_flags,
+                                     sample_mask, &msaa_fbf_cov) && replaced > 0) {
+      dxil = msaa_q.data();
+      size = msaa_q.size();
+    }
+  }
+  if (msaa_fbf_cov && m.IRCompilerSetFramebufferFetchResourceSpace) {
+    m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
+  } else if (want == IRShaderStageFragment && sample_mask != ~0u && m.IRCompilerSetSampleMask) {
+    m.IRCompilerSetSampleMask(c.get(), sample_mask);
+  }
+  std::vector<uint8_t> ps_msaa_uav;
+  if (want == IRShaderStageFragment && rt_sample_count > 1 && dxil_ps_has_uav_writes(dxil, size)) {
+    int replaced = 0;
+    std::string why;
+    if (dxil_ps_msaa_gate_uav_writes(dxil, size, &ps_msaa_uav, &replaced, why) && replaced > 0) {
+      dxil = ps_msaa_uav.data();
+      size = ps_msaa_uav.size();
+    }
+  }
+
   const bool want_a64 = emulate_atomic64(d) && dxil_uses_i64_atomics(dxil, size);
   const bool allow_fbf_here = want == IRShaderStageFragment && allow_a64_fbf && rs != nullptr && a64_fbf();
   std::vector<uint8_t> rd_pre;
@@ -1425,9 +2140,9 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
         m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
     }
   }
-  // Typed buffer views not 16-byte aligned: index + (width & 15), see dxil_patch.cpp.
+
   std::vector<uint8_t> tbo;
-  if (typed_offset_fix() && dxil_uses_typed_buffers(dxil, size)) {
+  if (use_tbo && dxil_uses_typed_buffers(dxil, size)) {
     int replaced = 0;
     std::string why;
     if (!dxil_fix_typed_offsets(dxil, size, &tbo, &replaced, why)) {
@@ -1442,7 +2157,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = tbo.size();
     }
   }
-  // SV_CullDistance (MSC drops it) as SV_ClipDistance, see dxil_patch.cpp.
+
   std::vector<uint8_t> c2c;
   if (cull_dist) {
     int replaced = 0;
@@ -1455,7 +2170,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = c2c.size();
     }
   }
-  // Early returns as discards (attachment-less PSOs: implicit derivatives after a return), see dxil_patch.cpp.
+
   std::vector<uint8_t> rd;
   if (ret_disc && !ret_disc_done && !a64_fbf_used) {
     int replaced = 0;
@@ -1470,7 +2185,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = rd.size();
     }
   }
-  // VSM 32-bit texture UMax early-z guard: skip texture atomic when plain textureLoad >= new value.
+
   std::vector<uint8_t> vez;
   if (vsm_ez) {
     int replaced = 0;
@@ -1485,7 +2200,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = vez.size();
     }
   }
-  // Logic ops: op(value, target) in the shader, the target read through framebuffer fetch.
+
   std::vector<uint8_t> lop;
   if (!lop_tag.empty()) {
     int replaced = 0;
@@ -1500,7 +2215,30 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       if (m.IRCompilerSetFramebufferFetchResourceSpace) m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
     }
   }
-  // Single-pass DXIL IR optimization (D3D12MTL_DXIL_OPT=1) + MUL-03 constant dividend guard.
+  std::vector<uint8_t> fz_buf;
+  if (!fz_tag.empty()) {
+    int replaced = 0;
+    std::string why;
+    if (dxil_emulate_float_zero_sub(dxil, size, float_zsub, &fz_buf, &replaced, why) && replaced > 0) {
+      dxil = fz_buf.data();
+      size = fz_buf.size();
+      if (fz_needs_fbf && m.IRCompilerSetFramebufferFetchResourceSpace)
+        m.IRCompilerSetFramebufferFetchResourceSpace(c.get(), kLogicOpSpace);
+    }
+  }
+
+  std::vector<uint8_t> cmp_smp;
+  if (rs && !rs->raw_samplers.empty() &&
+      dxil_needs_cmp_sample_lowering(dxil, size, rs->raw_samplers.data(), rs->raw_samplers.size())) {
+    int cs_n = 0;
+    std::string why;
+    if (!dxil_lower_cmp_sample(dxil, size, rs->raw_samplers.data(), rs->raw_samplers.size(), &cmp_smp, &cs_n, why)) {
+      BERR("dxil_lower_cmp_sample: %s", why.c_str());
+    } else if (cs_n > 0) {
+      dxil = cmp_smp.data();
+      size = cmp_smp.size();
+    }
+  }
   std::vector<uint8_t> cdiv;
   if (dxil_opt_enabled() || const_div_fix()) {
     int opt_n = 0, cdiv_n = 0;
@@ -1524,6 +2262,50 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       size = msc_low.size();
     }
   }
+  std::vector<uint8_t> nug_buf;
+  if (dxil_needs_null_uav_guard(dxil, size)) {
+    int nug_n = 0;
+    std::string why;
+    if (!dxil_guard_null_heap_uav(dxil, size, &nug_buf, &nug_n, why)) {
+      BERR("dxil_guard_null_heap_uav: %s", why.c_str());
+    } else if (nug_n > 0) {
+      dxil = nug_buf.data();
+      size = nug_buf.size();
+    }
+  }
+  std::vector<uint8_t> wh_buf;
+  if (want == IRShaderStageFragment) {
+    int wh_n = 0;
+    std::string why;
+    if (!dxil_patch_wave_helpers(dxil, size, &wh_buf, &wh_n, why)) {
+      BERR("dxil_patch_wave_helpers: %s", why.c_str());
+    } else if (wh_n > 0) {
+      dxil = wh_buf.data();
+      size = wh_buf.size();
+    }
+  }
+  std::vector<uint8_t> sm67_buf;
+  {
+    int s67_n = 0;
+    std::string why;
+    if (!dxil_patch_sm67(dxil, size, &sm67_buf, &s67_n, why)) {
+      BERR("dxil_patch_sm67: %s", why.c_str());
+    } else if (s67_n > 0) {
+      dxil = sm67_buf.data();
+      size = sm67_buf.size();
+    }
+  }
+  std::vector<uint8_t> dp_buf;
+  {
+    int dp_n = 0;
+    std::string why;
+    if (!dxil_patch_denorm_preserve(dxil, size, &dp_buf, &dp_n, why)) {
+      BERR("dxil_patch_denorm_preserve: %s", why.c_str());
+    } else if (dp_n > 0) {
+      dxil = dp_buf.data();
+      size = dp_buf.size();
+    }
+  }
   IRObject *in = m.IRObjectCreateFromDXIL((const uint8_t *)dxil, size, IRBytecodeOwnershipNone);
   if (!in) { error = "not a DXIL container"; return false; }
   if (use_dsb) m.IRCompilerSetDualSourceBlendingConfiguration(c.get(), IRDualSourceBlendingConfigurationForceEnabled);
@@ -1536,8 +2318,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   }
   m.IRObjectDestroy(in);
   if (!out) {
-    // Name the container's parts (DXIL has "DXIL"; SM 5.x DXBC from FXC has "SHEX"/"SHDR", which
-    // MSC cannot read) and keep the bytecode for inspection.
+
     std::string parts;
     const uint8_t *b = (const uint8_t *)dxil;
     if (size >= 32 && !memcmp(b, "DXBC", 4)) {
@@ -1556,9 +2337,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       if (FILE *f = fopen(path.c_str(), "wb")) { fwrite(dxil, 1, size, f); fclose(f); }
     }
     error = "Metal Shader Converter failed (error code " + std::to_string(err ? m.IRErrorGetCode(err) : 0) + ")";
-    // SM 5.x bytecode (FXC's DXBC) is valid in D3D12 but MSC reads only DXIL: such pipelines become
-    // placeholders (their draws are skipped) instead of a failure the engine treats as fatal.
-    // TODO: convert DXBC to DXIL (DXC's dxilconv) so they draw.
+
     if (parts.find("SHEX") != std::string::npos || parts.find("SHDR") != std::string::npos)
       error = "Unsupported DXBC (shader model 5) bytecode: " + error;
     if (err) m.IRErrorDestroy(err);
@@ -1585,8 +2364,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       m.IRShaderReflectionReleaseVertexInfo(&vs);
     }
   }
-  // Mesh and amplification shaders: numthreads in `threads`, the payload size and output limits as named
-  // "vertex inputs" (so the shader cache keeps them without a format change).
+
   if (threads && want == IRShaderStageMesh) {
     IRVersionedMSInfo ms;
     memset(&ms, 0, sizeof(ms));
@@ -1640,6 +2418,11 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     error = std::string("newLibraryWithData: ") + nserr.localizedDescription.UTF8String;
     return false;
   }
+  if (!*fn || ![(*lib).functionNames containsObject:*fn]) {
+    error = std::string("entry function missing in MTLLibrary: ") + (*fn ? (*fn).UTF8String : "(nil)");
+    *lib = nil;
+    return false;
+  }
   if (out_a64_hsr) *out_a64_hsr = a64_hsr_used;
   if (out_a64_fbf) *out_a64_fbf = a64_fbf_used;
   if (out_a64_fbf_space) *out_a64_fbf_space = a64_fbf_space;
@@ -1662,7 +2445,6 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   return true;
 }
 
-// ---- Metal 4.1 Compute Scheduling Hints (macOS 27.0+) ----
 static void apply_compute_hints(MTL4ComputePipelineDescriptor *cpd) {
   if (@available(macOS 27.0, *)) {
     static const int cr = [] {
@@ -1689,8 +2471,7 @@ static void apply_compute_hints(MTL4ComputePipelineDescriptor *cpd) {
   }
 }
 
-// ---- Portable OS/GPU-independent PsoManifest (.p2m) + Cold-Device Parallel Prewarm ----
-constexpr uint32_t kPsoManifestMagic = 0x4d503344u; // "D3PM"
+constexpr uint32_t kPsoManifestMagic = 0x4d503344u;
 constexpr uint32_t kPsoManifestVer = 1u;
 constexpr uint8_t kManifestKindCompute = 1u;
 constexpr uint8_t kManifestKindGraphics = 2u;
@@ -1769,10 +2550,10 @@ static void manifest_record_graphics(Device *d, const std::string &vs_key, const
   manifest_enqueue(d->pso_archive_state, kManifestKindGraphics, p);
 }
 
-constexpr NSUInteger kVertexBufferBindPoint = 6;   // metal_irconverter_runtime.h
-constexpr NSUInteger kStageInAttributeStart = 11;  // kIRStageInAttributeStartIndex
+constexpr NSUInteger kVertexBufferBindPoint = 6;
+constexpr NSUInteger kStageInAttributeStart = 11;
 
-MTLBlendFactor blend_factor(uint32_t b) { // D3D12_BLEND
+MTLBlendFactor blend_factor(uint32_t b) {
   switch (b) {
   case 1: return MTLBlendFactorZero;
   case 2: return MTLBlendFactorOne;
@@ -1797,7 +2578,7 @@ MTLBlendFactor blend_factor(uint32_t b) { // D3D12_BLEND
   }
 }
 
-MTLBlendOperation blend_op(uint32_t o) { // D3D12_BLEND_OP
+MTLBlendOperation blend_op(uint32_t o) {
   switch (o) {
   case 2: return MTLBlendOperationSubtract;
   case 3: return MTLBlendOperationReverseSubtract;
@@ -1805,23 +2586,6 @@ MTLBlendOperation blend_op(uint32_t o) { // D3D12_BLEND_OP
   case 5: return MTLBlendOperationMax;
   default: return MTLBlendOperationAdd;
   }
-}
-
-// D3D12_COMPARISON_FUNC 1..8 (NEVER..ALWAYS) = MTLCompareFunction 0..7
-MTLCompareFunction compare(uint32_t f) { return f >= 1 && f <= 8 ? (MTLCompareFunction)(f - 1) : MTLCompareFunctionAlways; }
-
-// D3D12_STENCIL_OP 1..8 (KEEP..DECR) = MTLStencilOperation 0..7
-MTLStencilOperation stencil_op(uint32_t o) { return o >= 1 && o <= 8 ? (MTLStencilOperation)(o - 1) : MTLStencilOperationKeep; }
-
-MTLStencilDescriptor *stencil(const uint32_t face[4], uint32_t read_mask, uint32_t write_mask) {
-  MTLStencilDescriptor *s = [MTLStencilDescriptor new];
-  s.stencilFailureOperation = stencil_op(face[0]);
-  s.depthFailureOperation = stencil_op(face[1]);
-  s.depthStencilPassOperation = stencil_op(face[2]);
-  s.stencilCompareFunction = compare(face[3]);
-  s.readMask = read_mask;
-  s.writeMask = write_mask;
-  return s;
 }
 
 MTLColorWriteMask write_mask(uint32_t d3d) {
@@ -1833,12 +2597,8 @@ MTLColorWriteMask write_mask(uint32_t d3d) {
   return m;
 }
 
-// A shader this GPU cannot run (MSC or Metal reject it for a missing hardware feature): hand back a
-// placeholder PSO instead of failing, since engines treat a failed PSO as fatal. Its draws and
-// dispatches are skipped. Off with D3D12MTL_STRICT_PSO=1.
 std::atomic<uint32_t> pso_counter{0};
 
-// D3D12MTL_DUMP_MATCH: substrings of a pipeline name, '|' between alternatives; unset matches all.
 static bool dump_match(const char *name) {
   const char *m = getenv("D3D12MTL_DUMP_MATCH");
   if (!m) return true;
@@ -1853,8 +2613,6 @@ bool unsupported_feature(const std::string &err) {
   return !strict && (err.find("i64 atomic") != std::string::npos || err.find("Unsupported") != std::string::npos);
 }
 
-// D3D12MTL_DUMP_I64_DIR=<dir>: keep the bytecode of pipelines Metal refuses for 64-bit atomics
-// (Nanite, virtual shadow maps on Apple7), for the emulation work.
 void dump_i64(const std::string &err, const char *kind, std::initializer_list<std::pair<uint64_t, uint64_t>> parts) {
   const char *dir = getenv("D3D12MTL_DUMP_I64_DIR");
   if (!dir || err.find("i64 atomic") == std::string::npos) return;
@@ -1877,38 +2635,77 @@ uint32_t placeholder_pso(d3dmtl_handle *out, const std::string &err, const char 
   return D3DMTL_OK;
 }
 
-} // namespace
+}
 
 bool dxil_declares_uav(const void *ptr, uint64_t size);
 bool dxil_declares_resource(const void *ptr, uint64_t size);
 
-// Depth/stencil state, id, name, log and dumps of a new graphics pipeline.
+static bool ps_has_force_early_depth(const void *ptr, uint64_t size) {
+  if (!ptr || size < 32) return false;
+  const uint8_t *p = static_cast<const uint8_t *>(ptr);
+  if (memcmp(p, "DXBC", 4) != 0) return false;
+  uint32_t parts = 0;
+  memcpy(&parts, p + 28, 4);
+  bool has_dxil = false;
+  for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
+    uint32_t off = 0;
+    memcpy(&off, p + 32 + 4 * i, 4);
+    if (off + 8ull > size) continue;
+    if (!memcmp(p + off, "DXIL", 4)) {
+      has_dxil = true;
+      continue;
+    }
+    if (memcmp(p + off, "SHEX", 4) && memcmp(p + off, "SHDR", 4)) continue;
+    uint32_t psize = 0;
+    memcpy(&psize, p + off + 4, 4);
+    if (off + 8ull + psize > size || psize < 8) return false;
+    const uint8_t *q = p + off + 8;
+    uint32_t len = 0;
+    memcpy(&len, q + 4, 4);
+    if (len * 4ull > psize) return false;
+    for (uint32_t k = 2; k < len;) {
+      uint32_t tok = 0;
+      memcpy(&tok, q + 4 * k, 4);
+      const uint32_t op = tok & 0x7ffu;
+      uint32_t n = (tok >> 24) & 0x7fu;
+      if (op == 106u && (tok & (1u << 13))) return true;
+      if (op == 53u) {
+        if (k + 1 >= len) break;
+        memcpy(&n, q + 4 * (k + 1), 4);
+      }
+      if (!n) break;
+      k += n;
+    }
+  }
+  if (has_dxil) return dxil_has_force_early_depth(ptr, (size_t)size);
+  return false;
+}
+
 void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSString *vsName, NSString *psName) {
+  P->depth_bounds = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DEPTH_BOUNDS) != 0;
+  P->ps_early_depth = P->depth_bounds && a->ps && ps_has_force_early_depth((const void *)(uintptr_t)a->ps, a->ps_size);
   uint8_t rtm = 0;
-  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+    P->rt_format[i] = a->rt_format[i];
     if (a->rt_format[i]) rtm |= (uint8_t)(1u << i);
+  }
   P->rt_mask = rtm;
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
+  P->depth_stencil_desc = ds;
   if (ds.depth_enable || ds.stencil_enable) {
-    MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
-    if (ds.depth_enable) {
-      dsd.depthCompareFunction = compare(ds.depth_func);
-      dsd.depthWriteEnabled = ds.depth_write != 0;
-    }
-    if (ds.stencil_enable) {
-      dsd.frontFaceStencil = stencil(ds.front, ds.stencil_read_mask, ds.stencil_write_mask);
-      dsd.backFaceStencil = stencil(ds.back, ds.stencil_read_mask, ds.stencil_write_mask);
-    }
-    P->depth_stencil = [d->mtl newDepthStencilStateWithDescriptor:dsd];
+    P->depth_stencil = build_depth_stencil_state(d->mtl, ds, 0u);
+    P->depth_stencil_ro[0] = P->depth_stencil;
   }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
+  const bool gfx_used_tbo = g_tbo_override >= 0 ? (g_tbo_override != 0) : d->uses_tbo_offset.load(std::memory_order_acquire);
+  attach_tbo_graphics(d, P, a, gfx_used_tbo);
   P->id = ++pso_counter;
   P->name = std::string(vsName.UTF8String) + "/" + (psName ? psName.UTF8String : "-");
-  std::string lop; // "+logic<op>": a logic-op PSO, findable by peek/trace filters
+  std::string lop;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++)
     if (a->blend[i].logic_op) { lop = "+logic" + std::to_string(a->blend[i].logic_op & 0xff); break; }
   P->name += lop;
-  if (a->ps) { // " h:<FNV-1a of the PS container>": stable across runs (PSO ids are not); D3D12MTL_DUMP_MATCH / peek filters
+  if (a->ps) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < a->ps_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->ps)[i]) * 1099511628211ull;
     char hs[24];
@@ -1916,17 +2713,16 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
     P->name += hs;
   }
   if (!lop.empty()) BLOG("graphics PSO #%u (%s) uses a logic op", P->id, P->name.c_str());
-  if (psName) snprintf(a->error, sizeof(a->error), "%s%s #%u", psName.UTF8String, lop.c_str(), P->id); // on success: the PS entry name
+  if (psName) snprintf(a->error, sizeof(a->error), "%s%s #%u", psName.UTF8String, lop.c_str(), P->id);
   if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2) && a->ps) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < a->ps_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->ps)[i]) * 1099511628211ull;
     if (strtoull(want + 2, nullptr, 16) == h) BERR("trace: graphics PSO #%u root signature: %s", P->id, reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig)->text.c_str());
   }
   else a->error[0] = 0;
-  // D3D12MTL_DUMP_DIR=<dir> [D3D12MTL_DUMP_MATCH=<substring of the PS name>]: write the DXIL of
-  // matching pipelines (for disassembly with dxc -dumpbin).
+
   if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
-    if (psName && dump_match(P->name.c_str())) { // match on "vs/ps"
+    if (psName && dump_match(P->name.c_str())) {
       auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
         std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
         if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)ptr, 1, size, f); fclose(f); }
@@ -1961,42 +2757,40 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
                                   : "");
 }
 
-
 namespace {
 
-// Geometry shader emulation (MSC): the vertex shader becomes an object function that fetches
-// vertices through a linked "stage-in" function synthesized from the input layout, the geometry
-// shader a mesh function; draws are drawMeshThreadgroups (backend.mm, draw_mesh). Compiled without
-// the disk cache: few pipelines, and the stage-in synthesis needs the live reflection.
-// Tessellation (a->hs): the hull shader runs in the object stage after the vertex shader (MSC's
-// irconverter_hull_shader, linked), the tessellator and the domain shader in the mesh stage, whose
-// function is MSC's passthrough geometry shader for the tessellator's output primitive.
 struct GsCompiled {
   id<MTLLibrary> vs, gs, stage_in, hs, ds;
   NSString *vs_fn = nil, *gs_fn = nil, *stage_in_fn = nil;
   uint32_t vertex_size = 0, max_prims = 0, gs_instance_count = 1;
-  uint32_t tess_prim = 0, patches = 0, control_points = 0, threads_per_patch = 0; // hull shader reflection
+  uint32_t tess_prim = 0, patches = 0, control_points = 0, threads_per_patch = 0;
   float max_factor = 64;
 };
 
 bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
-                      const void *override_gs = nullptr, size_t override_gs_size = 0);
+                      const void *override_gs = nullptr, size_t override_gs_size = 0,
+                      const void *override_ds = nullptr, size_t override_ds_size = 0,
+                      const void *override_vs = nullptr, size_t override_vs_size = 0);
 
 bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
-                const void *override_gs = nullptr, size_t override_gs_size = 0) {
+                const void *override_gs = nullptr, size_t override_gs_size = 0,
+                const void *override_ds = nullptr, size_t override_ds_size = 0,
+                const void *override_vs = nullptr, size_t override_vs_size = 0) {
   return run_compiler_guarded([&]() {
-    return compile_gs_inner(d, rs, a, out, error, override_gs, override_gs_size);
+    return compile_gs_inner(d, rs, a, out, error, override_gs, override_gs_size, override_ds, override_ds_size,
+                            override_vs, override_vs_size);
   }, error, "MSC GS/Tess compile");
 }
 
 bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
-                      const void *override_gs, size_t override_gs_size) {
+                      const void *override_gs, size_t override_gs_size,
+                      const void *override_ds, size_t override_ds_size,
+                      const void *override_vs, size_t override_vs_size) {
   Msc &m = msc();
   CompilerPtr c = new_compiler(d, rs);
   m.IRCompilerEnableGeometryAndTessellationEmulation(c.get(), true);
   m.IRCompilerSetStageInGenerationMode(c.get(), IRStageInCodeGenerationModeUseSeparateStageInFunction);
-  // MSC wants the input primitive for shaders that render points (metal_irconverter.h); topology_class 1..3 =
-  // IRInputTopologyPoint..Triangle.
+
   m.IRCompilerSetInputTopology(c.get(), a->hs ? IRInputTopologyPatch : (IRInputTopology)std::min<uint32_t>(a->topology_class, 3));
   auto compile = [&](uint64_t ptr, uint64_t size, IRShaderStage want, const char *what) -> IRObject * {
     const void *code = (const void *)(uintptr_t)ptr;
@@ -2009,16 +2803,62 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     std::vector<uint8_t> tbo;
     int replaced = 0;
     std::string why;
-    if (typed_offset_fix() && dxil_uses_typed_buffers(code, size)) {
+    if (typed_offset_fix() && (g_tbo_override >= 0 ? (g_tbo_override != 0) : d->uses_tbo_offset.load(std::memory_order_acquire)) && dxil_uses_typed_buffers(code, size)) {
       if (!dxil_fix_typed_offsets(code, size, &tbo, &replaced, why)) BERR("typed buffer offsets: %s", why.c_str());
       else if (replaced) { code = tbo.data(); size = tbo.size(); }
     }
-    std::vector<uint8_t> c2c; // SV_CullDistance as SV_ClipDistance (dxil_patch.cpp)
-    if (cull_distance_fix() && dxil_uses_cull_distance(code, size)) {
+    const bool orig_has_clip = dxil_uses_clip_distance(code, size);
+    const bool orig_has_cull = dxil_uses_cull_distance(code, size);
+    std::vector<uint8_t> io_cc_in, io_cc_out;
+    const bool feeds_next_geom =
+        (want == IRShaderStageVertex) || (want == IRShaderStageHull) ||
+        (want == IRShaderStageDomain && (a->gs != 0 || override_gs != nullptr));
+    const bool reads_prev_geom =
+        (want == IRShaderStageGeometry) || (want == IRShaderStageHull) || (want == IRShaderStageDomain);
+    if (reads_prev_geom && (orig_has_clip || orig_has_cull)) {
+      int cc_r = 0;
+      why.clear();
+      if (dxil_rename_stage_io_clip_cull(code, size, false, &io_cc_in, &cc_r, why) && cc_r > 0) {
+        code = io_cc_in.data();
+        size = io_cc_in.size();
+      }
+    }
+    if (feeds_next_geom && (orig_has_clip || orig_has_cull)) {
+      int cc_r = 0;
+      why.clear();
+      if (dxil_rename_stage_io_clip_cull(code, size, true, &io_cc_out, &cc_r, why) && cc_r > 0) {
+        code = io_cc_out.data();
+        size = io_cc_out.size();
+      }
+    }
+    std::vector<uint8_t> c2c;
+    bool did_gs_cull = false;
+    if (!feeds_next_geom && orig_has_cull) {
       replaced = 0;
       why.clear();
-      if (!dxil_cull_to_clip(code, size, &c2c, &replaced, why)) BERR("cull distance as clip distance: %s", why.c_str());
-      else if (replaced) { code = c2c.data(); size = c2c.size(); }
+      if (want == IRShaderStageGeometry && dxil_gs_cull_prim(code, size, &c2c, &replaced, why) && replaced > 0) {
+        code = c2c.data();
+        size = c2c.size();
+        did_gs_cull = true;
+      } else {
+        if (want == IRShaderStageGeometry && !why.empty()) BERR("gs cull prim: %s", why.c_str());
+        if (cull_distance_fix()) {
+          replaced = 0;
+          why.clear();
+          if (!dxil_cull_to_clip(code, size, &c2c, &replaced, why)) BERR("cull distance as clip distance: %s", why.c_str());
+          else if (replaced) { code = c2c.data(); size = c2c.size(); }
+        }
+      }
+    }
+    std::vector<uint8_t> gs_sc_clip;
+    if (want == IRShaderStageGeometry && orig_has_clip &&
+        !(a->ps && dxil_uses_clip_distance((const void *)(uintptr_t)a->ps, a->ps_size))) {
+      int sc_r = 0;
+      why.clear();
+      if (dxil_gs_scalarize_clip_out(code, size, &gs_sc_clip, &sc_r, why) && sc_r > 0) {
+        code = gs_sc_clip.data();
+        size = gs_sc_clip.size();
+      }
     }
     std::vector<uint8_t> cdiv;
     if (dxil_opt_enabled() || const_div_fix()) {
@@ -2027,6 +2867,24 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
       if (!dxil_optimize_and_fix_const_div(code, size, dxil_opt_enabled(), const_div_fix(), &cdiv, &opt_n, &cdiv_n, why))
         BERR("dxil opt/const-div pass: %s", why.c_str());
       else if (opt_n || cdiv_n) { code = cdiv.data(); size = cdiv.size(); }
+    }
+    std::vector<uint8_t> gs_lim;
+    if (want == IRShaderStageGeometry && !did_gs_cull && !override_gs) {
+      int gl_n = 0;
+      why.clear();
+      if (dxil_patch_gs_limit(code, size, &gs_lim, &gl_n, why) && gl_n > 0) {
+        code = gs_lim.data();
+        size = gs_lim.size();
+      }
+    }
+    std::vector<uint8_t> gs_pe;
+    if (want == IRShaderStageGeometry && !did_gs_cull && !override_gs && a->num_so_entries == 0) {
+      int gpe_n = 0;
+      why.clear();
+      if (dxil_patch_gs_point_emit(code, size, &gs_pe, &gpe_n, why) && gpe_n > 0) {
+        code = gs_pe.data();
+        size = gs_pe.size();
+      }
     }
     std::vector<uint8_t> msc_low;
     if (dxil_needs_msc_lowering(code, size)) {
@@ -2061,13 +2919,15 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     return lib;
   };
   bool ok = false;
-  IRObject *vso = nullptr, *gso = nullptr, *dso = nullptr, *gso2 = nullptr; // gso: GS (gs-only) or HS (tess); gso2: GS when tess+GS
+  IRObject *vso = nullptr, *gso = nullptr, *dso = nullptr, *gso2 = nullptr;
   IRShaderReflection *vr = m.IRShaderReflectionCreate(), *gr = m.IRShaderReflectionCreate(),
                      *dr = m.IRShaderReflectionCreate(), *gr2 = m.IRShaderReflectionCreate();
   IRMetalLibBinary *vbin = m.IRMetalLibBinaryCreate(), *gbin = m.IRMetalLibBinaryCreate(), *sbin = m.IRMetalLibBinaryCreate(),
                    *dbin = m.IRMetalLibBinaryCreate(), *gbin2 = m.IRMetalLibBinaryCreate();
   do {
-    if (!(vso = compile(a->vs, a->vs_size, IRShaderStageVertex, "vertex shader"))) break;
+    const uint64_t vs_ptr = override_vs ? (uint64_t)(uintptr_t)override_vs : a->vs;
+    const uint64_t vs_sz = override_vs ? (uint64_t)override_vs_size : a->vs_size;
+    if (!(vso = compile(vs_ptr, vs_sz, IRShaderStageVertex, "vertex shader"))) break;
     m.IRObjectGetMetalLibBinary(vso, IRShaderStageVertex, vbin);
     m.IRObjectGetReflection(vso, IRShaderStageVertex, vr);
     out->vs_fn = [NSString stringWithFormat:@"%s.dxil_irconverter_object_shader", m.IRShaderReflectionGetEntryPointFunctionName(vr)];
@@ -2095,11 +2955,8 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     if (!m.IRMetalLibSynthesizeStageInFunction(c.get(), vr, &layout, sbin)) { error = "stage-in function synthesis failed"; break; }
     if (a->hs) {
       if (!(gso = compile(a->hs, a->hs_size, IRShaderStageHull, "hull shader"))) break;
-      if (!(dso = compile(a->ds, a->ds_size, IRShaderStageDomain, "domain shader"))) break;
       m.IRObjectGetMetalLibBinary(gso, IRShaderStageHull, gbin);
       m.IRObjectGetReflection(gso, IRShaderStageHull, gr);
-      m.IRObjectGetMetalLibBinary(dso, IRShaderStageDomain, dbin);
-      m.IRObjectGetReflection(dso, IRShaderStageDomain, dr);
       IRVersionedHSInfo hi;
       memset(&hi, 0, sizeof(hi));
       if (m.IRShaderReflectionCopyHullInfo(gr, IRReflectionVersion_1_0, &hi)) {
@@ -2114,14 +2971,44 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
         error = "tessellation emulation: no hull shader sizes in the reflection";
         break;
       }
-      if (a->gs) {
-        // Combined tessellation + geometry shader (IRRuntimeNewGeometryTessellationEmulationPipeline):
-        // GS consumes the tessellator's output primitive (point, line, or triangle).
+      uint64_t ds_ptr = override_ds ? (uint64_t)(uintptr_t)override_ds : a->ds;
+      uint64_t ds_sz = override_ds ? override_ds_size : a->ds_size;
+      std::vector<uint8_t> ds_cull_dxil, ds_cull_ds, ds_cull_gs;
+      bool use_ds_cull_gs = false;
+      if (!a->gs && !override_gs && ds_ptr && ds_sz &&
+          dxil_uses_cull_distance((const void *)(uintptr_t)ds_ptr, ds_sz)) {
+        const void *dp = (const void *)(uintptr_t)ds_ptr;
+        size_t dn = (size_t)ds_sz;
+        std::string dc_err;
+        bool dc_ok = true;
+        if (is_dxbc_sm5(dp, dn)) {
+          dc_ok = dxbc_to_dxil(dp, dn, &ds_cull_dxil, dc_err);
+          if (dc_ok) { dp = ds_cull_dxil.data(); dn = ds_cull_dxil.size(); }
+        }
+        const uint32_t ds_topo = out->tess_prim == IRTessellatorOutputPoint ? 1u
+                               : out->tess_prim == IRTessellatorOutputLine  ? 2u
+                                                                            : 3u;
+        const bool ps_rc = a->ps && dxil_uses_cull_distance((const void *)(uintptr_t)a->ps, a->ps_size);
+        const bool ps_rcl = a->ps && dxil_uses_clip_distance((const void *)(uintptr_t)a->ps, a->ps_size);
+        if (dc_ok && dxil_vs_synth_cull_gs(dp, dn, ds_topo, ps_rc, false, &ds_cull_ds, &ds_cull_gs, nullptr, dc_err, nullptr, ps_rcl)) {
+          ds_ptr = (uint64_t)(uintptr_t)ds_cull_ds.data();
+          ds_sz = ds_cull_ds.size();
+          use_ds_cull_gs = true;
+        }
+      }
+      if (!(dso = compile(ds_ptr, ds_sz, IRShaderStageDomain, "domain shader"))) break;
+      m.IRObjectGetMetalLibBinary(dso, IRShaderStageDomain, dbin);
+      m.IRObjectGetReflection(dso, IRShaderStageDomain, dr);
+      if (a->gs || use_ds_cull_gs || override_gs) {
         const IRInputTopology gs_topo = out->tess_prim == IRTessellatorOutputPoint  ? IRInputTopologyPoint
                                       : out->tess_prim == IRTessellatorOutputLine   ? IRInputTopologyLine
                                                                                     : IRInputTopologyTriangle;
         m.IRCompilerSetInputTopology(c.get(), gs_topo);
-        if (!(gso2 = compile(a->gs, a->gs_size, IRShaderStageGeometry, "geometry shader"))) break;
+        const uint64_t g2_ptr = use_ds_cull_gs ? (uint64_t)(uintptr_t)ds_cull_gs.data()
+                                               : (override_gs ? (uint64_t)(uintptr_t)override_gs : a->gs);
+        const uint64_t g2_sz = use_ds_cull_gs ? ds_cull_gs.size()
+                                              : (override_gs ? (uint64_t)override_gs_size : a->gs_size);
+        if (!(gso2 = compile(g2_ptr, g2_sz, IRShaderStageGeometry, "geometry shader"))) break;
         m.IRObjectGetMetalLibBinary(gso2, IRShaderStageGeometry, gbin2);
         m.IRObjectGetReflection(gso2, IRShaderStageGeometry, gr2);
         out->gs_fn = @(m.IRShaderReflectionGetEntryPointFunctionName(gr2));
@@ -2166,13 +3053,58 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
     if (!(out->vs = library(vbin)) || !(out->stage_in = library(sbin))) break;
     if (a->hs) {
       if (!(out->hs = library(gbin)) || !(out->ds = library(dbin))) break;
-      if (a->gs && !(out->gs = library(gbin2))) break;
+      if (gso2 && !(out->gs = library(gbin2))) break;
     } else {
       if (!(out->gs = library(gbin))) break;
     }
     out->stage_in_fn = out->stage_in.functionNames.firstObject;
-    ok = out->stage_in_fn != nil;
-    if (!ok) error = "stage-in library has no function";
+    auto can_specialize = [](id<MTLLibrary> l, NSString *n, MTLFunctionConstantValues *cv) {
+      if (!l || !n || ![l.functionNames containsObject:n]) return false;
+      if (!cv) return [l newFunctionWithName:n] != nil;
+      NSError *fe = nil;
+      return [l newFunctionWithName:n constantValues:cv error:&fe] != nil;
+    };
+    const bool tess_flag = a->hs != 0;
+    BOOL tess_b = tess_flag ? YES : NO;
+    int32_t vsize_i = (int32_t)out->vertex_size;
+    MTLFunctionConstantValues *oc_chk = [MTLFunctionConstantValues new];
+    [oc_chk setConstantValue:&tess_b type:MTLDataTypeBool withName:@"tessellationEnabled"];
+    ok = out->stage_in_fn != nil && can_specialize(out->stage_in, out->stage_in_fn, nil) &&
+         can_specialize(out->vs, out->vs_fn, oc_chk);
+    if (!ok) {
+      error = out->stage_in_fn == nil ? "stage-in library has no function" : "VS object function failed specialization in MTLLibrary";
+    } else if (a->hs) {
+      MTLFunctionConstantValues *hc_chk = [MTLFunctionConstantValues new];
+      [hc_chk setConstantValue:&vsize_i type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+      [hc_chk setConstantValue:&out->max_factor type:MTLDataTypeFloat withName:@"max_tessellation_factor_fc"];
+      if (!can_specialize(out->hs, @"irconverter_hull_shader", hc_chk) ||
+          !can_specialize(out->hs, @"irconverter_tessellator", hc_chk) ||
+          !can_specialize(out->ds, @"irconverter_dxil_domain_shader", nil)) {
+        ok = false;
+        error = "HS/DS function failed specialization in MTLLibrary";
+      } else if (a->gs || gso2) {
+        MTLFunctionConstantValues *mc_chk = [MTLFunctionConstantValues new];
+        BOOL so_b = NO;
+        [mc_chk setConstantValue:&tess_b type:MTLDataTypeBool withName:@"tessellationEnabled"];
+        [mc_chk setConstantValue:&so_b type:MTLDataTypeBool withName:@"streamOutEnabled"];
+        [mc_chk setConstantValue:&vsize_i type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+        if (!can_specialize(out->gs, out->gs_fn, mc_chk)) {
+          ok = false;
+          error = "GS mesh function failed specialization in MTLLibrary";
+        }
+      } else if (!can_specialize(out->ds, out->gs_fn, nil)) {
+        ok = false;
+        error = "DS passthrough mesh function failed specialization in MTLLibrary";
+      }
+    } else {
+      MTLFunctionConstantValues *mc_chk = [MTLFunctionConstantValues new];
+      [mc_chk setConstantValue:&tess_b type:MTLDataTypeBool withName:@"tessellationEnabled"];
+      [mc_chk setConstantValue:&vsize_i type:MTLDataTypeInt withName:@"vertex_shader_output_size_fc"];
+      if (!can_specialize(out->gs, out->gs_fn, mc_chk)) {
+        ok = false;
+        error = "GS mesh function failed specialization in MTLLibrary";
+      }
+    }
   } while (false);
   if (vso) m.IRObjectDestroy(vso);
   if (gso) m.IRObjectDestroy(gso);
@@ -2190,15 +3122,8 @@ bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_cr
   return ok;
 }
 
-} // namespace
+}
 
-
-// Source1 blend factors Metal cannot honour: several colour attachments (Metal aborts; D3D12 leaves
-// it undefined) or a pixel shader with no second output (Metal refuses the pipeline). Cyberpunk
-// 2077's mirror glass is both (three targets, src + dst * SRC1_COLOR, SV_Target1 declared but never
-// written): D3D12 hardware leaves the reflection behind it visible, so missing source 1 reads as 1
-// (Source1 -> One, OneMinusSource1 -> Zero). The Source0 twins used before multiplied the reflection
-// by the dark glass colour: black mirrors. D3D12MTL_DUAL_SRC1_MISSING=src0 brings the twins back.
 static MTLBlendFactor fallback_source1(MTLBlendFactor f) {
   static const bool src0 = getenv("D3D12MTL_DUAL_SRC1_MISSING") && !strcmp(getenv("D3D12MTL_DUAL_SRC1_MISSING"), "src0");
   switch (f) {
@@ -2233,16 +3158,12 @@ static bool uses_single_target_dual_source(const d3dmtl_graphics_pso_create *a) 
   return is_src1(b.src) || is_src1(b.dst) || is_src1(b.src_alpha) || is_src1(b.dst_alpha);
 }
 
-// Sample counts the GPU lacks (8 on Apple7) become the largest it has, for render targets and
-// pipelines alike, so that they still match.
 NSUInteger metal_sample_count(id<MTLDevice> dev, uint32_t n) {
   NSUInteger c = n ? n : 1;
   while (c > 1 && ![dev supportsTextureSampleCount:c]) c >>= 1;
   return c;
 }
 
-// The component type (1 uint, 2 sint, 3 float; 0 unknown) of a vertex shader input named
-// SEMANTICn, from the container's input signature (ISG1 for DXIL, ISGN for DXBC).
 static int input_component_type(const void *ptr, uint64_t size, const std::string &name) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return 0;
@@ -2260,7 +3181,7 @@ static int input_component_type(const void *ptr, uint64_t size, const std::strin
     uint32_t count, eoff;
     memcpy(&count, q, 4);
     memcpy(&eoff, q + 4, 4);
-    const uint32_t esize = isg1 ? 32 : 24, base = isg1 ? 4 : 0; // ISG1 starts with the stream
+    const uint32_t esize = isg1 ? 32 : 24, base = isg1 ? 4 : 0;
     for (uint32_t k = 0; k < count && eoff + (k + 1ull) * esize <= psize; k++) {
       const uint8_t *el = q + eoff + k * esize + base;
       uint32_t noff, sidx, ctype;
@@ -2276,20 +3197,115 @@ static int input_component_type(const void *ptr, uint64_t size, const std::strin
   return 0;
 }
 
-
-// A D3D12 mesh shader pipeline: MSC converts the amplification shader to a Metal object function and the mesh shader
-// to a mesh function; DispatchMesh is drawMeshThreadgroups (the object grid, or the mesh grid without an
-// amplification shader).
 static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_pso_create *a) {
   std::string error;
   id<MTLLibrary> asLib = nil, msLib = nil, psLib = nil;
   NSString *asName = nil, *msName = nil, *psName = nil;
   uint32_t as_threads[3] = {0, 0, 0}, ms_threads[3] = {1, 1, 1};
   std::vector<std::pair<std::string, uint32_t>> as_info, ms_info;
-  if (a->as && !convert(d, rs, (const void *)(uintptr_t)a->as, a->as_size, IRShaderStageAmplification, &asLib, &asName, error,
+  std::vector<uint8_t> as_mg, ms_mg;
+  const void *as_code = (const void *)(uintptr_t)a->as;
+  size_t as_sz = a->as_size;
+  const void *ms_code = (const void *)(uintptr_t)a->ms;
+  size_t ms_sz = a->ms_size;
+  bool as_uses_mg = false, ms_uses_mg = false;
+  RootSignature *mesh_rs = rs;
+  RootSignature::MeshGridRootSig *mg_rs_info = nullptr;
+  RootSignature::SidecarRootSig *cr_sc_rs = nullptr;
+  const bool want_cr_mesh = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u && rs != nullptr;
+  if (!want_cr_mesh && a->as) {
+    int rep = 0;
+    std::string mg_err;
+    if (!dxil_patch_mesh_grid(as_code, as_sz, true, &as_mg, &as_uses_mg, &rep, mg_err)) {
+      BERR("mesh grid AS patch: %s", mg_err.c_str());
+    } else if (rep > 0) {
+      as_code = as_mg.data();
+      as_sz = as_mg.size();
+    }
+  }
+  if (!want_cr_mesh) {
+    int rep = 0;
+    std::string mg_err;
+    if (!dxil_patch_mesh_grid(ms_code, ms_sz, !a->as, &ms_mg, &ms_uses_mg, &rep, mg_err)) {
+      BERR("mesh grid MS patch: %s", mg_err.c_str());
+    } else if (rep > 0) {
+      ms_code = ms_mg.data();
+      ms_sz = ms_mg.size();
+    }
+  }
+  std::vector<uint8_t> ms_cp, ps_cp;
+  const void *ps_code = (const void *)(uintptr_t)a->ps;
+  size_t ps_sz = a->ps_size;
+  const bool ps_reads_clip = ps_code && dxil_uses_clip_distance(ps_code, ps_sz);
+  const bool ms_has_cull = dxil_uses_cull_distance(ms_code, ms_sz);
+  const bool ms_has_cull_prim = dxil_uses_cull_primitive(ms_code, ms_sz);
+  const bool ms_has_clip = dxil_uses_clip_distance(ms_code, ms_sz);
+  bool ms_did_cp = false;
+  if (ms_has_cull || ms_has_cull_prim || (ms_has_clip && ps_reads_clip)) {
+    int rep = 0;
+    std::string cp_err;
+    if (dxil_ms_cull_and_clip(ms_code, ms_sz, ps_reads_clip, &ms_cp, &rep, cp_err) && rep > 0) {
+      ms_code = ms_cp.data();
+      ms_sz = ms_cp.size();
+      ms_did_cp = true;
+    } else if (!cp_err.empty()) {
+      BERR("ms cull/clip: %s", cp_err.c_str());
+    }
+  }
+  if (ms_did_cp && ps_code && ((ms_has_cull && dxil_uses_cull_distance(ps_code, ps_sz)) || (ms_has_clip && ps_reads_clip))) {
+    int rep = 0;
+    std::string cp_err;
+    if (dxil_ps_cull_and_clip(ps_code, ps_sz, ms_has_cull, ms_has_clip && ps_reads_clip, -1, &ps_cp, &rep, cp_err) && rep > 0) {
+      ps_code = ps_cp.data();
+      ps_sz = ps_cp.size();
+    }
+  }
+  std::vector<uint8_t> cr_ms_buf, cr_ps_buf;
+  bool use_cr_mesh = false;
+  if (want_cr_mesh) {
+    ConservativeConfig ccfg;
+    ccfg.ccw = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CCW) != 0u;
+    ccfg.depth_clip = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DEPTH_CLIP) != 0u;
+    ccfg.cull_mode = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_FRONT) ? 1u
+                   : (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_BACK)  ? 2u
+                                                                     : 0u;
+    if (ps_code && ps_sz) {
+      dxil_ps_analyze_conservative(ps_code, ps_sz, &ccfg.need_inner, &ccfg.persp_row_mask, &ccfg.nopersp_row_mask);
+    }
+    int cr_denom = -1, cr_inner = -1;
+    std::string cr_err;
+    if (dxil_ms_rewrite_conservative(ms_code, ms_sz, ccfg, &cr_ms_buf, &cr_denom, &cr_inner, cr_err)) {
+      bool ps_ok = true;
+      const bool cr_want_dc = (a->depth_stencil.depth_enable != 0 && a->depth_stencil.depth_write != 0) &&
+                              ps_code && ps_sz && !bytecode_mentions_depth_out(ps_code, ps_sz);
+      if (ps_code && ps_sz && (cr_denom >= 0 || cr_inner >= 0 || cr_want_dc)) {
+        const bool patched = dxil_ps_patch_conservative(ps_code, ps_sz, cr_denom, cr_inner, ccfg.depth_clip, cr_want_dc, &cr_ps_buf, cr_err);
+        if (!patched && (cr_denom >= 0 || cr_inner >= 0)) ps_ok = false;
+      }
+      if (ps_ok && (cr_sc_rs = get_sidecar_rootsig(rs, false)) != nullptr) {
+        ms_code = cr_ms_buf.data();
+        ms_sz = cr_ms_buf.size();
+        if (!cr_ps_buf.empty()) {
+          ps_code = cr_ps_buf.data();
+          ps_sz = cr_ps_buf.size();
+        }
+        mesh_rs = cr_sc_rs->rs.get();
+        use_cr_mesh = true;
+      } else if (!cr_err.empty()) {
+        BERR("conservative mesh PS patch: %s", cr_err.c_str());
+      }
+    } else if (!cr_err.empty()) {
+      BERR("conservative mesh MS rewrite: %s", cr_err.c_str());
+    }
+  }
+  if (!use_cr_mesh && (as_uses_mg || ms_uses_mg) && rs) {
+    mg_rs_info = get_mesh_grid_rootsig(rs);
+    if (mg_rs_info) mesh_rs = mg_rs_info->rs.get();
+  }
+  if (a->as && !convert(d, mesh_rs, as_code, as_sz, IRShaderStageAmplification, &asLib, &asName, error,
                         as_threads, &as_info))
     return placeholder_pso(&a->pso, "amplification shader: " + error, "graphics (mesh)");
-  if (!convert(d, rs, (const void *)(uintptr_t)a->ms, a->ms_size, IRShaderStageMesh, &msLib, &msName, error, ms_threads, &ms_info))
+  if (!convert(d, mesh_rs, ms_code, ms_sz, IRShaderStageMesh, &msLib, &msName, error, ms_threads, &ms_info))
     return placeholder_pso(&a->pso, "mesh shader: " + error, "graphics (mesh)");
   bool mesh_writes_rt = false;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) mesh_writes_rt |= a->rt_write_mask[i] != 0;
@@ -2300,9 +3316,15 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   uint32_t mesh_fbf_space = 0, mesh_fbf_reg = 0, mesh_fbf_top = 0;
   int32_t mesh_fbf_idx = -1;
   const uint8_t mesh_int_rt = compute_int_rt_mask(a);
-  if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error,
+  uint8_t mesh_rt_kinds[8];
+  compute_rt_out_kinds(a, mesh_rt_kinds);
+  const uint32_t mesh_rt_sc = a->sample_count ? a->sample_count : 1u;
+  const bool mesh_a2c_g = a->alpha_to_coverage != 0;
+  const uint32_t mesh_msaa_flags = ((a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) && mds.depth_enable) ? 8u : 0u;
+  if (a->ps && !convert(d, mesh_rs, ps_code, ps_sz, IRShaderStageFragment, &psLib, &psName, error,
                         nullptr, nullptr, nullptr, mesh_writes_none, uses_single_target_dual_source(a), &mesh_a64_hsr,
-                        mesh_allow_fbf, &mesh_a64_fbf, &mesh_fbf_space, &mesh_fbf_reg, mesh_int_rt))
+                        mesh_allow_fbf, &mesh_a64_fbf, &mesh_fbf_space, &mesh_fbf_reg, mesh_int_rt, nullptr, a->sample_mask,
+                        mesh_rt_sc, nullptr, mesh_rt_kinds, mesh_a2c_g, IRInputTopologyUndefined, mesh_msaa_flags))
     return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
   if (mesh_a64_fbf) {
     if (!mesh_allow_fbf || !find_fbf_uav_bind(rs, mesh_fbf_space, mesh_fbf_reg, &mesh_fbf_top, &mesh_fbf_idx))
@@ -2324,7 +3346,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
     mpd.requiredThreadsPerObjectThreadgroup = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
     const uint64_t as_n = (uint64_t)as_threads[0] * as_threads[1] * as_threads[2];
     if (as_n > 0 && (as_n % 32) == 0) mpd.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth = YES;
-    if (uint32_t payload = info(as_info, "#payload")) mpd.payloadMemoryLength = payload;
+    if (uint32_t payload = info(as_info, "#payload")) mpd.payloadMemoryLength = (payload + 15u) & ~15u;
   }
   mpd.meshFunctionDescriptor = fn(msLib, msName);
   mpd.requiredThreadsPerMeshThreadgroup = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
@@ -2333,11 +3355,17 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   const bool mesh_null_ps = !psLib;
   bool mesh_any_rt = false;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) mesh_any_rt |= (a->rt_format[i] != 0);
-  if (mesh_null_ps && mesh_any_rt) {
+  const uint32_t mesh_sc = (uint32_t)metal_sample_count(d->mtl, a->sample_count);
+  const uint32_t mesh_full_mask = mesh_sc >= 32u ? ~0u : ((1u << mesh_sc) - 1u);
+  const uint32_t mesh_eff_mask = a->sample_mask & mesh_full_mask;
+  if (mesh_null_ps && mesh_eff_mask != mesh_full_mask) {
+    psLib = d3d12mtl::backend::get_sample_mask_ps_library(d, mesh_eff_mask);
+    psName = @"d3d12mtl_sm_ps";
+  } else if (mesh_null_ps && mesh_any_rt) {
     psLib = get_null_ps_library(d);
     psName = @"d3d12mtl_null_ps";
   }
-  if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, msName && mesh_null_ps ? @"d3d12mtl_null_ps" : psName);
+  if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
     auto *ca = mpd.colorAttachments[i];
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
@@ -2373,6 +3401,20 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   P->pso = pso;
   P->rt_remap_inherited = remap_inh;
   P->mesh = true;
+  if (use_cr_mesh && cr_sc_rs) {
+    P->conservative_raster = true;
+    P->uses_sidecar = true;
+    P->sc_layout = cr_sc_rs->layout;
+  }
+  P->storage_sample_count = (uint8_t)(a->view_pad[1] ? a->view_pad[1] : mesh_rt_sc);
+  if (mg_rs_info) {
+    P->mesh_grid_cb = true;
+    P->mg_cb_offset = mg_rs_info->cb_offset;
+    P->mg_static_offset = mg_rs_info->static_offset;
+    P->mg_orig_size = mg_rs_info->orig_size;
+    P->mg_top_size = mg_rs_info->total_size;
+    P->mg_static_va = rs && rs->static_table ? rs->static_table.gpuAddress : 0;
+  }
   P->mesh_threads = MTLSizeMake(ms_threads[0], ms_threads[1], ms_threads[2]);
   if (asLib) P->object_threads = MTLSizeMake(as_threads[0], as_threads[1], as_threads[2]);
   P->writes_uav = (a->as && dxil_declares_uav((const void *)(uintptr_t)a->as, a->as_size)) ||
@@ -2405,6 +3447,8 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   return D3DMTL_OK;
 }
 
+static thread_local uint32_t g_tess_ref_list_vpp = 0;
+
 uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   Msc &m = msc();
   if (!m.ok) { set_error(a->error, sizeof(a->error), m.error); return D3DMTL_E_FAIL; }
@@ -2413,7 +3457,285 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   std::string error;
   if (a->skipped_stages & (D3DMTL_STAGE_HS | D3DMTL_STAGE_DS))
     return placeholder_pso(&a->pso, "tessellation not emulated (off, or with a geometry shader)", "graphics");
+  if (a->view_instance_count > 0 && a->view_instance_count <= 4) {
+    const uint8_t nviews = a->view_instance_count;
+    const int feeder = a->ms ? 6 : a->gs ? 2 : a->ds ? 4 : 0;
+    Pipeline *variants[4] = {};
+    bool writes_vpi = false, writes_rtai = false;
+    for (uint8_t v = 0; v < nviews; v++) {
+      d3dmtl_graphics_pso_create sub = *a;
+      sub.view_instance_count = 0;
+      sub.pso = 0;
+      std::vector<uint8_t> conv[7], patched[7];
+      auto patch_stage = [&](int idx, uint64_t &ptr, uint64_t &sz) -> bool {
+        if (!ptr || !sz) return true;
+        const void *src = (const void *)(uintptr_t)ptr;
+        size_t slen = (size_t)sz;
+        if (is_dxbc_sm5(src, slen)) {
+          if (!dxbc_to_dxil(src, slen, &conv[idx], error)) return false;
+          src = conv[idx].data();
+          slen = conv[idx].size();
+        }
+        bool mod = false, wv = false, wr = false;
+        std::string perr;
+        if (!dxil_patch_view_instancing(src, slen, v, a->view_vp[v], a->view_rt[v], idx == feeder, &patched[idx],
+                                        &mod, &wv, &wr, perr)) {
+          error = "view instancing patch: " + perr;
+          return false;
+        }
+        if (idx == feeder) {
+          writes_vpi |= wv;
+          writes_rtai |= wr;
+        }
+        if (mod) {
+          ptr = (uint64_t)(uintptr_t)patched[idx].data();
+          sz = patched[idx].size();
+        } else if (!conv[idx].empty()) {
+          ptr = (uint64_t)(uintptr_t)conv[idx].data();
+          sz = conv[idx].size();
+        }
+        return true;
+      };
+      bool pok = patch_stage(0, sub.vs, sub.vs_size) && patch_stage(1, sub.ps, sub.ps_size) &&
+                 patch_stage(2, sub.gs, sub.gs_size) && patch_stage(3, sub.hs, sub.hs_size) &&
+                 patch_stage(4, sub.ds, sub.ds_size) && patch_stage(5, sub.as, sub.as_size) &&
+                 patch_stage(6, sub.ms, sub.ms_size);
+      if (!pok) {
+        for (uint8_t k = 0; k < v; k++) delete variants[k];
+        set_error(a->error, sizeof(a->error), error);
+        return D3DMTL_E_FAIL;
+      }
+      uint32_t rv = pso_create_graphics_now(&sub);
+      if (rv != D3DMTL_OK) {
+        for (uint8_t k = 0; k < v; k++) delete variants[k];
+        memcpy(a->error, sub.error, sizeof(a->error));
+        return rv;
+      }
+      variants[v] = reinterpret_cast<Pipeline *>((uintptr_t)sub.pso);
+    }
+    Pipeline *P = variants[0];
+    P->vi_count = nviews;
+    P->vi_masking = (a->view_instance_flags & 1u) != 0;
+    P->vi_writes_vpi = writes_vpi;
+    P->vi_writes_rtai = writes_rtai;
+    memcpy(P->vi_vp, a->view_vp, 4);
+    memcpy(P->vi_rt, a->view_rt, 4);
+    for (uint8_t v = 0; v < nviews; v++) P->vi_variants[v] = variants[v];
+    a->pso = (d3dmtl_handle)(uintptr_t)P;
+    return D3DMTL_OK;
+  }
+  const bool gfx_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
+  struct TboOvGuard {
+    int prev;
+    explicit TboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }
+    ~TboOvGuard() { g_tbo_override = prev; }
+  } gfx_tbo_guard(gfx_tbo_snap);
   if (a->ms) return pso_create_mesh(d, rs, a);
+  {
+    uint8_t lo_mask = 0, hi_mask = 0;
+    if (compute_rt_split_masks(d->apple_family, a, &lo_mask, &hi_mask)) {
+      d3dmtl_graphics_pso_create a_lo = *a, a_hi = *a;
+      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) {
+        if (!(lo_mask & (1u << i))) {
+          a_lo.rt_format[i] = 0;
+          a_lo.rt_write_mask[i] = 0;
+          memset(&a_lo.blend[i], 0, sizeof(a_lo.blend[i]));
+        }
+        if (!(hi_mask & (1u << i))) {
+          a_hi.rt_format[i] = 0;
+          a_hi.rt_write_mask[i] = 0;
+          memset(&a_hi.blend[i], 0, sizeof(a_hi.blend[i]));
+        }
+      }
+      uint32_t r_lo = pso_create_graphics_now(&a_lo);
+      if (r_lo != D3DMTL_OK) { memcpy(a->error, a_lo.error, sizeof(a->error)); return r_lo; }
+      uint32_t r_hi = pso_create_graphics_now(&a_hi);
+      if (r_hi != D3DMTL_OK) {
+        delete reinterpret_cast<Pipeline *>((uintptr_t)a_lo.pso);
+        memcpy(a->error, a_hi.error, sizeof(a->error));
+        return r_hi;
+      }
+      auto *p_lo = reinterpret_cast<Pipeline *>((uintptr_t)a_lo.pso);
+      auto *p_hi = reinterpret_cast<Pipeline *>((uintptr_t)a_hi.pso);
+      p_lo->split_rt_hi = p_hi;
+      a->pso = a_lo.pso;
+      memcpy(a->error, a_lo.error, sizeof(a->error));
+      return D3DMTL_OK;
+    }
+  }
+  if (a->hs && a->hs_size && a->ds && a->ds_size && a->vs && a->vs_size && rs &&
+      (a->num_elements == 0 || a->num_so_entries > 0) &&
+      (!getenv("D3D12MTL_TESS_REF") || atoi(getenv("D3D12MTL_TESS_REF")) != 0)) {
+    const void *vs_p = (const void *)(uintptr_t)a->vs;
+    size_t vs_n = a->vs_size;
+    const void *hs_p = (const void *)(uintptr_t)a->hs;
+    size_t hs_n = a->hs_size;
+    const void *ds_p = (const void *)(uintptr_t)a->ds;
+    size_t ds_n = a->ds_size;
+    const void *gs_p = (const void *)(uintptr_t)a->gs;
+    size_t gs_n = a->gs_size;
+    const void *ps_p = (const void *)(uintptr_t)a->ps;
+    size_t ps_n = a->ps_size;
+    std::vector<uint8_t> vs_d, hs_d, ds_d, gs_d, ps_d;
+    std::string cerr;
+    bool conv_ok = true;
+    if (is_dxbc_sm5(vs_p, vs_n)) { conv_ok &= dxbc_to_dxil(vs_p, vs_n, &vs_d, cerr); vs_p = vs_d.data(); vs_n = vs_d.size(); }
+    if (conv_ok && is_dxbc_sm5(hs_p, hs_n)) { conv_ok &= dxbc_to_dxil(hs_p, hs_n, &hs_d, cerr); hs_p = hs_d.data(); hs_n = hs_d.size(); }
+    if (conv_ok && is_dxbc_sm5(ds_p, ds_n)) { conv_ok &= dxbc_to_dxil(ds_p, ds_n, &ds_d, cerr); ds_p = ds_d.data(); ds_n = ds_d.size(); }
+    if (conv_ok && gs_p && gs_n && is_dxbc_sm5(gs_p, gs_n)) { conv_ok &= dxbc_to_dxil(gs_p, gs_n, &gs_d, cerr); gs_p = gs_d.data(); gs_n = gs_d.size(); }
+    if (conv_ok && ps_p && ps_n && is_dxbc_sm5(ps_p, ps_n)) { conv_ok &= dxbc_to_dxil(ps_p, ps_n, &ps_d, cerr); ps_p = ps_d.data(); ps_n = ps_d.size(); }
+    const bool ps_pid = !a->gs && ps_p && ps_n && bytecode_mentions_prim_id(ps_p, ps_n);
+    TessRefLowered lowered;
+    std::string tr_err;
+    if (conv_ok && dxil_tess_lower_pipeline(vs_p, vs_n, hs_p, hs_n, ds_p, ds_n, gs_p, gs_n, ps_pid, &lowered, tr_err)) {
+      auto *vs_rs = get_tess_rootsig(rs, 0u);
+      auto *hs_rs = get_tess_rootsig(rs, 1u);
+      auto *ds_rs = get_tess_rootsig(rs, 2u);
+      auto build_cs = [&](RootSignature *crs, const std::vector<uint8_t> &dxil) -> id<MTLComputePipelineState> {
+        const uint64_t rtag = (uint64_t)(uintptr_t)crs;
+        if (id<MTLComputePipelineState> hit = tess_ref_cs_cache_get(d, rtag, dxil.data(), dxil.size())) return hit;
+        id<MTLLibrary> clib = nil;
+        NSString *cname = nil;
+        uint32_t cth[3] = {1, 1, 1};
+        std::string ce;
+        if (!convert(d, crs, dxil.data(), dxil.size(), IRShaderStageCompute, &clib, &cname, ce, cth)) {
+          BERR("tess_ref CS convert failed: %s", ce.c_str());
+          return nil;
+        }
+        MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+        fd.library = clib;
+        fd.name = cname;
+        MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+        cpd.computeFunctionDescriptor = fd;
+        cpd.requiredThreadsPerThreadgroup = MTLSizeMake(cth[0], cth[1], cth[2]);
+        if (((uint64_t)cth[0] * cth[1] * cth[2]) % 32 == 0)
+          cpd.threadGroupSizeIsMultipleOfThreadExecutionWidth = YES;
+        apply_compute_hints(cpd);
+        NSError *ne = nil;
+        MTL4CompilerTaskOptions *topts = pso_task_options(d);
+        id<MTLComputePipelineState> cpso = compile_pso(d, &ne, [&](id<MTL4Compiler> c, NSError **e) {
+          return [c newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:topts error:e];
+        });
+        if (!cpso) BERR("tess_ref CS PSO failed: %s", ne ? ne.localizedDescription.UTF8String : "unknown");
+        else tess_ref_cs_cache_put(d, rtag, dxil.data(), dxil.size(), cpso);
+        return cpso;
+      };
+      if (vs_rs && hs_rs && ds_rs) {
+        auto tr_st = std::make_shared<TessRefState>();
+        tr_st->plan = lowered.plan;
+        tr_st->cs_layout = vs_rs->layout;
+        tr_st->ds_layout = ds_rs->layout;
+        const bool prev_tr_nb = g_tess_ref_no_bounds;
+        g_tess_ref_no_bounds = (ds_rs->layout.orig_size == 0u);
+        tr_st->vs_pso = build_cs(vs_rs->rs.get(), lowered.vs_cs);
+        if (!lowered.plan.pass_through_hs) tr_st->hs_cp_pso = build_cs(hs_rs->rs.get(), lowered.hs_cp_cs);
+        tr_st->hs_pc_pso = build_cs(hs_rs->rs.get(), lowered.hs_pc_cs);
+        if (tr_st->vs_pso && (lowered.plan.pass_through_hs || tr_st->hs_cp_pso) && tr_st->hs_pc_pso) {
+          d3dmtl_graphics_pso_create mod_a = *a;
+          mod_a.pso = 0;
+          mod_a.rootsig = (d3dmtl_handle)(uintptr_t)ds_rs->rs.get();
+          mod_a.hs = 0;
+          mod_a.hs_size = 0;
+          mod_a.ds = 0;
+          mod_a.ds_size = 0;
+          mod_a.vs = (uint64_t)(uintptr_t)lowered.ds_vs.data();
+          mod_a.vs_size = lowered.ds_vs.size();
+          mod_a.num_elements = 0;
+          mod_a.elements = 0;
+          mod_a.topology_class = (lowered.plan.output_prim == 1u) ? 1u : (lowered.plan.output_prim == 2u) ? 2u : 3u;
+          if (lowered.gs_was_patched) {
+            mod_a.gs = (uint64_t)(uintptr_t)lowered.gs_patched.data();
+            mod_a.gs_size = lowered.gs_patched.size();
+          } else if (gs_p && gs_n && !gs_d.empty()) {
+            mod_a.gs = (uint64_t)(uintptr_t)gs_d.data();
+            mod_a.gs_size = gs_d.size();
+          }
+          std::vector<uint8_t> ps_pid_buf, fused_pt_vs, fused_pt_ps;
+          bool fused_pt = false;
+          if (lowered.plan.output_prim == 1u && mod_a.gs && mod_a.gs_size && !a->num_so_entries) {
+            uint32_t finst = 1u;
+            int fprow = -1, fpcol = 0;
+            std::string ferr;
+            if (dxil_fuse_vs_point_gs(lowered.ds_vs.data(), lowered.ds_vs.size(),
+                                      (const void *)(uintptr_t)mod_a.gs, mod_a.gs_size,
+                                      &fused_pt_vs, &finst, &fprow, &fpcol, ferr) && !fused_pt_vs.empty()) {
+              fused_pt = true;
+              tr_st->plan.gs_instance_count = finst;
+              mod_a.vs = (uint64_t)(uintptr_t)fused_pt_vs.data();
+              mod_a.vs_size = fused_pt_vs.size();
+              mod_a.gs = 0;
+              mod_a.gs_size = 0;
+              if (fprow >= 0 && ps_p && ps_n && bytecode_mentions_prim_id(ps_p, ps_n)) {
+                std::string pferr;
+                if (dxil_patch_ps_read_gs_prim_id_attr(ps_p, ps_n, fprow, fpcol, &fused_pt_ps, pferr) && !fused_pt_ps.empty()) {
+                  mod_a.ps = (uint64_t)(uintptr_t)fused_pt_ps.data();
+                  mod_a.ps_size = fused_pt_ps.size();
+                } else if (!ps_d.empty()) {
+                  mod_a.ps = (uint64_t)(uintptr_t)ps_d.data();
+                  mod_a.ps_size = ps_d.size();
+                }
+              } else if (ps_p && ps_n && !ps_d.empty()) {
+                mod_a.ps = (uint64_t)(uintptr_t)ps_d.data();
+                mod_a.ps_size = ps_d.size();
+              }
+            } else if (!ferr.empty()) {
+              BLOG("point GS fuse skipped: %s", ferr.c_str());
+            }
+          }
+          if (!fused_pt) {
+            if (!a->gs && lowered.plan.pid_row >= 0 && ps_p && ps_n) {
+              int prep = 0;
+              std::string perr;
+              if (dxil_ps_cull_and_clip(ps_p, ps_n, false, false, lowered.plan.pid_row, &ps_pid_buf, &prep, perr) && prep > 0) {
+                mod_a.ps = (uint64_t)(uintptr_t)ps_pid_buf.data();
+                mod_a.ps_size = ps_pid_buf.size();
+              }
+            } else if (ps_p && ps_n && !ps_d.empty()) {
+              mod_a.ps = (uint64_t)(uintptr_t)ps_d.data();
+              mod_a.ps_size = ps_d.size();
+            }
+          }
+          const uint32_t prev_vpp = g_tess_ref_list_vpp;
+          g_tess_ref_list_vpp = lowered.plan.corners_per_prim;
+          uint32_t tr_rv = pso_create_graphics_now(&mod_a);
+          g_tess_ref_list_vpp = prev_vpp;
+          g_tess_ref_no_bounds = prev_tr_nb;
+          if (tr_rv == D3DMTL_OK && mod_a.pso) {
+            auto *P = reinterpret_cast<Pipeline *>((uintptr_t)mod_a.pso);
+            P->tess_ref = tr_st;
+            a->pso = mod_a.pso;
+            memcpy(a->error, mod_a.error, sizeof(a->error));
+            return D3DMTL_OK;
+          }
+        }
+        g_tess_ref_no_bounds = prev_tr_nb;
+      }
+    } else if (!tr_err.empty()) {
+      BLOG("tess_ref skipped: %s", tr_err.c_str());
+    }
+  }
+  if (!a->gs && !a->hs && !a->ds && a->num_so_entries && a->so_entries && a->vs && a->vs_size && rs &&
+      a->ps && a->so_rasterized_stream != 0xffffffffu && a->topology_class >= 1u && a->topology_class <= 3u &&
+      dxil_uses_cull_distance((const void *)(uintptr_t)a->vs, a->vs_size)) {
+    d3dmtl_graphics_pso_create a_so = *a, a_rast = *a;
+    a_so.ps = 0;
+    a_so.ps_size = 0;
+    a_so.so_rasterized_stream = 0xffffffffu;
+    a_rast.num_so_entries = 0;
+    a_rast.so_entries = 0;
+    uint32_t r_so = pso_create_graphics_now(&a_so);
+    if (r_so == D3DMTL_OK) {
+      uint32_t r_rast = pso_create_graphics_now(&a_rast);
+      if (r_rast == D3DMTL_OK) {
+        auto *p_rast = reinterpret_cast<Pipeline *>((uintptr_t)a_rast.pso);
+        p_rast->so_cull_companion = reinterpret_cast<Pipeline *>((uintptr_t)a_so.pso);
+        a->pso = a_rast.pso;
+        memcpy(a->error, a_rast.error, sizeof(a->error));
+        return D3DMTL_OK;
+      }
+      delete reinterpret_cast<Pipeline *>((uintptr_t)a_so.pso);
+    }
+  }
 
   id<MTLLibrary> vsLib = nil, psLib = nil;
   NSString *vsName = nil, *psName = nil;
@@ -2421,12 +3743,44 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   GsCompiled gsc;
   const void *use_vs = (const void *)(uintptr_t)a->vs;
   uint64_t use_vs_size = a->vs_size;
+  std::vector<uint8_t> vrs_vs_buf, vrs_gs_buf;
+  int vrs_prim_row = -1, vrs_prim_col = -1;
+  const bool gs_has_sr = a->gs && a->gs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->gs, a->gs_size);
+  const bool vs_has_sr = a->vs && a->vs_size && dxil_has_shading_rate_sig((const void *)(uintptr_t)a->vs, a->vs_size);
+  if (vs_has_sr) {
+    std::string sr_err;
+    int vr = -1, vc = -1;
+    if (dxil_rewrite_stage_shading_rate(use_vs, use_vs_size, &vrs_vs_buf, &vr, &vc, sr_err) && !vrs_vs_buf.empty()) {
+      use_vs = vrs_vs_buf.data();
+      use_vs_size = vrs_vs_buf.size();
+      if (!a->gs) { vrs_prim_row = vr; vrs_prim_col = vc; }
+    }
+  }
+  if (gs_has_sr) {
+    std::string sr_err;
+    int gr = -1, gc = -1;
+    if (dxil_rewrite_stage_shading_rate((const void *)(uintptr_t)a->gs, a->gs_size, &vrs_gs_buf, &gr, &gc, sr_err) && !vrs_gs_buf.empty()) {
+      vrs_prim_row = gr;
+      vrs_prim_col = gc;
+    }
+  }
   std::vector<uint8_t> collapsed_vs_buf;
   bool collapsed_gs = false;
   RootSignature *vs_rs = rs;
   uint32_t collapsed_inst_mult = 1;
-  if (a->gs && !a->hs && !a->ds && !a->num_so_entries && a->vs && a->vs_size && a->gs_size &&
-      a->topology_class == MTLPrimitiveTopologyClassTriangle && gs_passthrough_collapse_enabled()) {
+  const bool want_cr_gfx = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CONSERVATIVE) != 0u &&
+                           !a->ms && !a->num_so_entries && rs != nullptr &&
+                           (a->topology_class == MTLPrimitiveTopologyClassTriangle || a->hs != 0 || a->gs != 0);
+  const bool rl_want_line = (a->topology_class == MTLPrimitiveTopologyClassLine);
+  const bool rl_want_wire = (a->topology_class == MTLPrimitiveTopologyClassTriangle &&
+                             (a->pad_strip_cut & D3DMTL_PSO_FLAG_WIREFRAME) != 0u);
+  const bool rl_is_quad = (a->pad_strip_cut & D3DMTL_PSO_FLAG_MULTISAMPLE) != 0u;
+  const bool rl_cand = !want_cr_gfx && (rl_want_line || rl_want_wire) && !a->hs && !a->ds && !a->ms && !a->num_so_entries &&
+                       a->ps != 0 && a->ps_size != 0 && rs != nullptr &&
+                       (rl_is_quad || (a->depth_stencil.depth_enable == 0 && a->depth_stencil.stencil_enable == 0));
+  if (!want_cr_gfx && a->gs && !a->hs && !a->ds && !a->num_so_entries && a->vs && a->vs_size && a->gs_size && !gs_has_sr && !vs_has_sr &&
+      (a->topology_class == MTLPrimitiveTopologyClassTriangle || rl_want_line) && gs_passthrough_collapse_enabled() &&
+      (rl_cand || !dxil_uses_cull_distance((const void *)(uintptr_t)a->gs, a->gs_size))) {
     const void *vs_p = (const void *)(uintptr_t)a->vs;
     size_t vs_n = a->vs_size;
     const void *gs_p = (const void *)(uintptr_t)a->gs;
@@ -2486,7 +3840,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         if (ok) { collapsed_vs_buf = std::move(out_vs); collapsed_gs = true; }
       }
       if (!collapsed_gs && rs && gs_cubemap_collapse_enabled()) {
-        // Cache cubemap GS CB inspection by GS bytes to avoid repeated disassembly across PSOs.
+
         struct CmPeek { bool ok = false; uint32_t cb_reg = 0, cb_space = 0, faces = 0; };
         static constexpr size_t kMaxCmPeekCache = 2048;
         static std::mutex peek_lock;
@@ -2565,14 +3919,46 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     }
   }
   bool use_gs_emu = (a->gs && !collapsed_gs) || a->hs;
+  std::vector<VtxNormSpec> vtx_norm_specs;
+  std::vector<uint8_t> vtx_norm_vs_dxil, vtx_norm_vs_buf;
+  bool vtx_norm_applied = false;
+  if (!collapsed_gs && !use_gs_emu && a->num_elements && a->elements && use_vs && use_vs_size) {
+    auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
+    for (uint32_t k = 0; k < a->num_elements; k++) {
+      uint8_t nk = 0, nc = 0;
+      bool bgra = false;
+      (void)vtx_norm_unorm_mtl_format(els[k].vertex_format, els[k].dxgi_format, &nk, &nc, &bgra);
+      if (nk) {
+        vtx_norm_specs.push_back({els[k].semantic, els[k].semantic_index, nk, nc, bgra});
+      }
+    }
+    if (!vtx_norm_specs.empty()) {
+      const void *vp = use_vs;
+      size_t vn = use_vs_size;
+      std::string vn_err;
+      bool ok = true;
+      if (is_dxbc_sm5(vp, vn)) {
+        ok = dxbc_to_dxil(vp, vn, &vtx_norm_vs_dxil, vn_err);
+        if (ok) { vp = vtx_norm_vs_dxil.data(); vn = vtx_norm_vs_dxil.size(); }
+      }
+      int vn_rep = 0;
+      if (ok && dxil_emulate_vtx_norm(vp, vn, vtx_norm_specs, &vtx_norm_vs_buf, &vn_rep, vn_err) && vn_rep > 0) {
+        use_vs = vtx_norm_vs_buf.data();
+        use_vs_size = vtx_norm_vs_buf.size();
+        vtx_norm_applied = true;
+      }
+    }
+  }
   bool use_stream_out = false;
   bool so_no_raster = false;
+  bool use_so_gs_two_pass = false;
   uint32_t so_max_verts = 1;
   RootSignature::SoRootSig *so_rs_info = nullptr;
   uint32_t so_resolved_strides[D3DMTL_MAX_SO_SLOTS] = {};
-  std::vector<uint8_t> so_vs_buf, so_gs_buf;
+  std::vector<uint8_t> so_vs_buf, so_gs_buf, so_gs_vs_buf;
+  SoGsPlan so_gs_plan;
   RootSignature *gs_rs = rs;
-  // VS + GS + StreamOutput: collapse passthrough point GS into fast VS-only SO, else rewrite GS for SO.
+
   if (use_gs_emu && !a->hs && !a->ms && a->gs && a->num_so_entries && a->so_entries && a->vs && a->vs_size && rs) {
     const void *vs_p = use_vs;
     size_t vs_n = use_vs_size;
@@ -2591,14 +3977,21 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     }
     if (conv_ok && dxil_is_passthrough_point_gs(vs_p, vs_n, gs_p, gs_n)) {
       BLOG("stream output: collapsed passthrough point GS into VS SO (%u entries)", a->num_so_entries);
-      use_gs_emu = false; // fall through to VS-only SO path below
+      use_gs_emu = false;
     } else if (conv_ok) {
       auto *so_entries = reinterpret_cast<const d3dmtl_so_entry *>((uintptr_t)a->so_entries);
-      if (dxil_emulate_stream_out(gs_p, gs_n, so_entries, a->num_so_entries, a->so_strides, false,
-                                  so_resolved_strides, &so_gs_buf, so_err, &so_max_verts)) {
+      so_no_raster = !a->ps || a->so_rasterized_stream == 0xffffffffu;
+      const uint32_t eff_rast = so_no_raster ? 0xffffffffu : a->so_rasterized_stream;
+      int vs_iid_row = 0;
+      if (dxil_vs_forward_instance_id(vs_p, vs_n, &so_gs_vs_buf, &vs_iid_row, so_err, g_tess_ref_list_vpp != 0) &&
+          dxil_so_gs_rewrite(gs_p, gs_n, so_entries, a->num_so_entries, a->so_strides, eff_rast,
+                             vs_iid_row, &so_gs_plan, &so_gs_buf, so_err, g_tess_ref_list_vpp)) {
         if ((so_rs_info = get_so_rootsig(rs)) != nullptr) {
           gs_rs = so_rs_info->rs.get();
           use_stream_out = true;
+          use_so_gs_two_pass = true;
+          so_max_verts = so_gs_plan.max_verts;
+          memcpy(so_resolved_strides, so_gs_plan.slot_strides, sizeof(so_resolved_strides));
         }
       } else {
         BERR("stream output GS rewrite failed: %s", so_err.c_str());
@@ -2632,9 +4025,156 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     }
   }
   std::string vs_cache_key, ps_cache_key;
+  const IRInputTopology vs_itop = (a->topology_class == 1u) ? IRInputTopologyPoint : IRInputTopologyUndefined;
+  std::vector<uint8_t> rl_vs_dxil, rl_vs_buf, rl_gs_buf, rl_ps_dxil, rl_ps_buf;
+  bool use_raster_line = false;
+  RootSignature::SidecarRootSig *rl_sc_rs = nullptr;
+  const void *use_ps = (const void *)(uintptr_t)a->ps;
+  size_t use_ps_size = a->ps_size;
+  if (rl_cand && (!use_gs_emu || collapsed_gs) && !use_stream_out && use_vs && use_vs_size &&
+      !bytecode_mentions_prim_id(use_ps, use_ps_size) &&
+      !dxil_uses_clip_distance(use_ps, use_ps_size) &&
+      !dxil_uses_cull_distance(use_ps, use_ps_size)) {
+    const void *vp = use_vs;
+    size_t vn = use_vs_size;
+    std::string rl_err;
+    bool ok = true;
+    if (is_dxbc_sm5(vp, vn)) {
+      ok = dxbc_to_dxil(vp, vn, &rl_vs_dxil, rl_err);
+      if (ok) { vp = rl_vs_dxil.data(); vn = rl_vs_dxil.size(); }
+    }
+    RasterLineConfig rcfg;
+    rcfg.is_wireframe = rl_want_wire;
+    rcfg.is_quad = rl_is_quad;
+    rcfg.ccw = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CCW) != 0u;
+    rcfg.depth_clip = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DEPTH_CLIP) != 0u;
+    rcfg.cull_mode = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_FRONT) ? 1u
+                   : (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_BACK)  ? 2u
+                                                                     : 0u;
+    if (rcfg.is_quad && use_ps && use_ps_size) {
+      const void *qpp = use_ps;
+      size_t qpn = use_ps_size;
+      std::vector<uint8_t> qps_dxil;
+      if (is_dxbc_sm5(qpp, qpn)) {
+        std::string qerr;
+        if (dxbc_to_dxil(qpp, qpn, &qps_dxil, qerr)) { qpp = qps_dxil.data(); qpn = qps_dxil.size(); }
+      }
+      rcfg.nopersp_row_mask = dxil_ps_nopersp_rows(qpp, qpn);
+    }
+    int ab_row = -1, zw_row = -1, bi_row = -1;
+    if (ok && dxil_vs_synth_raster_line_gs(vp, vn, rcfg, &rl_vs_buf, &rl_gs_buf, &ab_row, &zw_row, &bi_row, rl_err)) {
+      bool ps_ok = true;
+      if (!rcfg.is_quad) {
+        const void *pp = use_ps;
+        size_t pn = use_ps_size;
+        if (is_dxbc_sm5(pp, pn)) {
+          ps_ok = dxbc_to_dxil(pp, pn, &rl_ps_dxil, rl_err);
+          if (ps_ok) { pp = rl_ps_dxil.data(); pn = rl_ps_dxil.size(); }
+        }
+        if (ps_ok) ps_ok = dxil_ps_patch_raster_line(pp, pn, ab_row, zw_row, bi_row, &rl_ps_buf, rl_err);
+      }
+      if (ps_ok && (rl_sc_rs = get_sidecar_rootsig(rs, true)) != nullptr) {
+        use_raster_line = true;
+        use_gs_emu = true;
+        collapsed_gs = false;
+        gs_rs = rl_sc_rs->rs.get();
+        if (!rcfg.is_quad) {
+          use_ps = rl_ps_buf.data();
+          use_ps_size = rl_ps_buf.size();
+        }
+      } else if (!rl_err.empty()) {
+        BERR("raster line PS patch: %s", rl_err.c_str());
+      }
+    } else if (!rl_err.empty()) {
+      BERR("raster line GS synth: %s", rl_err.c_str());
+    }
+  }
+  std::vector<uint8_t> cr_stage_dxil, cr_vs_buf, cr_ds_buf, cr_gs_buf, cr_ps_dxil, cr_ps_buf;
+  bool use_conservative = false;
+  bool cr_did_depth_clamp = false;
+  RootSignature::SidecarRootSig *cr_sc_rs = nullptr;
+  if (want_cr_gfx && !use_stream_out && !use_raster_line) {
+    ConservativeConfig ccfg;
+    ccfg.ccw = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CCW) != 0u;
+    ccfg.depth_clip = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DEPTH_CLIP) != 0u;
+    ccfg.cull_mode = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_FRONT) ? 1u
+                   : (a->pad_strip_cut & D3DMTL_PSO_FLAG_CULL_BACK)  ? 2u
+                                                                     : 0u;
+    const void *cr_ps_in = use_ps;
+    size_t cr_ps_in_sz = use_ps_size;
+    std::string cr_err;
+    bool cr_ps_conv_ok = true;
+    if (cr_ps_in && cr_ps_in_sz) {
+      if (is_dxbc_sm5(cr_ps_in, cr_ps_in_sz)) {
+        cr_ps_conv_ok = dxbc_to_dxil(cr_ps_in, cr_ps_in_sz, &cr_ps_dxil, cr_err);
+        if (cr_ps_conv_ok) { cr_ps_in = cr_ps_dxil.data(); cr_ps_in_sz = cr_ps_dxil.size(); }
+      }
+      if (cr_ps_conv_ok) {
+        dxil_ps_analyze_conservative(cr_ps_in, cr_ps_in_sz, &ccfg.need_inner, &ccfg.persp_row_mask, &ccfg.nopersp_row_mask);
+      }
+    }
+    int cr_denom = -1, cr_inner = -1;
+    bool cr_ok = false;
+    if (cr_ps_conv_ok) {
+      if (a->gs && a->gs_size) {
+        const void *gp = !vrs_gs_buf.empty() ? vrs_gs_buf.data() : (const void *)(uintptr_t)a->gs;
+        size_t gn = !vrs_gs_buf.empty() ? vrs_gs_buf.size() : (size_t)a->gs_size;
+        bool gok = true;
+        if (is_dxbc_sm5(gp, gn)) {
+          gok = dxbc_to_dxil(gp, gn, &cr_stage_dxil, cr_err);
+          if (gok) { gp = cr_stage_dxil.data(); gn = cr_stage_dxil.size(); }
+        }
+        if (gok) cr_ok = dxil_gs_rewrite_conservative(gp, gn, ccfg, &cr_gs_buf, &cr_denom, &cr_inner, cr_err);
+      } else if (a->hs && a->ds && a->ds_size) {
+        const void *dp = (const void *)(uintptr_t)a->ds;
+        size_t dn = a->ds_size;
+        bool dok = true;
+        if (is_dxbc_sm5(dp, dn)) {
+          dok = dxbc_to_dxil(dp, dn, &cr_stage_dxil, cr_err);
+          if (dok) { dp = cr_stage_dxil.data(); dn = cr_stage_dxil.size(); }
+        }
+        if (dok) cr_ok = dxil_vs_synth_conservative_gs(dp, dn, ccfg, &cr_ds_buf, &cr_gs_buf, &cr_denom, &cr_inner, cr_err);
+      } else if (use_vs && use_vs_size) {
+        const void *vp = use_vs;
+        size_t vn = use_vs_size;
+        bool vok = true;
+        if (is_dxbc_sm5(vp, vn)) {
+          vok = dxbc_to_dxil(vp, vn, &cr_stage_dxil, cr_err);
+          if (vok) { vp = cr_stage_dxil.data(); vn = cr_stage_dxil.size(); }
+        }
+        if (vok) cr_ok = dxil_vs_synth_conservative_gs(vp, vn, ccfg, &cr_vs_buf, &cr_gs_buf, &cr_denom, &cr_inner, cr_err);
+      }
+    }
+    if (cr_ok) {
+      bool ps_ok = true;
+      const bool cr_want_dc = (a->depth_stencil.depth_enable != 0 && a->depth_stencil.depth_write != 0) &&
+                              cr_ps_in && cr_ps_in_sz && !bytecode_mentions_depth_out(cr_ps_in, cr_ps_in_sz);
+      if (cr_ps_in && cr_ps_in_sz && (cr_denom >= 0 || cr_inner >= 0 || cr_want_dc)) {
+        const bool patched = dxil_ps_patch_conservative(cr_ps_in, cr_ps_in_sz, cr_denom, cr_inner, ccfg.depth_clip, cr_want_dc, &cr_ps_buf, cr_err);
+        if (!patched && (cr_denom >= 0 || cr_inner >= 0)) ps_ok = false;
+        if (patched && cr_want_dc && bytecode_mentions_depth_out(cr_ps_buf.data(), cr_ps_buf.size()))
+          cr_did_depth_clamp = true;
+      }
+      if (ps_ok && (cr_sc_rs = get_sidecar_rootsig(rs, true)) != nullptr) {
+        use_conservative = true;
+        use_gs_emu = true;
+        collapsed_gs = false;
+        gs_rs = cr_sc_rs->rs.get();
+        if (!cr_ps_buf.empty()) {
+          use_ps = cr_ps_buf.data();
+          use_ps_size = cr_ps_buf.size();
+        }
+      } else if (!cr_err.empty()) {
+        BERR("conservative PS patch: %s", cr_err.c_str());
+      }
+    } else if (!cr_err.empty()) {
+      BERR("conservative stage rewrite: %s", cr_err.c_str());
+    }
+  }
   if (collapsed_gs) {
     if (!convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr, &inputs,
-                 nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0, &vs_cache_key)) {
+                 nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0, &vs_cache_key, ~0u, 1,
+                 nullptr, nullptr, false, vs_itop)) {
       BERR("collapsed GS vertex shader convert failed (%s); falling back to GS emulation", error.c_str());
       collapsed_gs = false;
       vs_rs = rs;
@@ -2649,35 +4189,386 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       vsName = nil;
     }
   }
+  std::vector<uint8_t> ps_dxil_conv, pid_ds_buf, pid_ds_conv, vs_cull_dxil, vs_cull_vs, vs_cull_gs, ps_cull_dxil, ps_cull_buf;
+  bool use_vs_cull_gs = false;
+  bool vs_cull_has_flat = false;
+  int vs_cull_pid_row = -1;
+  if (!use_gs_emu && !collapsed_gs && !use_stream_out && !a->hs && !a->ds && !a->gs &&
+      a->topology_class >= 1u && a->topology_class <= 3u && use_vs && use_vs_size &&
+      dxil_uses_cull_distance(use_vs, use_vs_size)) {
+    const void *vp = use_vs;
+    size_t vn = use_vs_size;
+    std::string vc_err;
+    bool ok = true;
+    if (is_dxbc_sm5(vp, vn)) {
+      ok = dxbc_to_dxil(vp, vn, &vs_cull_dxil, vc_err);
+      if (ok) { vp = vs_cull_dxil.data(); vn = vs_cull_dxil.size(); }
+    }
+    const bool ps_rc = use_ps && dxil_uses_cull_distance(use_ps, use_ps_size);
+    const bool ps_rcl = use_ps && dxil_uses_clip_distance(use_ps, use_ps_size);
+    const bool ps_pid = use_ps && bytecode_mentions_prim_id(use_ps, use_ps_size);
+    if (ok && dxil_vs_synth_cull_gs(vp, vn, a->topology_class, ps_rc, ps_pid, &vs_cull_vs, &vs_cull_gs, &vs_cull_pid_row, vc_err, &vs_cull_has_flat, ps_rcl)) {
+      use_gs_emu = true;
+      use_vs_cull_gs = true;
+    } else if (!vc_err.empty()) {
+      BERR("vs cull gs synth: %s", vc_err.c_str());
+    }
+  }
+  const bool ps_need_cull_ren = use_ps && use_ps_size &&
+      (use_vs_cull_gs || (a->gs && dxil_uses_cull_distance((const void *)(uintptr_t)a->gs, a->gs_size)) ||
+       (!a->gs && a->ds && dxil_uses_cull_distance((const void *)(uintptr_t)a->ds, a->ds_size))) &&
+      dxil_uses_cull_distance(use_ps, use_ps_size);
+  const bool ps_need_clip_ren = use_ps && use_ps_size &&
+      (use_vs_cull_gs || (!a->gs && a->ds && dxil_uses_cull_distance((const void *)(uintptr_t)a->ds, a->ds_size))) &&
+      dxil_uses_clip_distance(use_ps, use_ps_size);
+  const bool ps_need_pid_ren = use_ps && use_ps_size && use_vs_cull_gs && vs_cull_pid_row >= 0;
+  if (ps_need_cull_ren || ps_need_clip_ren || ps_need_pid_ren) {
+    const void *pp = use_ps;
+    size_t pn = use_ps_size;
+    std::string pc_err;
+    bool ok = true;
+    if (is_dxbc_sm5(pp, pn)) {
+      ok = dxbc_to_dxil(pp, pn, &ps_cull_dxil, pc_err);
+      if (ok) { pp = ps_cull_dxil.data(); pn = ps_cull_dxil.size(); }
+    }
+    int rep = 0;
+    if (ok && dxil_ps_cull_and_clip(pp, pn, ps_need_cull_ren, ps_need_clip_ren, ps_need_pid_ren ? vs_cull_pid_row : -1,
+                                     &ps_cull_buf, &rep, pc_err) && rep > 0) {
+      use_ps = ps_cull_buf.data();
+      use_ps_size = ps_cull_buf.size();
+    }
+  }
+  const bool producer_has_vpi =
+      (a->gs && bytecode_mentions_vpi((const void *)(uintptr_t)a->gs, a->gs_size)) ||
+      (!a->gs && a->ds && bytecode_mentions_vpi((const void *)(uintptr_t)a->ds, a->ds_size)) ||
+      (!a->gs && !a->ds && a->vs && bytecode_mentions_vpi((const void *)(uintptr_t)a->vs, a->vs_size));
+  if (a->ps && is_dxbc_sm5(use_ps, use_ps_size) &&
+      (a->depth_stencil.depth_enable != 0 || producer_has_vpi || (use_gs_emu && a->hs && a->ds && !a->gs))) {
+    std::string conv_err;
+    if (dxbc_to_dxil(use_ps, use_ps_size, &ps_dxil_conv, conv_err)) {
+      use_ps = ps_dxil_conv.data();
+      use_ps_size = ps_dxil_conv.size();
+    }
+  }
+  bool tess_patch_id_fwd = false;
+  if (!use_conservative && use_gs_emu && a->hs && a->ds && !a->gs && a->ps &&
+      bytecode_mentions_prim_id(use_ps, use_ps_size)) {
+    const void *ds_p = (const void *)(uintptr_t)a->ds;
+    size_t ds_n = a->ds_size;
+    std::string pid_err;
+    bool ds_ok = true;
+    if (is_dxbc_sm5(ds_p, ds_n)) {
+      ds_ok = dxbc_to_dxil(ds_p, ds_n, &pid_ds_conv, pid_err);
+      if (ds_ok) { ds_p = pid_ds_conv.data(); ds_n = pid_ds_conv.size(); }
+    }
+    if (ds_ok && dxil_patch_ds_emit_patch_id(ds_p, ds_n, &pid_ds_buf, pid_err)) tess_patch_id_fwd = true;
+  }
+  std::vector<uint8_t> gs_pid_conv, gs_pid_buf, ps_gspid_conv, ps_gspid_buf;
+  int gs_pid_row = -1, gs_pid_col = 0;
+  if (!use_conservative && use_gs_emu && a->gs && a->gs_size && !use_stream_out && !use_vs_cull_gs &&
+      use_ps && use_ps_size &&
+      bytecode_mentions_prim_id((const void *)(uintptr_t)a->gs, a->gs_size) &&
+      bytecode_mentions_prim_id(use_ps, use_ps_size)) {
+    const void *gp = !vrs_gs_buf.empty() ? vrs_gs_buf.data() : (const void *)(uintptr_t)a->gs;
+    size_t gn = !vrs_gs_buf.empty() ? vrs_gs_buf.size() : (size_t)a->gs_size;
+    std::string gperr;
+    bool gok = true;
+    if (is_dxbc_sm5(gp, gn)) {
+      gok = dxbc_to_dxil(gp, gn, &gs_pid_conv, gperr);
+      if (gok) { gp = gs_pid_conv.data(); gn = gs_pid_conv.size(); }
+    }
+    if (gok && dxil_patch_gs_emit_prim_id_attr(gp, gn, &gs_pid_buf, &gs_pid_row, &gs_pid_col, gperr) && !gs_pid_buf.empty()) {
+      const void *pp = use_ps;
+      size_t pn = use_ps_size;
+      bool pok = true;
+      if (is_dxbc_sm5(pp, pn)) {
+        pok = dxbc_to_dxil(pp, pn, &ps_gspid_conv, gperr);
+        if (pok) { pp = ps_gspid_conv.data(); pn = ps_gspid_conv.size(); }
+      }
+      if (pok && dxil_patch_ps_read_gs_prim_id_attr(pp, pn, gs_pid_row, gs_pid_col, &ps_gspid_buf, gperr) && !ps_gspid_buf.empty()) {
+        use_ps = ps_gspid_buf.data();
+        use_ps_size = ps_gspid_buf.size();
+      } else {
+        gs_pid_buf.clear();
+      }
+    }
+  }
   if (use_gs_emu) {
-    if (!compile_gs(d, gs_rs, a, &gsc, error, so_gs_buf.empty() ? nullptr : so_gs_buf.data(), so_gs_buf.size()))
+    const void *ov_gs = use_conservative ? cr_gs_buf.data() : (use_raster_line ? rl_gs_buf.data() : (use_vs_cull_gs ? vs_cull_gs.data() : (!so_gs_buf.empty() ? so_gs_buf.data() : (!gs_pid_buf.empty() ? gs_pid_buf.data() : (!vrs_gs_buf.empty() ? vrs_gs_buf.data() : nullptr)))));
+    const size_t ov_gs_sz = use_conservative ? cr_gs_buf.size() : (use_raster_line ? rl_gs_buf.size() : (use_vs_cull_gs ? vs_cull_gs.size() : (!so_gs_buf.empty() ? so_gs_buf.size() : (!gs_pid_buf.empty() ? gs_pid_buf.size() : vrs_gs_buf.size()))));
+    const void *ov_vs = (use_conservative && !cr_vs_buf.empty()) ? cr_vs_buf.data() : (use_raster_line ? rl_vs_buf.data() : (use_vs_cull_gs ? vs_cull_vs.data() : (!so_gs_vs_buf.empty() ? so_gs_vs_buf.data() : (!vrs_vs_buf.empty() ? vrs_vs_buf.data() : nullptr))));
+    const size_t ov_vs_sz = (use_conservative && !cr_vs_buf.empty()) ? cr_vs_buf.size() : (use_raster_line ? rl_vs_buf.size() : (use_vs_cull_gs ? vs_cull_vs.size() : (!so_gs_vs_buf.empty() ? so_gs_vs_buf.size() : vrs_vs_buf.size())));
+    const void *ov_ds = (use_conservative && !cr_ds_buf.empty()) ? cr_ds_buf.data() : (pid_ds_buf.empty() ? nullptr : pid_ds_buf.data());
+    const size_t ov_ds_sz = (use_conservative && !cr_ds_buf.empty()) ? cr_ds_buf.size() : pid_ds_buf.size();
+    if (!compile_gs(d, gs_rs, a, &gsc, error, ov_gs, ov_gs_sz, ov_ds, ov_ds_sz, ov_vs, ov_vs_sz))
       return placeholder_pso(&a->pso, error, a->hs ? "graphics (tessellation)" : "graphics (geometry shader)");
     vsName = gsc.vs_fn;
   } else if (!collapsed_gs && !convert(d, vs_rs, use_vs, use_vs_size, IRShaderStageVertex, &vsLib, &vsName, error, nullptr,
                                        &inputs, nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0,
-                                       &vs_cache_key)) {
+                                       &vs_cache_key, ~0u, 1, nullptr, nullptr, false, vs_itop)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "vertex shader: " + error);
     return D3DMTL_E_INVALIDARG;
   }
+  auto logic_fmt_tag = [](uint32_t mtl_fmt) -> uint32_t {
+    switch ((MTLPixelFormat)mtl_fmt) {
+    case MTLPixelFormatR8Uint: case MTLPixelFormatRG8Uint: case MTLPixelFormatRGBA8Uint: return 1u;
+    case MTLPixelFormatR16Uint: case MTLPixelFormatRG16Uint: case MTLPixelFormatRGBA16Uint: return 2u;
+    case MTLPixelFormatRGB10A2Uint: return 3u;
+    case MTLPixelFormatR8Sint: case MTLPixelFormatRG8Sint: case MTLPixelFormatRGBA8Sint: return 4u;
+    case MTLPixelFormatR16Sint: case MTLPixelFormatRG16Sint: case MTLPixelFormatRGBA16Sint: return 5u;
+    default: return 0u;
+    }
+  };
   uint32_t logic_ops[D3DMTL_MAX_RTS] = {};
+  FloatBlendEmul float_zsub[D3DMTL_MAX_RTS] = {};
   bool any_lop = false;
+  bool any_fzsub = false;
+  bool any_fzsub_bf = false;
   bool writes_rt = false;
+  auto is_float_rt_fmt = [](uint32_t f) {
+    switch ((MTLPixelFormat)f) {
+    case MTLPixelFormatRGBA32Float:
+    case MTLPixelFormatRG32Float:
+    case MTLPixelFormatR32Float:
+    case MTLPixelFormatRGBA16Float:
+    case MTLPixelFormatRG16Float:
+    case MTLPixelFormatR16Float:
+      return true;
+    default:
+      return false;
+    }
+  };
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
-    any_lop |= (logic_ops[i] = a->blend[i].logic_op) != 0;
+    uint32_t lo = a->blend[i].logic_op;
+    if (lo) lo |= (logic_fmt_tag(a->rt_format[i]) << 16);
+    any_lop |= (logic_ops[i] = lo) != 0;
+    const d3dmtl_blend_rt &b = a->blend[i];
+    if (!lo && b.enable && a->sample_count <= 1 && is_float_rt_fmt(a->rt_format[i])) {
+      const bool rgb_arith = (b.op >= 1 && b.op <= 3);
+      const bool a_arith = (b.op_alpha >= 1 && b.op_alpha <= 3);
+      if (rgb_arith || a_arith) {
+        if (rs) {
+          float_zsub[i].mode = 4u;
+          float_zsub[i].src = (uint8_t)b.src;
+          float_zsub[i].dst = (uint8_t)b.dst;
+          float_zsub[i].op = (uint8_t)b.op;
+          float_zsub[i].src_a = (uint8_t)b.src_alpha;
+          float_zsub[i].dst_a = (uint8_t)b.dst_alpha;
+          float_zsub[i].op_a = (uint8_t)b.op_alpha;
+          float_zsub[i].write_mask = (uint8_t)a->rt_write_mask[i];
+          any_fzsub = true;
+          any_fzsub_bf = true;
+        }
+      }
+    }
     writes_rt |= a->rt_write_mask[i] != 0;
   }
   const d3dmtl_depth_stencil &ds = a->depth_stencil;
   const bool writes_none = !writes_rt && !(ds.depth_enable && ds.depth_write) && !(ds.stencil_enable && ds.stencil_write_mask);
-  const bool dual_src = uses_single_target_dual_source(a);
+  const bool dual_src = uses_single_target_dual_source(a) && !(a->num_rts > 0 && float_zsub[0].mode == 4u);
   const bool ps_allow_fbf = writes_none && !ds.depth_enable && !ds.stencil_enable && a->num_rts == 0 && rs != nullptr && a64_fbf();
   bool ps_a64_hsr = false, ps_a64_fbf = false;
   uint32_t ps_fbf_space = 0, ps_fbf_reg = 0, ps_fbf_top = 0;
   int32_t ps_fbf_idx = -1;
   const uint8_t ps_int_rt = compute_int_rt_mask(a);
-  if (a->ps && !convert(d, rs, (const void *)(uintptr_t)a->ps, a->ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
-                        nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
-                        ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key)) {
+  RootSignature *ps_rs = rs;
+  RootSignature::VpDepthRootSig *vpd_rs_info = nullptr;
+  std::vector<uint8_t> vpd_ps_buf, pid_ps_buf, ed_ps_dxil, ed_ps_buf;
+  bool stripped_early_depth = false;
+  if (use_ps && use_ps_size && bytecode_mentions_depth_out(use_ps, use_ps_size)) {
+    const void *ep = use_ps;
+    size_t en = use_ps_size;
+    std::string ed_err;
+    bool ok = true;
+    if (is_dxbc_sm5(ep, en)) {
+      ok = dxbc_to_dxil(ep, en, &ed_ps_dxil, ed_err);
+      if (ok) { ep = ed_ps_dxil.data(); en = ed_ps_dxil.size(); }
+    }
+    int ed_rep = 0;
+    if (ok && dxil_strip_early_depth_output(ep, en, &ed_ps_buf, &ed_rep, ed_err) && ed_rep > 0) {
+      use_ps = ed_ps_buf.data();
+      use_ps_size = ed_ps_buf.size();
+      stripped_early_depth = true;
+    }
+  }
+  if (a->ps && tess_patch_id_fwd) {
+    std::string pid_err;
+    if (dxil_patch_ps_read_patch_id(use_ps, use_ps_size, &pid_ps_buf, pid_err)) {
+      use_ps = pid_ps_buf.data();
+      use_ps_size = pid_ps_buf.size();
+    }
+  }
+  if (a->ps && rs &&
+      ((producer_has_vpi && (bytecode_mentions_vpi(use_ps, use_ps_size) ||
+                             bytecode_mentions_vpi((const void *)(uintptr_t)a->ps, a->ps_size))) ||
+       (!stripped_early_depth && !cr_did_depth_clamp &&
+        (bytecode_mentions_depth_out(use_ps, use_ps_size) ||
+         bytecode_mentions_depth_out((const void *)(uintptr_t)a->ps, a->ps_size))))) {
+    std::string vpd_err;
+    bool needs_vpd_cb = false;
+    if (dxil_patch_ps_vpi_and_depth(use_ps, use_ps_size, producer_has_vpi, &needs_vpd_cb, &vpd_ps_buf, vpd_err)) {
+      if (!needs_vpd_cb) {
+        use_ps = vpd_ps_buf.data();
+        use_ps_size = vpd_ps_buf.size();
+      } else if ((vpd_rs_info = get_vpd_rootsig(rs)) != nullptr) {
+        use_ps = vpd_ps_buf.data();
+        use_ps_size = vpd_ps_buf.size();
+        ps_rs = vpd_rs_info->rs.get();
+      }
+    }
+  }
+  if (a->ps && rs && any_fzsub_bf && !vpd_rs_info) {
+    if ((vpd_rs_info = get_vpd_rootsig(rs)) != nullptr) ps_rs = vpd_rs_info->rs.get();
+  }
+  RootSignature::SidecarRootSig *sc_rs_info = nullptr;
+  std::vector<uint8_t> sc_ps_dxil, sc_ps_buf, sc_ps_buf2, sc_ps_fb, sc_ps_vrs;
+  const bool ps_outputs_depth = a->ps && !stripped_early_depth &&
+                                (bytecode_mentions_depth_out(use_ps, use_ps_size) ||
+                                 dxil_ps_outputs_depth(use_ps, use_ps_size));
+  const bool ps_has_sr = a->ps && dxil_has_shading_rate_sig(use_ps, use_ps_size);
+  bool vrs_baked = false;
+  if (a->ps && rs && !use_stream_out) {
+    const bool want_dsc = dxil_needs_desc_sidecar(use_ps, use_ps_size);
+    const bool want_smp = dxil_needs_sampler_sidecar(use_ps, use_ps_size);
+    const bool want_fb = dxil_may_use_feedback(use_ps, use_ps_size);
+    const bool want_vrs_now = !ps_outputs_depth && (ps_has_sr || vrs_prim_row >= 0);
+    if (want_dsc || want_smp || want_fb || want_vrs_now) {
+      const void *sp = use_ps;
+      size_t sn = use_ps_size;
+      std::string sc_err;
+      bool ok = true;
+      if (is_dxbc_sm5(sp, sn)) {
+        ok = dxbc_to_dxil(sp, sn, &sc_ps_dxil, sc_err);
+        if (ok) { sp = sc_ps_dxil.data(); sn = sc_ps_dxil.size(); }
+      }
+      if (ok) {
+        std::vector<SidecarTableMap> stabs;
+        std::vector<SidecarStaticSamplerMap> sstats;
+        build_sidecar_maps(rs, stabs, sstats);
+        SidecarPatchInput scin{&stabs, &sstats, (uint32_t)metal_sample_count(d->mtl, 8)};
+        bool any_sc = false;
+        if (want_fb) {
+          int fb_rep = 0;
+          if (dxil_patch_feedback(sp, sn, scin, &sc_ps_fb, &fb_rep, sc_err)) {
+            if (fb_rep > 0) {
+              sp = sc_ps_fb.data();
+              sn = sc_ps_fb.size();
+              any_sc = true;
+            }
+          } else {
+            BERR("feedback PS patch failed: %s", sc_err.c_str());
+          }
+        }
+        if (want_vrs_now) {
+          int vrs_rep = 0;
+          if (dxil_patch_vrs_ps(sp, sn, vrs_prim_row, vrs_prim_col, &sc_ps_vrs, &vrs_rep, sc_err)) {
+            if (vrs_rep > 0) {
+              sp = sc_ps_vrs.data();
+              sn = sc_ps_vrs.size();
+              any_sc = true;
+              vrs_baked = true;
+            }
+          } else {
+            BERR("VRS baked PS patch failed: %s", sc_err.c_str());
+          }
+        }
+        if (want_dsc) {
+          int sc_rep = 0;
+          if (dxil_patch_desc_sidecar(sp, sn, scin, &sc_ps_buf, &sc_rep, sc_err)) {
+            if (sc_rep > 0) {
+              sp = sc_ps_buf.data();
+              sn = sc_ps_buf.size();
+              any_sc = true;
+            }
+          } else {
+            BLOG("desc sidecar PS patch failed: %s", sc_err.c_str());
+          }
+        }
+        if (want_smp) {
+          int smp_rep = 0;
+          if (dxil_patch_sampler_sidecar(sp, sn, scin, &sc_ps_buf2, &smp_rep, sc_err)) {
+            if (smp_rep > 0) {
+              sp = sc_ps_buf2.data();
+              sn = sc_ps_buf2.size();
+              any_sc = true;
+            }
+          } else {
+            BLOG("sampler sidecar PS patch failed: %s", sc_err.c_str());
+          }
+        }
+        if (any_sc && (sc_rs_info = get_sidecar_rootsig(rs, vpd_rs_info != nullptr || use_raster_line || use_conservative)) != nullptr) {
+          use_ps = sp;
+          use_ps_size = sn;
+          ps_rs = sc_rs_info->rs.get();
+        }
+      }
+    }
+  }
+  if (use_conservative && cr_sc_rs) {
+    sc_rs_info = cr_sc_rs;
+    ps_rs = cr_sc_rs->rs.get();
+  }
+  if (use_raster_line && rl_sc_rs) {
+    sc_rs_info = rl_sc_rs;
+    ps_rs = rl_sc_rs->rs.get();
+  }
+  const uint32_t ps_hw_sc = (uint32_t)metal_sample_count(d->mtl, a->sample_count);
+  const uint32_t ps_rt_sc = a->sample_count ? a->sample_count : 1u;
+  const uint32_t forced_sc = a->view_pad[0];
+  const uint32_t storage_sc = a->view_pad[1] ? a->view_pad[1] : ps_rt_sc;
+  const bool centered_msaa = (a->pad_strip_cut & D3DMTL_PSO_FLAG_CENTERED_MSAA) != 0u;
+  const bool forced_msaa_1x = (forced_sc == 1u && storage_sc > 1u);
+  const bool is_rtv_forced = (forced_sc >= 4u && storage_sc == 1u && a->num_rts > 0u);
+  bool has_any_target = (a->depth_stencil.depth_enable != 0 || a->depth_stencil.stencil_enable != 0);
+  bool any_blend = false;
+  for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+    if (a->rt_format[i] != 0) has_any_target = true;
+    if (a->blend[i].enable) any_blend = true;
+  }
+  const uint32_t full_rt_sm = ps_rt_sc >= 32u ? ~0u : ((1u << ps_rt_sc) - 1u);
+  const bool sample_mask_kills_all = is_rtv_forced ? ((a->sample_mask & 1u) == 0u)
+                                                   : (has_any_target && ((a->sample_mask & full_rt_sm) == 0u));
+  uint32_t eff_sample_mask = (has_any_target && !is_rtv_forced) ? a->sample_mask : ~0u;
+  if (has_any_target && !is_rtv_forced && (eff_sample_mask & full_rt_sm) == full_rt_sm) {
+    eff_sample_mask = ~0u;
+  }
+  if (has_any_target && !is_rtv_forced && ps_rt_sc == 8u && ps_hw_sc == 4u && eff_sample_mask != ~0u) {
+    uint32_t hw_m = 0;
+    if (eff_sample_mask & 0x03u) hw_m |= 1u;
+    if (eff_sample_mask & 0x0cu) hw_m |= 2u;
+    if (eff_sample_mask & 0x30u) hw_m |= 4u;
+    if (eff_sample_mask & 0xc0u) hw_m |= 8u;
+    eff_sample_mask = (hw_m == 0xfu) ? ~0u : hw_m;
+  }
+  uint8_t ps_rt_kinds[8];
+  compute_rt_out_kinds(a, ps_rt_kinds);
+  if (uses_single_target_dual_source(a) && ps_rt_kinds[0]) ps_rt_kinds[1] = ps_rt_kinds[0];
+  const bool ps_a2c_g = a->alpha_to_coverage != 0;
+  std::vector<uint8_t> ps_dxil_chk;
+  const void *ps_chk_p = use_ps;
+  size_t ps_chk_n = use_ps_size;
+  if (a->ps && use_ps && use_ps_size && is_dxbc_sm5(use_ps, use_ps_size) &&
+      (forced_sc == 8u || (ps_rt_sc == 8u && ps_hw_sc == 4u))) {
+    std::string chk_err;
+    if (dxbc_to_dxil(use_ps, use_ps_size, &ps_dxil_chk, chk_err) && !ps_dxil_chk.empty()) {
+      ps_chk_p = ps_dxil_chk.data();
+      ps_chk_n = ps_dxil_chk.size();
+    }
+  }
+  const bool ps_has_uav_w = a->ps && dxil_ps_has_uav_writes(ps_chk_p, ps_chk_n);
+  const bool ps_fbf_cov_ok = (ps_rt_sc > 1u && ps_hw_sc == ps_rt_sc && a->num_rts > 0u &&
+                              !a->depth_stencil.depth_enable && !a->depth_stencil.stencil_enable &&
+                              !ps_a2c_g && !any_lop && !any_fzsub && !any_blend && !ps_has_uav_w &&
+                              !dual_src && !writes_none && ps_int_rt == 0u);
+  const bool ps_d24_q = (a->pad_strip_cut & D3DMTL_PSO_FLAG_DSV_D24) != 0u && a->depth_stencil.depth_enable && !ps_has_uav_w;
+  const uint32_t ps_msaa_flags = (centered_msaa ? 1u : 0u) | (forced_msaa_1x ? 2u : 0u) | (ps_fbf_cov_ok ? 4u : 0u) | (ps_d24_q ? 8u : 0u);
+  if (a->ps && !sample_mask_kills_all &&
+      !convert(d, ps_rs, use_ps, use_ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
+               nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
+               ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key, eff_sample_mask,
+               ps_rt_sc, any_fzsub ? float_zsub : nullptr, ps_rt_kinds, ps_a2c_g,
+               IRInputTopologyUndefined, ps_msaa_flags)) {
     if (unsupported_feature(error) || a->skipped_stages) return placeholder_pso(&a->pso, error, "graphics");
     set_error(a->error, sizeof(a->error), "pixel shader: " + error);
     return D3DMTL_E_INVALIDARG;
@@ -2692,11 +4583,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   NSError *nserr = nil;
   id<MTLRenderPipelineState> pso = nil;
   if (use_gs_emu) {
-    // Object function = the vertex shader (MSC's ".dxil_irconverter_object_shader" variant, linked
-    // with the stage-in function), mesh function = the geometry shader; both specialized as
-    // IRRuntimeNewGeometryEmulationPipeline does. With tessellation, as
-    // IRRuntimeNewGeometryTessellationEmulationPipeline: the hull shader is linked to the object stage,
-    // the tessellator and the domain shader to the mesh stage (MSC's passthrough geometry shader).
+
     MTL4MeshRenderPipelineDescriptor *mpd = [MTL4MeshRenderPipelineDescriptor new];
     const uint32_t mesh_threads = gsc.max_prims;
     if (mesh_threads >= 1 && mesh_threads <= 1024) {
@@ -2738,7 +4625,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       mlink.functionDescriptors = @[ special(gsc.hs, @"irconverter_tessellator", hc),
                                      fn(gsc.ds, @"irconverter_dxil_domain_shader") ];
       mpd.meshStaticLinkingDescriptor = mlink;
-      if (a->gs) {
+      if (a->gs || gsc.gs) {
         MTLFunctionConstantValues *mc = [MTLFunctionConstantValues new];
         BOOL so_off = NO;
         [mc setConstantValue:&tess_on type:MTLDataTypeBool withName:@"tessellationEnabled"];
@@ -2759,22 +4646,28 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     const bool gs_null_ps = !psLib;
     bool gs_any_rt = false;
     for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) gs_any_rt |= (a->rt_format[i] != 0);
-    if (gs_null_ps && gs_any_rt) {
+    const uint32_t gs_sc = (uint32_t)metal_sample_count(d->mtl, a->sample_count);
+    const uint32_t gs_full_mask = gs_sc >= 32u ? ~0u : ((1u << gs_sc) - 1u);
+    const uint32_t gs_eff_mask = a->sample_mask & gs_full_mask;
+    if (gs_null_ps && !sample_mask_kills_all && gs_eff_mask != gs_full_mask) {
+      psLib = d3d12mtl::backend::get_sample_mask_ps_library(d, gs_eff_mask);
+      psName = @"d3d12mtl_sm_ps";
+    } else if (gs_null_ps && !sample_mask_kills_all && gs_any_rt) {
       psLib = get_null_ps_library(d);
       psName = @"d3d12mtl_null_ps";
     }
-    if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, gs_null_ps ? @"d3d12mtl_null_ps" : psName);
+    if (psLib) mpd.fragmentFunctionDescriptor = fn(psLib, psName);
     for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
       auto *ca = mpd.colorAttachments[i];
       ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
       ca.writeMask = gs_null_ps ? MTLColorWriteMaskNone : write_mask(a->rt_write_mask[i]);
       const d3dmtl_blend_rt &b = a->blend[i];
-      if (!gs_null_ps && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+      if (!gs_null_ps && b.enable && float_zsub[i].mode != 4u && is_blendable_mtl_format(a->rt_format[i])) {
         ca.blendingState = MTL4BlendStateEnabled;
-        ca.sourceRGBBlendFactor = blend_factor(b.src);
+        ca.sourceRGBBlendFactor = (float_zsub[i].mode & 1u) ? MTLBlendFactorOne : blend_factor(b.src);
         ca.destinationRGBBlendFactor = blend_factor(b.dst);
         ca.rgbBlendOperation = blend_op(b.op);
-        ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+        ca.sourceAlphaBlendFactor = (float_zsub[i].mode & 2u) ? MTLBlendFactorOne : blend_factor(b.src_alpha);
         ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
         ca.alphaBlendOperation = blend_op(b.op_alpha);
       }
@@ -2812,10 +4705,35 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     P->pso = pso;
     P->gs = !tess;
     P->tess = tess;
-    P->tess_has_gs = tess && (a->gs != 0);
+    P->has_ps = (a->ps != 0);
+    P->tess_has_gs = tess && (a->gs != 0 || gsc.gs != nil);
     P->gs_vertex_size = gsc.vertex_size;
     P->gs_max_prims = gsc.max_prims;
     P->gs_instance_count = gsc.gs_instance_count;
+    P->gs_point_safe = !tess && a->topology_class == 1u && gsc.max_prims >= 64u && gsc.gs_instance_count == 1u && a->gs_size >= 3500u;
+    P->ib_strip_cut = a->ib_strip_cut_value;
+    P->vs_cull_gs = use_vs_cull_gs;
+    P->vs_cull_has_flat = vs_cull_has_flat;
+    P->raster_line_emu = use_raster_line;
+    P->conservative_raster = use_conservative;
+    P->centered_msaa = centered_msaa;
+    P->forced_sample_count = (uint8_t)forced_sc;
+    P->storage_sample_count = (uint8_t)storage_sc;
+    if (!sample_mask_kills_all && !use_stream_out && !(use_raster_line && rl_want_wire) && a->ps && rs) {
+      const bool ps_sidx = dxil_ps_uses_sample_index(ps_chk_p, ps_chk_n);
+      const bool want_cov_tir = (forced_sc >= 4u && storage_sc == 1u && dxil_ps_uses_coverage_input(use_ps, use_ps_size));
+      const bool want_msaa8_uav_pix =
+          ps_has_uav_w && !ps_sidx && ((forced_sc == 8u && storage_sc == 1u) || (ps_rt_sc == 8u && ps_hw_sc == 4u));
+      const bool want_msaa8_uav_smp = ps_has_uav_w && ps_sidx && (ps_rt_sc == 8u && ps_hw_sc == 4u);
+      if (want_cov_tir || want_msaa8_uav_pix) {
+        std::string tir_err;
+        P->tir_state = tir_build_state(d, rs, want_msaa8_uav_pix ? 8u : forced_sc, nil, mpd, use_ps, use_ps_size,
+                                       ps_int_rt, ps_rt_kinds, a, tir_err, want_msaa8_uav_pix);
+        if (!P->tir_state && !tir_err.empty()) BERR("TIR mesh build: %s", tir_err.c_str());
+      } else if (want_msaa8_uav_smp) {
+        P->tir_state = tir_make_msaa8_sample_twopass();
+      }
+    }
     P->tess_prim = gsc.tess_prim;
     P->tess_patches = gsc.patches;
     P->tess_control_points = gsc.control_points;
@@ -2828,8 +4746,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
                     (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
     if (use_stream_out && so_rs_info) {
       P->stream_out = true;
+      P->so_no_raster = so_no_raster;
+      P->so_gs_two_pass = use_so_gs_two_pass;
+      if (use_so_gs_two_pass) P->so_gs_plan = so_gs_plan;
       P->so_max_verts = std::max<uint32_t>(1u, so_max_verts);
       P->so_cb_offset = so_rs_info->cb_offset;
+      P->so_vid_srv_offset = so_rs_info->vid_srv_offset;
       memcpy(P->so_uav_offset, so_rs_info->uav_offset, sizeof(P->so_uav_offset));
       P->so_static_offset = so_rs_info->static_offset;
       P->so_static_va = rs->static_table ? rs->static_table.gpuAddress : 0;
@@ -2839,6 +4761,51 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       BLOG("stream output GS PSO: %u entries, max_verts %u, strides %u/%u/%u/%u (top %u B, cb @%u)",
            a->num_so_entries, P->so_max_verts, P->so_strides[0], P->so_strides[1], P->so_strides[2], P->so_strides[3],
            P->so_top_size, P->so_cb_offset);
+    }
+    if (sc_rs_info && !use_stream_out) {
+      P->uses_sidecar = true;
+      P->sc_layout = sc_rs_info->layout;
+    }
+    P->vrs_outputs_depth = ps_outputs_depth;
+    P->vrs_baked = vrs_baked;
+    P->vrs_prim_row = vrs_prim_row;
+    if (a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
+      auto vs = std::make_shared<VrsLazyState>();
+      vs->is_mesh_pipe = true;
+      vs->also_vpd = (vpd_rs_info != nullptr);
+      vs->ps_a2c = ps_a2c_g;
+      vs->eff_sample_mask = eff_sample_mask;
+      vs->rt_sc = ps_rt_sc;
+      memcpy(vs->rt_kinds, ps_rt_kinds, 8);
+      vs->ps_int_rt = ps_int_rt;
+      vs->prim_row = vrs_prim_row;
+      vs->prim_col = vrs_prim_col;
+      vs->rs = rs;
+      vs->ps_src.assign((const uint8_t *)use_ps, (const uint8_t *)use_ps + use_ps_size);
+      vs->mpd = [mpd copy];
+      P->vrs_state = std::move(vs);
+    }
+    if (gs_null_ps && gs_eff_mask == gs_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
+      const uint32_t fvp = a->view_instance_count > 0u ? (uint32_t)a->view_vp[0] : 0u;
+      P->db_emu_state = depth_bias_make_mesh_state(mpd, fvp);
+    }
+    if (vpd_rs_info && !use_stream_out) {
+      P->vpd_depth = true;
+      P->vpd_cb_offset = vpd_rs_info->cb_offset;
+      P->vpd_static_offset = vpd_rs_info->static_offset;
+      P->vpd_static_va = rs->static_table ? rs->static_table.gpuAddress : 0;
+      P->vpd_orig_size = vpd_rs_info->orig_size;
+      P->vpd_top_size = vpd_rs_info->total_size;
+      if (any_fzsub) {
+        P->uses_float_blend = true;
+        for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) {
+          const auto &fb = float_zsub[i];
+          P->float_blend_rows[i][0] = (uint32_t)fb.op | ((uint32_t)fb.src << 8) | ((uint32_t)fb.dst << 16);
+          P->float_blend_rows[i][1] = (uint32_t)fb.op_a | ((uint32_t)fb.src_a << 8) | ((uint32_t)fb.dst_a << 16);
+          P->float_blend_rows[i][2] = (uint32_t)fb.write_mask;
+          P->float_blend_rows[i][3] = 0u;
+        }
+      }
     }
     P->samples = mpd.rasterSampleCount;
     P->rt_remap_inherited = remap_inh;
@@ -2867,14 +4834,20 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   const bool gfx_null_ps = !psLib;
   bool gfx_any_rt = false;
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) gfx_any_rt |= (a->rt_format[i] != 0);
-  if (gfx_null_ps && gfx_any_rt) {
+  const uint32_t gfx_sc = (uint32_t)metal_sample_count(d->mtl, a->sample_count);
+  const uint32_t gfx_full_mask = gfx_sc >= 32u ? ~0u : ((1u << gfx_sc) - 1u);
+  const uint32_t gfx_eff_mask = a->sample_mask & gfx_full_mask;
+  if (gfx_null_ps && gfx_eff_mask != gfx_full_mask) {
+    psLib = d3d12mtl::backend::get_sample_mask_ps_library(d, gfx_eff_mask);
+    psName = @"d3d12mtl_sm_ps";
+  } else if (gfx_null_ps && gfx_any_rt) {
     psLib = get_null_ps_library(d);
     psName = @"d3d12mtl_null_ps";
   }
   if (psLib) {
     MTL4LibraryFunctionDescriptor *ff = [MTL4LibraryFunctionDescriptor new];
     ff.library = psLib;
-    ff.name = gfx_null_ps ? @"d3d12mtl_null_ps" : psName;
+    ff.name = psName;
     rpd.fragmentFunctionDescriptor = ff;
   }
   for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
@@ -2882,12 +4855,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     ca.pixelFormat = (MTLPixelFormat)a->rt_format[i];
     ca.writeMask = gfx_null_ps ? MTLColorWriteMaskNone : write_mask(a->rt_write_mask[i]);
     const d3dmtl_blend_rt &b = a->blend[i];
-    if (!gfx_null_ps && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+    if (!gfx_null_ps && b.enable && float_zsub[i].mode != 4u && is_blendable_mtl_format(a->rt_format[i])) {
       ca.blendingState = MTL4BlendStateEnabled;
-      ca.sourceRGBBlendFactor = blend_factor(b.src);
+      ca.sourceRGBBlendFactor = (float_zsub[i].mode & 1u) ? MTLBlendFactorOne : blend_factor(b.src);
       ca.destinationRGBBlendFactor = blend_factor(b.dst);
       ca.rgbBlendOperation = blend_op(b.op);
-      ca.sourceAlphaBlendFactor = blend_factor(b.src_alpha);
+      ca.sourceAlphaBlendFactor = (float_zsub[i].mode & 2u) ? MTLBlendFactorOne : blend_factor(b.src_alpha);
       ca.destinationAlphaBlendFactor = blend_factor(b.dst_alpha);
       ca.alphaBlendOperation = blend_op(b.op_alpha);
     }
@@ -2904,9 +4877,9 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   bool has_high_vb = false;
   uint8_t phys_to_d3d[kMetalVertexBufferSlots];
   for (uint32_t m = 0; m < kMetalVertexBufferSlots; m++) phys_to_d3d[m] = (uint8_t)m;
-  // Vertex input: MSC's "Metal vertex fetch". Shader input i (reflection) is Metal attribute
-  // 11 + i (kIRStageInAttributeStartIndex); D3D12 input slot s (0..23) is buffer 6 + s
-  // (kIRVertexBufferBindPoint), while high D3D12 slots (24..31) remap onto unused physical slots < 24.
+
+  uint32_t vb_used_mask = 0;
+  uint32_t vb_per_vertex_mask = 0;
   if (a->num_elements) {
     auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
     bool used_phys[kMetalVertexBufferSlots] = {};
@@ -2938,8 +4911,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       for (uint32_t k = 0; k < a->num_elements && !e; k++)
         if (in.first == std::string(els[k].semantic) + std::to_string(els[k].semantic_index)) e = &els[k];
       if (!e || e->slot >= D3DMTL_MAX_VERTEX_BUFFERS || d3d_to_phys[e->slot] < 0) {
-        // D3D12 reads 0 for an input the layout lacks (Cyberpunk's vehicle shaders rely on it):
-        // the attribute reads one constant element of a zero buffer bound after the vertex buffers.
+
         NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + kMetalVertexBufferSlots;
         int ct = input_component_type(use_vs, use_vs_size, in.first);
         vd.attributes[attr].format = ct == 1 ? MTLVertexFormatUInt4 : ct == 2 ? MTLVertexFormatInt4 : MTLVertexFormatFloat4;
@@ -2955,7 +4927,15 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         continue;
       }
       NSUInteger attr = kStageInAttributeStart + in.second, buf = kVertexBufferBindPoint + (NSUInteger)d3d_to_phys[e->slot];
-      vd.attributes[attr].format = (MTLVertexFormat)e->vertex_format;
+      vb_used_mask |= (1u << (uint32_t)d3d_to_phys[e->slot]);
+      uint32_t eff_vfmt = e->vertex_format;
+      if (vtx_norm_applied) {
+        uint8_t nk = 0, nc = 0;
+        bool bgra = false;
+        uint32_t uf = vtx_norm_unorm_mtl_format(eff_vfmt, e->dxgi_format, &nk, &nc, &bgra);
+        if (nk) eff_vfmt = uf;
+      }
+      vd.attributes[attr].format = (MTLVertexFormat)eff_vfmt;
       vd.attributes[attr].offset = e->offset;
       vd.attributes[attr].bufferIndex = buf;
       vd.layouts[buf].stride = MTLBufferLayoutStrideDynamic;
@@ -2964,7 +4944,13 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
         vd.layouts[buf].stepRate = 0;
       } else {
         vd.layouts[buf].stepFunction = e->per_instance ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-        vd.layouts[buf].stepRate = e->per_instance ? std::max<uint32_t>(1, e->step_rate) * collapsed_inst_mult : 1;
+        if (e->per_instance) {
+          const uint64_t sr = e->step_rate == 0 ? 0xffffffffull : (uint64_t)e->step_rate * collapsed_inst_mult;
+          vd.layouts[buf].stepRate = (NSUInteger)std::min<uint64_t>(sr, 0xffffffffull);
+        } else {
+          vd.layouts[buf].stepRate = 1;
+          vb_per_vertex_mask |= (1u << (uint32_t)d3d_to_phys[e->slot]);
+        }
       }
       manifest_attrs.push_back({(uint8_t)attr, (uint8_t)buf, (uint8_t)vd.layouts[buf].stepFunction, 0,
                                 (uint32_t)vd.attributes[attr].format, (uint32_t)e->offset,
@@ -2976,17 +4962,88 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   const bool remap_inh = rt_remap_pso_on();
   if (remap_inh) rpd.colorAttachmentMappingState = MTL4LogicalToPhysicalColorAttachmentMappingStateInherited;
   dual_source_single_target(rpd);
-  rpd.inputPrimitiveTopology = (MTLPrimitiveTopologyClass)a->topology_class;
-  if (use_stream_out && so_no_raster) rpd.rasterizationEnabled = NO;
+  rpd.inputPrimitiveTopology = use_stream_out ? MTLPrimitiveTopologyClassUnspecified : (MTLPrimitiveTopologyClass)a->topology_class;
+  if ((use_stream_out && so_no_raster) || (sample_mask_kills_all && !use_stream_out)) rpd.rasterizationEnabled = NO;
   if (gfx_null_ps && !gfx_any_rt && !ds.depth_enable && !ds.stencil_enable) rpd.rasterizationEnabled = NO;
 
   bool used_dsb_fallback = false;
+  std::string fb_pso_key;
+  static std::mutex &fb_pso_mu = *new std::mutex;
+  static std::unordered_map<std::string, id<MTLRenderPipelineState>> &fb_pso_cache =
+      *new std::unordered_map<std::string, id<MTLRenderPipelineState>>;
+  if (!use_stream_out && !ps_a64_fbf) {
+    fb_pso_key.reserve(224);
+    auto app_u = [&](uint64_t v) { fb_pso_key.append(reinterpret_cast<const char *>(&v), sizeof(v)); };
+    app_u((uintptr_t)(__bridge void *)d->mtl);
+    app_u((uintptr_t)(__bridge void *)vsLib);
+    app_u((uintptr_t)(__bridge void *)psLib);
+    app_u(vsName ? (uint64_t)[vsName hash] : 0ull);
+    app_u(psName ? (uint64_t)[psName hash] : 0ull);
+    app_u(((uint64_t)a->num_rts << 32) | ((uint64_t)rpd.rasterSampleCount << 16) |
+          ((uint64_t)a->topology_class << 8) | ((uint64_t)dual_src << 3) | ((uint64_t)gfx_a2c << 2) |
+          ((uint64_t)remap_inh << 1) | (uint64_t)(rpd.rasterizationEnabled ? 1u : 0u));
+    for (uint32_t i = 0; i < a->num_rts && i < D3DMTL_MAX_RTS; i++) {
+      const d3dmtl_blend_rt &b = a->blend[i];
+      uint64_t bv = ((uint64_t)a->rt_format[i] << 32) | ((uint64_t)a->rt_write_mask[i] << 24) |
+                    ((uint64_t)float_zsub[i].mode << 16);
+      uint64_t bv2 = 0;
+      if (!gfx_null_ps && float_zsub[i].mode != 4u && b.enable && is_blendable_mtl_format(a->rt_format[i])) {
+        bv |= (1ull << 63);
+        bv2 = ((uint64_t)b.src) | ((uint64_t)b.dst << 8) | ((uint64_t)b.op << 16) |
+              ((uint64_t)b.src_alpha << 24) | ((uint64_t)b.dst_alpha << 32) | ((uint64_t)b.op_alpha << 40);
+      }
+      app_u(bv);
+      app_u(bv2);
+    }
+    for (const auto &ma : manifest_attrs) {
+      app_u(((uint64_t)ma.attr << 56) | ((uint64_t)ma.buf << 48) | ((uint64_t)ma.step_fn << 40) |
+            ((uint64_t)ma.format << 16) | (uint64_t)(ma.offset & 0xffffu));
+      app_u((uint64_t)ma.step_rate);
+    }
+    std::lock_guard<std::mutex> g(fb_pso_mu);
+    auto it = fb_pso_cache.find(fb_pso_key);
+    if (it != fb_pso_cache.end()) pso = it->second;
+  }
+  struct PsoFlight {
+    static std::mutex &mu() { static auto *m = new std::mutex; return *m; }
+    static std::condition_variable &cv() { static auto *c = new std::condition_variable; return *c; }
+    static std::unordered_set<std::string> &active() { static auto *s = new std::unordered_set<std::string>; return *s; }
+    std::string k;
+    bool owned = false;
+    void acquire(const std::string &pk) {
+      if (pk.empty()) return;
+      k = pk;
+      std::unique_lock<std::mutex> l(mu());
+      cv().wait(l, [&] { return active().find(k) == active().end(); });
+      active().insert(k);
+      owned = true;
+    }
+    ~PsoFlight() {
+      if (!owned) return;
+      {
+        std::lock_guard<std::mutex> l(mu());
+        active().erase(k);
+      }
+      cv().notify_all();
+    }
+  } pso_flight;
   MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
-  pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
-    return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
-  });
-  // A vertex shader with no outputs (it only writes UAVs): D3D12 just runs it, Metal wants
-  // rasterization off for that.
+  if (!pso && !fb_pso_key.empty()) {
+    pso_flight.acquire(fb_pso_key);
+    std::lock_guard<std::mutex> g(fb_pso_mu);
+    auto it = fb_pso_cache.find(fb_pso_key);
+    if (it != fb_pso_cache.end()) pso = it->second;
+  }
+  if (!pso) {
+    pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+      return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+    });
+    if (pso && !fb_pso_key.empty()) {
+      std::lock_guard<std::mutex> g(fb_pso_mu);
+      if (fb_pso_cache.size() < 16384) fb_pso_cache.emplace(fb_pso_key, pso);
+    }
+  }
+
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is void")) {
     rpd.rasterizationEnabled = NO;
     nserr = nil;
@@ -2994,8 +5051,14 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
     });
   }
-  // Dual-source blend factors with a pixel shader that writes no second output: D3D12 accepts
-  // the pipeline (UE with virtual shadow maps off, Cyberpunk's mirror glass), Metal refuses it.
+  if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "return type is not void")) {
+    rpd.rasterizationEnabled = YES;
+    nserr = nil;
+    pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+      return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+    });
+  }
+
   if (!pso && nserr && strstr(nserr.localizedDescription.UTF8String, "required for blending")) {
     fallback_source1_all(rpd, 0);
     used_dsb_fallback = true;
@@ -3036,17 +5099,28 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   }
   auto *P = new GraphicsPipeline;
   P->pso = pso;
+  {
+    auto fv = std::make_shared<PsoFormatVariants>();
+    fv->rpd_template = [rpd copy];
+    fv->vb_used_mask = vb_used_mask;
+    P->fmt_variants = std::move(fv);
+  }
   P->writes_uav = use_stream_out || dxil_declares_uav(use_vs, use_vs_size) ||
                   (a->ps && dxil_declares_uav((const void *)(uintptr_t)a->ps, a->ps_size));
   P->vs_reads = dxil_declares_resource(use_vs, use_vs_size);
+  P->has_ps = (a->ps != 0);
   P->samples = rpd.rasterSampleCount;
   P->has_high_vb = has_high_vb;
   memcpy(P->vb_phys_to_d3d, phys_to_d3d, sizeof(phys_to_d3d));
   P->rt_remap_inherited = remap_inh;
   P->gs_inst_mult = collapsed_inst_mult;
+  P->ib_strip_cut = a->ib_strip_cut_value;
   if (use_stream_out && so_rs_info) {
     P->stream_out = true;
+    P->so_no_raster = so_no_raster;
     P->so_cb_offset = so_rs_info->cb_offset;
+    P->so_vid_srv_offset = so_rs_info->vid_srv_offset;
+    P->so_per_vertex_vb_mask = vb_per_vertex_mask;
     memcpy(P->so_uav_offset, so_rs_info->uav_offset, sizeof(P->so_uav_offset));
     P->so_static_offset = so_rs_info->static_offset;
     P->so_static_va = rs->static_table ? rs->static_table.gpuAddress : 0;
@@ -3056,6 +5130,72 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
     BLOG("stream output PSO: %u entries, strides %u/%u/%u/%u (top %u B, cb @%u)",
          a->num_so_entries, P->so_strides[0], P->so_strides[1], P->so_strides[2], P->so_strides[3],
          P->so_top_size, P->so_cb_offset);
+  }
+  if (sc_rs_info && !use_stream_out) {
+    P->uses_sidecar = true;
+    P->sc_layout = sc_rs_info->layout;
+  }
+  P->vrs_outputs_depth = ps_outputs_depth;
+  P->vrs_baked = vrs_baked;
+  P->vrs_prim_row = vrs_prim_row;
+  if (a->ps && rs && !use_stream_out && !ps_outputs_depth && !vrs_baked && !ps_a64_fbf && !any_lop && !any_fzsub && !dual_src) {
+    auto vs = std::make_shared<VrsLazyState>();
+    vs->is_mesh_pipe = false;
+    vs->also_vpd = (vpd_rs_info != nullptr);
+    vs->ps_a2c = ps_a2c_g;
+    vs->eff_sample_mask = eff_sample_mask;
+    vs->rt_sc = ps_rt_sc;
+    memcpy(vs->rt_kinds, ps_rt_kinds, 8);
+    vs->ps_int_rt = ps_int_rt;
+    vs->prim_row = vrs_prim_row;
+    vs->prim_col = vrs_prim_col;
+    vs->rs = rs;
+    vs->ps_src.assign((const uint8_t *)use_ps, (const uint8_t *)use_ps + use_ps_size);
+    vs->rpd = [rpd copy];
+    P->vrs_state = std::move(vs);
+  }
+  if (gfx_null_ps && gfx_eff_mask == gfx_full_mask && a->topology_class == 3u && a->depth_stencil.depth_enable && !use_stream_out) {
+    const uint32_t fvp = a->view_instance_count > 0u ? (uint32_t)a->view_vp[0] : 0u;
+    P->db_emu_state = depth_bias_make_state(rpd, fvp);
+  }
+  if (!use_gs_emu && !a->ms && !use_stream_out && !collapsed_gs && use_vs && use_vs_size && vs_rs && a->topology_class == 3u) {
+    P->vp_reach_state = viewport_reach_make_state(rpd, vs_rs, use_vs, use_vs_size, a->topology_class);
+  }
+  P->centered_msaa = centered_msaa;
+  P->forced_sample_count = (uint8_t)forced_sc;
+  P->storage_sample_count = (uint8_t)storage_sc;
+  if (!sample_mask_kills_all && !use_stream_out && a->ps && rs) {
+    const bool ps_sidx = dxil_ps_uses_sample_index(ps_chk_p, ps_chk_n);
+    const bool want_cov_tir = (forced_sc >= 4u && storage_sc == 1u && dxil_ps_uses_coverage_input(use_ps, use_ps_size));
+    const bool want_msaa8_uav_pix =
+        ps_has_uav_w && !ps_sidx && ((forced_sc == 8u && storage_sc == 1u) || (ps_rt_sc == 8u && ps_hw_sc == 4u));
+    const bool want_msaa8_uav_smp = ps_has_uav_w && ps_sidx && (ps_rt_sc == 8u && ps_hw_sc == 4u);
+    if (want_cov_tir || want_msaa8_uav_pix) {
+      std::string tir_err;
+      P->tir_state = tir_build_state(d, rs, want_msaa8_uav_pix ? 8u : forced_sc, rpd, nil, use_ps, use_ps_size,
+                                     ps_int_rt, ps_rt_kinds, a, tir_err, want_msaa8_uav_pix);
+      if (!P->tir_state && !tir_err.empty()) BERR("TIR gfx build: %s", tir_err.c_str());
+    } else if (want_msaa8_uav_smp) {
+      P->tir_state = tir_make_msaa8_sample_twopass();
+    }
+  }
+  if (vpd_rs_info && !use_stream_out) {
+    P->vpd_depth = true;
+    P->vpd_cb_offset = vpd_rs_info->cb_offset;
+    P->vpd_static_offset = vpd_rs_info->static_offset;
+    P->vpd_static_va = rs->static_table ? rs->static_table.gpuAddress : 0;
+    P->vpd_orig_size = vpd_rs_info->orig_size;
+    P->vpd_top_size = vpd_rs_info->total_size;
+    if (any_fzsub) {
+      P->uses_float_blend = true;
+      for (uint32_t i = 0; i < D3DMTL_MAX_RTS; i++) {
+        const auto &fb = float_zsub[i];
+        P->float_blend_rows[i][0] = (uint32_t)fb.op | ((uint32_t)fb.src << 8) | ((uint32_t)fb.dst << 16);
+        P->float_blend_rows[i][1] = (uint32_t)fb.op_a | ((uint32_t)fb.src_a << 8) | ((uint32_t)fb.dst_a << 16);
+        P->float_blend_rows[i][2] = (uint32_t)fb.write_mask;
+        P->float_blend_rows[i][3] = 0u;
+      }
+    }
   }
   finish_graphics(d, a, P, vsName, psName);
   if (ps_a64_fbf) {
@@ -3082,17 +5222,23 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
 
 uint32_t pso_destroy(d3dmtl_handle_arg *a) {
   auto *P = reinterpret_cast<Pipeline *>((uintptr_t)a->handle);
-  if (P && P->async) P->async->destroy_async(); // non-blocking if still queued/compiling
+  ps_spec_forget_pipeline(P);
+  if (P && P->async) P->async->destroy_async();
+  if (P) delete P->split_rt_hi;
+  if (P) delete P->so_cull_companion;
+  if (P) {
+    for (uint8_t v = 1; v < P->vi_count && v < 4; v++) {
+      if (P->vi_variants[v]) {
+        delete P->vi_variants[v]->split_rt_hi;
+        delete P->vi_variants[v]->so_cull_companion;
+        delete P->vi_variants[v];
+      }
+    }
+  }
   delete P;
   return D3DMTL_OK;
 }
 
-// Whether a DXIL container's PSV0 part lists a UAV binding (true when it cannot tell).
-// Shader model 5 (DXBC) has no PSV0 part: its RDEF part lists the bound resources (D3D_SHADER_INPUT_TYPE:
-// 4 RWTyped, 6 RWStructured, 8 RWByteAddress, 9 Append, 10 Consume, 11 RWStructured with counter).
-// Returns -1 when it cannot tell.
-// Shipping shaders are often stripped of RDEF: then the SHEX/SHDR token stream's declarations tell
-// (dcl_uav_typed 156, dcl_uav_raw 157, dcl_uav_structured 158; custom data 53 carries its length).
 static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t parts, bool srv) {
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
     uint32_t off;
@@ -3103,19 +5249,19 @@ static int dxbc_shex_declares_uav(const uint8_t *p, uint64_t size, uint32_t part
     if (off + 8ull + psize > size || psize < 8) return -1;
     const uint8_t *q = p + off + 8;
     uint32_t len;
-    memcpy(&len, q + 4, 4); // dwords, version and length tokens included
+    memcpy(&len, q + 4, 4);
     if (len * 4ull > psize) return -1;
     for (uint32_t k = 2; k < len;) {
       uint32_t tok;
       memcpy(&tok, q + 4 * k, 4);
       const uint32_t op = tok & 0x7ff;
       uint32_t n = (tok >> 24) & 0x7f;
-      if (op == 53) { // customdata: length in the next token
+      if (op == 53) {
         if (k + 1 >= len) return -1;
         memcpy(&n, q + 4 * (k + 1), 4);
       }
       if (op >= 156 && op <= 158) return 1;
-      if (srv && (op == 88 || op == 161 || op == 162)) return 1; // dcl_resource, _raw, _structured
+      if (srv && (op == 88 || op == 161 || op == 162)) return 1;
       if (!n) return -1;
       k += n;
     }
@@ -3136,27 +5282,26 @@ static int dxbc_rdef_declares_uav(const uint8_t *p, uint64_t size, uint32_t part
     uint32_t count, roff;
     memcpy(&count, q + 8, 4);
     memcpy(&roff, q + 12, 4);
-    const uint8_t minor = q[16], major = q[17]; // RDEF header: cb count, cb offset, bind count, bind offset, minor, major, type
-    const uint32_t esize = major > 5 || (major == 5 && minor >= 1) ? 40 : 32; // SM 5.1 adds space and id
+    const uint8_t minor = q[16], major = q[17];
+    const uint32_t esize = major > 5 || (major == 5 && minor >= 1) ? 40 : 32;
     if ((uint64_t)roff + (uint64_t)count * esize > psize) return -1;
     for (uint32_t k = 0; k < count; k++) {
       uint32_t type;
       memcpy(&type, q + roff + k * esize + 4, 4);
       if (type == 4 || (type >= 6 && type != 7 && type <= 11)) return 1;
-      if (srv && (type == 1 || type == 2 || type == 5 || type == 7)) return 1; // tbuffer, texture, structured, byte address
+      if (srv && (type == 1 || type == 2 || type == 5 || type == 7)) return 1;
     }
     return 0;
   }
   return -1;
 }
 
-// srv: SRVs count too (the shader reads more than constant buffers).
 static bool dxil_declares(const void *ptr, uint64_t size, bool srv) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return true;
   uint32_t parts;
   memcpy(&parts, p + 28, 4);
-  // DXBC (no PSV0): the RDEF part (dxilconv's DXIL has PSV0, the game's bytecode is what we get here)
+
   bool has_psv = false;
   for (uint32_t i = 0; i < parts && 32 + 4ull * (i + 1) <= size; i++) {
     uint32_t off;
@@ -3193,8 +5338,8 @@ static bool dxil_declares(const void *ptr, uint64_t size, bool srv) {
       if (q + esize > end) return true;
       uint32_t type;
       memcpy(&type, q, 4);
-      if (type >= 6 && type <= 9) return true; // UAVTyped, UAVRaw, UAVStructured, ...WithCounter
-      if (srv && type >= 3 && type <= 5) return true; // SRVTyped, SRVRaw, SRVStructured
+      if (type >= 6 && type <= 9) return true;
+      if (srv && type >= 3 && type <= 5) return true;
     }
     return false;
   }
@@ -3203,9 +5348,6 @@ static bool dxil_declares(const void *ptr, uint64_t size, bool srv) {
 bool dxil_declares_uav(const void *ptr, uint64_t size) { return dxil_declares(ptr, size, false); }
 bool dxil_declares_resource(const void *ptr, uint64_t size) { return dxil_declares(ptr, size, true); }
 
-
-// The shader's declared features, from its DXIL container (for logs): shader model, SFI0 feature
-// flags that matter for speed, PSV0's expected wave size.
 std::string dxil_feature_text(const void *ptr, uint64_t size) {
   const uint8_t *p = (const uint8_t *)ptr;
   if (!p || size < 32 || memcmp(p, "DXBC", 4)) return "?";
@@ -3258,11 +5400,110 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   Device *d = dev(a->device);
   auto *rs = reinterpret_cast<RootSignature *>((uintptr_t)a->rootsig);
   std::string error;
+  const bool cs_tbo_snap = d->uses_tbo_offset.load(std::memory_order_acquire);
+  struct CsTboOvGuard {
+    int prev;
+    explicit CsTboOvGuard(bool v) : prev(g_tbo_override) { g_tbo_override = v ? 1 : 0; }
+    ~CsTboOvGuard() { g_tbo_override = prev; }
+  } cs_tbo_guard(cs_tbo_snap);
   id<MTLLibrary> lib = nil;
   NSString *name = nil;
   uint32_t threads[3] = {1, 1, 1};
   std::string cs_cache_key;
-  if (!convert(d, rs, (const void *)(uintptr_t)a->cs, a->cs_size, IRShaderStageCompute, &lib, &name, error, threads,
+  const void *use_cs = (const void *)(uintptr_t)a->cs;
+  size_t use_cs_size = a->cs_size;
+  RootSignature *cs_rs = rs;
+  RootSignature::SidecarRootSig *cs_sc_info = nullptr;
+  std::vector<uint8_t> sc_cs_dxil, sc_cs_buf, sc_cs_buf2, sc_cs_fb, a64_cs_buf, cl_cs_buf;
+  bool cs_has_coherent_loop = false;
+  if (use_cs && use_cs_size && rs) {
+    const bool want_dsc = dxil_needs_desc_sidecar(use_cs, use_cs_size);
+    const bool want_smp = dxil_needs_sampler_sidecar(use_cs, use_cs_size);
+    const bool want_fb = dxil_may_use_feedback(use_cs, use_cs_size);
+    const bool want_a64_full = emulate_atomic64(d) && dxil_needs_a64_full(use_cs, use_cs_size);
+    const bool want_cl = dxil_may_have_coherent_uav(use_cs, use_cs_size);
+    if (want_dsc || want_smp || want_fb || want_a64_full || want_cl) {
+      const void *sp = use_cs;
+      size_t sn = use_cs_size;
+      std::string sc_err;
+      bool ok = true;
+      if (is_dxbc_sm5(sp, sn)) {
+        ok = dxbc_to_dxil(sp, sn, &sc_cs_dxil, sc_err);
+        if (ok) { sp = sc_cs_dxil.data(); sn = sc_cs_dxil.size(); }
+      }
+      if (ok) {
+        std::vector<SidecarTableMap> stabs;
+        std::vector<SidecarStaticSamplerMap> sstats;
+        build_sidecar_maps(rs, stabs, sstats);
+        SidecarPatchInput scin{&stabs, &sstats, (uint32_t)metal_sample_count(d->mtl, 8)};
+        bool any_sc = false;
+        if (want_fb) {
+          int fb_rep = 0;
+          if (dxil_patch_feedback(sp, sn, scin, &sc_cs_fb, &fb_rep, sc_err)) {
+            if (fb_rep > 0) {
+              sp = sc_cs_fb.data();
+              sn = sc_cs_fb.size();
+              any_sc = true;
+            }
+          } else {
+            BERR("feedback CS patch failed: %s", sc_err.c_str());
+          }
+        }
+        if (want_dsc) {
+          int sc_rep = 0;
+          if (dxil_patch_desc_sidecar(sp, sn, scin, &sc_cs_buf, &sc_rep, sc_err) && sc_rep > 0) {
+            sp = sc_cs_buf.data();
+            sn = sc_cs_buf.size();
+            any_sc = true;
+          }
+        }
+        if (want_smp) {
+          int smp_rep = 0;
+          if (dxil_patch_sampler_sidecar(sp, sn, scin, &sc_cs_buf2, &smp_rep, sc_err) && smp_rep > 0) {
+            sp = sc_cs_buf2.data();
+            sn = sc_cs_buf2.size();
+            any_sc = true;
+          }
+        }
+        if (want_a64_full) {
+          int a64_rep = 0;
+          bool need_lock = false;
+          std::string a64_err;
+          if (dxil_emulate_i64_atomics_full(sp, sn, &a64_cs_buf, &a64_rep, &need_lock, a64_err)) {
+            if (a64_rep > 0) {
+              sp = a64_cs_buf.data();
+              sn = a64_cs_buf.size();
+              if (need_lock) any_sc = true;
+              else { use_cs = sp; use_cs_size = sn; }
+            }
+          } else {
+            BERR("atomic64 full CS patch failed: %s", a64_err.c_str());
+          }
+        }
+        if (want_cl) {
+          bool cl_loop = false, cl_sc = false, cl_mod = false;
+          std::string cl_err;
+          if (dxil_patch_coherent_loop(sp, sn, &cl_cs_buf, &cl_loop, &cl_sc, &cl_mod, cl_err)) {
+            if (cl_loop) cs_has_coherent_loop = true;
+            if (cl_mod) {
+              sp = cl_cs_buf.data();
+              sn = cl_cs_buf.size();
+              if (cl_sc) any_sc = true;
+              else { use_cs = sp; use_cs_size = sn; }
+            }
+          } else {
+            BERR("coherent loop CS patch failed: %s", cl_err.c_str());
+          }
+        }
+        if (any_sc && (cs_sc_info = get_sidecar_rootsig(rs, false)) != nullptr) {
+          use_cs = sp;
+          use_cs_size = sn;
+          cs_rs = cs_sc_info->rs.get();
+        }
+      }
+    }
+  }
+  if (!convert(d, cs_rs, use_cs, use_cs_size, IRShaderStageCompute, &lib, &name, error, threads,
                nullptr, nullptr, false, false, nullptr, false, nullptr, nullptr, nullptr, 0, &cs_cache_key)) {
     if (unsupported_feature(error)) return placeholder_pso(&a->pso, error, "compute");
     set_error(a->error, sizeof(a->error), "compute shader: " + error);
@@ -3293,15 +5534,21 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   auto *P = new Pipeline;
   P->compute = pso;
   P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
+  P->cs_coherent_loop = cs_has_coherent_loop;
+  if (cs_sc_info) {
+    P->uses_sidecar = true;
+    P->sc_layout = cs_sc_info->layout;
+  }
   memcpy(a->threads, threads, sizeof(threads));
   a->pso = (d3dmtl_handle)(uintptr_t)P;
+  attach_tbo_compute(d, P, a, cs_tbo_snap);
   P->id = ++pso_counter;
   P->name = name.UTF8String;
   BLOG("compute PSO #%u %s, numthreads %u,%u,%u; %s; Metal: simd %lu, max threads %lu, threadgroup memory %lu B", P->id,
        name.UTF8String, threads[0], threads[1], threads[2], dxil_feature_text((const void *)(uintptr_t)a->cs, a->cs_size).c_str(),
        (unsigned long)pso.threadExecutionWidth, (unsigned long)pso.maxTotalThreadsPerThreadgroup,
        (unsigned long)pso.staticThreadgroupMemoryLength);
-  snprintf(a->error, sizeof(a->error), "%s #%u", name.UTF8String, P->id); // for D3D12MTL_TRACE_PS
+  snprintf(a->error, sizeof(a->error), "%s #%u", name.UTF8String, P->id);
   if (const char *want = getenv("D3D12MTL_TRACE_PS"); want && !strncmp(want, "h:", 2)) {
     uint64_t h = 1469598103934665603ull;
     for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;
@@ -3323,24 +5570,12 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   return D3DMTL_OK;
 }
 
-} // namespace d3d12mtl::backend
-
+}
 
 namespace d3d12mtl::backend {
 
 bool dxil_declares_uav(const void *ptr, uint64_t size);
 
-// ---- Pipelines compiled on background threads (D3D12MTL_ASYNC_PSO) ----
-// Create*PipelineState converts DXIL with Metal Shader Converter and compiles the Metal pipeline:
-// milliseconds with the shader cache warm, much more on a first run (thousands of shaders). By
-// default (mode 1) the work runs on a pool of worker threads (QoS user-initiated): the call waits a
-// few ms, which covers cached pipelines, then returns a proxy. The first command list that uses the
-// proxy waits for it, so results are as with synchronous creation, but compilation overlaps the
-// game's own work until then. Mode 2 also skips draws of a still-compiling graphics pipeline that
-// writes no UAV (a frame without that object); one-off draws (a lookup table drawn once) would then
-// be lost, so it is not the default. D3D12MTL_SYNC_PSO=1 or D3D12MTL_ASYNC_PSO=0: synchronous.
-// Debug options that need the shader names at creation (D3D12MTL_TRACE_PS, D3D12MTL_SKIP_PS) keep it
-// synchronous too.
 int async_pso_mode() {
   static const int m = [] {
     if (getenv("D3D12MTL_SYNC_PSO") && getenv("D3D12MTL_SYNC_PSO")[0] == '1') return 0;
@@ -3353,13 +5588,11 @@ int async_pso_mode() {
 
 std::atomic<uint64_t> g_async_psos{0}, g_async_late{0}, g_async_waits{0}, g_async_wait_us{0}, g_async_skips{0};
 
-std::atomic<uint32_t> g_pso_in_flight{0}; // pipelines queued or compiling in the pool (HUD)
+std::atomic<uint32_t> g_pso_in_flight{0};
 uint32_t pso_in_flight() { return g_pso_in_flight.load(); }
 
 namespace {
-// Dedicated malloc zone for temporary async PSO job payloads and deduplicated in-flight DXIL blobs.
-// Keeping short-lived startup shader compile bursts out of DefaultMallocZone prevents permanent
-// Pipeline / AsyncPso / MTL*PipelineState objects from pinning gigabytes of fragmented small slabs.
+
 malloc_zone_t *pso_job_zone() {
   static malloc_zone_t *z = []() -> malloc_zone_t * {
     malloc_zone_t *zone = malloc_create_zone(0, 0);
@@ -3516,7 +5749,7 @@ void run_async_job(const std::shared_ptr<AsyncPso> &st) {
   std::function<Pipeline *()> fn;
   {
     std::lock_guard<std::mutex> g(st->m);
-    if (st->state != AsyncPso::Queued) return; // already claimed by resolve_pso() / wait()
+    if (st->state != AsyncPso::Queued) return;
     st->state = AsyncPso::Running;
     fn = std::move(st->create);
   }
@@ -3528,7 +5761,7 @@ void run_async_job(const std::shared_ptr<AsyncPso> &st) {
   } catch (...) {
     BERR("async PSO unknown exception");
   }
-  fn = nullptr; // release copied shader bytecode immediately
+  fn = nullptr;
   bool kill = false;
   {
     std::lock_guard<std::mutex> g(st->m);
@@ -3574,7 +5807,7 @@ public:
     for (pthread_t t : to_join) pthread_join(t, nullptr);
   }
   uint32_t enqueue(std::shared_ptr<AsyncPso> st) {
-    // Ensure libmetalirconverter is initialized before registering our LIFO atexit shutdown hook.
+
     msc();
     std::lock_guard<std::mutex> g(m_);
     if (stopping_.load(std::memory_order_relaxed)) return 0;
@@ -3584,14 +5817,12 @@ public:
       size_t mem_sz = sizeof(mem_bytes);
       if (sysctlbyname("hw.memsize", &mem_bytes, &mem_sz, nullptr, 0) == 0 && mem_bytes > 0 &&
           mem_bytes <= (16ull << 30)) {
-        max_workers = 4u; // ECORE-01 / UMA-01: cap LLVM/MSC peak RSS on <=16 GB Macs
+        max_workers = 4u;
       }
       unsigned n = std::max(2u, std::min(max_workers, std::thread::hardware_concurrency() / 2));
       if (const char *e = getenv("D3D12MTL_PSO_THREADS")) n = std::max(1, atoi(e));
       num_workers_ = n;
-      // macOS defaults secondary pthreads (std::thread) to a 512 KB stack, which overflows inside
-      // DXC / Metal Shader Converter LLVM codegen on large (~50 KB) UE5 SM 6.6 shaders (e.g.
-      // Black Myth: Wukong). Give compiler workers an 8 MB demand-paged stack.
+
       pthread_attr_t attr;
       pthread_attr_init(&attr);
       pthread_attr_setstacksize(&attr, 8u * 1024u * 1024u);
@@ -3650,8 +5881,7 @@ private:
     return nullptr;
   }
   void worker_loop() {
-    // ECORE-01: keep background shader/PSO compilation on Apple Silicon E-cores so
-    // game render/simulation threads keep uncontested P-cores and L2 cache.
+
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     pthread_setname_np("d3d12mtl.pso");
     for (;;) {
@@ -3682,33 +5912,31 @@ private:
 };
 PsoPool &pso_pool() { static PsoPool &p = *new PsoPool; return p; }
 
-// Runs `create` (which makes the real pipeline from copied inputs) in the pool. Returns the real
-// pipeline when it is ready within the grace period, else a proxy.
 Pipeline *start_async(uint64_t dev_handle, std::function<Pipeline *()> create, bool writes_uav) {
   if (pso_pool().is_stopping()) return create();
   auto st = std::make_shared<AsyncPso>();
   st->dev_handle = dev_handle;
   st->create = std::move(create);
-  g_async_psos++;
+  const uint64_t async_seq = ++g_async_psos;
   uint32_t in_flight = pso_pool().enqueue(st);
   if (in_flight == 0) return st->create ? st->create() : nullptr;
   static const int grace_ms = getenv("D3D12MTL_PSO_GRACE_MS") ? atoi(getenv("D3D12MTL_PSO_GRACE_MS")) : 8;
-  // Skip the grace wait when all workers are already busy with a backlog (e.g. UE4/UE5 precompiling
-  // thousands of shaders): waiting 8 ms per queued PSO wastes minutes without a chance to finish.
-  if (grace_ms > 0 && in_flight <= pso_pool().worker_count()) {
+  const int eff_grace = (in_flight > 1) ? 0 : ((async_seq <= 2 && grace_ms > 0) ? std::max(grace_ms, 500) : grace_ms);
+
+  if (eff_grace > 0 && in_flight <= pso_pool().worker_count()) {
     std::unique_lock<std::mutex> l(st->m);
-    if (st->cv.wait_for(l, std::chrono::milliseconds(grace_ms), [&] { return st->state == AsyncPso::Done; }))
+    if (st->cv.wait_for(l, std::chrono::milliseconds(eff_grace), [&] { return st->state == AsyncPso::Done; }))
       return st->real.load(std::memory_order_acquire);
   }
   if (g_async_late++ == 0) BLOG("pipelines compile in the background (not ready within %d ms: the first command list using one waits)", grace_ms);
   auto *P = new Pipeline;
-  P->placeholder = true; // until resolved, the proxy behaves as a pipeline whose draws are skipped
+  P->placeholder = true;
   P->writes_uav = writes_uav;
   P->name = "(compiling)";
   P->async = st;
   return P;
 }
-} // namespace
+}
 
 void pso_pool_drain_device(Device *d) {
   if (d) pso_pool().drain_device((uint64_t)(uintptr_t)d);
@@ -3753,9 +5981,7 @@ Pipeline *AsyncPso::wait() {
   std::function<Pipeline *()> fn;
   {
     std::unique_lock<std::mutex> l(m);
-    if (state == Queued) {
-      // Priority promotion: claim and compile this urgently needed PSO inline instead of stalling
-      // behind thousands of background precompilation jobs in the FIFO pool.
+    if (state == Queued && pthread_get_stacksize_np(pthread_self()) >= (4u << 20)) {
       state = Running;
       fn = std::move(create);
     } else {
@@ -3830,8 +6056,7 @@ Pipeline *resolve_pso(Pipeline *p, bool can_skip) {
 
 uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
   if (!async_pso_mode()) return pso_create_graphics_now(a);
-  // Copies of everything the game may free once the call returns, kept in the dedicated PSO job zone
-  // and deduplicated across queued PSOs sharing identical DXIL shader bytecode.
+
   struct Job {
     d3dmtl_graphics_pso_create args;
     std::shared_ptr<SharedShaderBlob> vs, ps, gs, hs, ds, as, ms;
@@ -3879,7 +6104,7 @@ uint32_t pso_create_graphics(d3dmtl_graphics_pso_create *a) {
     return D3DMTL_E_INVALIDARG;
   }
   a->pso = (d3dmtl_handle)(uintptr_t)P;
-  if (!P->async) memcpy(a->error, job->args.error, sizeof(a->error)); // names, as the synchronous path gives
+  if (!P->async) memcpy(a->error, job->args.error, sizeof(a->error));
   return D3DMTL_OK;
 }
 
@@ -4152,4 +6377,129 @@ void pso_manifest_start_prewarm(id<MTLDevice> mtl, id<MTL4Compiler> plain_compil
   }
 }
 
-} // namespace d3d12mtl::backend
+bool ensure_tbo_compute(Device *d, Pipeline *p) {
+  if (!d || !p || !p->tbo_rebuild || !d->uses_tbo_offset.load(std::memory_order_acquire)) return false;
+  auto r = p->tbo_rebuild;
+  if (!r || !r->is_compute) return false;
+  std::lock_guard<std::mutex> g(r->lock);
+  if (!p->tbo_rebuild) return false;
+  bool rebuilt = false;
+  d3dmtl_compute_pso_create a = {};
+  a.device = r->device;
+  a.rootsig = r->rootsig;
+  a.cs = (uint64_t)(uintptr_t)r->cs.data();
+  a.cs_size = r->cs.size();
+  if (pso_create_compute_now(&a) == D3DMTL_OK && a.pso) {
+    auto *tmp = reinterpret_cast<Pipeline *>((uintptr_t)a.pso);
+    p->compute = tmp->compute;
+    p->threads = tmp->threads;
+    delete tmp;
+    rebuilt = true;
+  }
+  p->tbo_rebuild.reset();
+  return rebuilt;
+}
+
+bool ensure_tbo_graphics(Device *d, Pipeline *p) {
+  if (!d || !p || !p->tbo_rebuild || !d->uses_tbo_offset.load(std::memory_order_acquire)) return false;
+  auto r = p->tbo_rebuild;
+  if (!r || r->is_compute) return false;
+  std::lock_guard<std::mutex> g(r->lock);
+  if (!p->tbo_rebuild) return false;
+  bool rebuilt = false;
+  d3dmtl_graphics_pso_create a = r->gfx;
+  a.pso = 0;
+  a.vs = r->vs.empty() ? 0 : (uint64_t)(uintptr_t)r->vs.data();
+  a.vs_size = r->vs.size();
+  a.ps = r->ps.empty() ? 0 : (uint64_t)(uintptr_t)r->ps.data();
+  a.ps_size = r->ps.size();
+  a.gs = r->gs.empty() ? 0 : (uint64_t)(uintptr_t)r->gs.data();
+  a.gs_size = r->gs.size();
+  a.hs = r->hs.empty() ? 0 : (uint64_t)(uintptr_t)r->hs.data();
+  a.hs_size = r->hs.size();
+  a.ds = r->ds.empty() ? 0 : (uint64_t)(uintptr_t)r->ds.data();
+  a.ds_size = r->ds.size();
+  a.as = r->as_bc.empty() ? 0 : (uint64_t)(uintptr_t)r->as_bc.data();
+  a.as_size = r->as_bc.size();
+  a.ms = r->ms_bc.empty() ? 0 : (uint64_t)(uintptr_t)r->ms_bc.data();
+  a.ms_size = r->ms_bc.size();
+  a.elements = r->elems.empty() ? 0 : (uint64_t)(uintptr_t)r->elems.data();
+  a.num_elements = (uint32_t)r->elems.size();
+  a.so_entries = r->so.empty() ? 0 : (uint64_t)(uintptr_t)r->so.data();
+  a.num_so_entries = (uint32_t)r->so.size();
+  if (pso_create_graphics_now(&a) == D3DMTL_OK && a.pso) {
+    auto *tmp = reinterpret_cast<Pipeline *>((uintptr_t)a.pso);
+    p->pso = tmp->pso;
+    p->fmt_variants.reset();
+    delete tmp;
+    rebuilt = true;
+  }
+  p->tbo_rebuild.reset();
+  return rebuilt;
+}
+
+bool vrs_dxbc_to_dxil(const void *dxbc, size_t size, std::vector<uint8_t> *out, std::string &error) {
+  return dxbc_to_dxil(dxbc, size, out, error);
+}
+
+bool convert_fragment_for_vrs(Device *d, RootSignature *rs, bool also_vpd, const void *code, size_t size,
+                              id<MTLLibrary> __strong *out_lib, NSString *__strong *out_name,
+                              Pipeline::SidecarLayout *out_layout, std::string &error,
+                              uint8_t ps_int_rt, uint32_t eff_sample_mask, uint32_t ps_rt_sc,
+                              const uint8_t *ps_rt_kinds, bool ps_a2c) {
+  RootSignature::SidecarRootSig *sc_rs = get_sidecar_rootsig(rs, also_vpd);
+  if (!sc_rs) { error = "sidecar rootsig failed"; return false; }
+  std::string key;
+  id<MTLLibrary> lib = nil;
+  NSString *name = nil;
+  bool ok = convert(d, sc_rs->rs.get(), code, size, IRShaderStageFragment, &lib, &name, error, nullptr, nullptr, nullptr,
+                    false, false, nullptr, false, nullptr, nullptr, nullptr, ps_int_rt, &key, eff_sample_mask,
+                    ps_rt_sc, nullptr, ps_rt_kinds, ps_a2c);
+  if (ok) {
+    *out_lib = lib;
+    *out_name = name;
+    if (out_layout) *out_layout = sc_rs->layout;
+  }
+  return ok;
+}
+
+bool convert_vertex_for_vp_reach(Device *d, RootSignature *rs, const void *code, size_t size,
+                                 uint32_t topo_class, id<MTLLibrary> __strong *out_lib,
+                                 NSString *__strong *out_name, std::string &error) {
+  const IRInputTopology itop = topo_class == 1u ? IRInputTopologyPoint
+                             : topo_class == 2u ? IRInputTopologyLine
+                             : topo_class == 3u ? IRInputTopologyTriangle
+                                                : IRInputTopologyUndefined;
+  id<MTLLibrary> lib = nil;
+  NSString *name = nil;
+  bool ok = convert(d, rs, code, size, IRShaderStageVertex, &lib, &name, error, nullptr, nullptr, nullptr,
+                    false, false, nullptr, false, nullptr, nullptr, nullptr, 0, nullptr, ~0u, 1,
+                    nullptr, nullptr, false, itop);
+  if (ok) {
+    *out_lib = lib;
+    *out_name = name;
+  }
+  return ok;
+}
+
+id<MTLRenderPipelineState> compile_vrs_rpd(Device *d, MTL4RenderPipelineDescriptor *rpd, std::string &error) {
+  NSError *nserr = nil;
+  MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
+  id<MTLRenderPipelineState> pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+    return [c newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:task_opts error:e];
+  });
+  if (!pso && nserr) error = nserr.localizedDescription.UTF8String;
+  return pso;
+}
+
+id<MTLRenderPipelineState> compile_vrs_mpd(Device *d, MTL4MeshRenderPipelineDescriptor *mpd, std::string &error) {
+  NSError *nserr = nil;
+  MTL4CompilerTaskOptions *task_opts = pso_task_options(d);
+  id<MTLRenderPipelineState> pso = compile_pso(d, &nserr, [&](id<MTL4Compiler> c, NSError **e) {
+    return [c newRenderPipelineStateWithDescriptor:mpd compilerTaskOptions:task_opts error:e];
+  });
+  if (!pso && nserr) error = nserr.localizedDescription.UTF8String;
+  return pso;
+}
+
+}

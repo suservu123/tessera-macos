@@ -1,8 +1,3 @@
-// M4 Phase 2 global DX12 core upgrades verification test:
-//  1. Bindless-safe cross-list TBDR LoadActionDontCare / StoreActionDontCare + BeginRenderPass DISCARD.
-//  2. Fine-grained stage-scoped queue barriers (D3D12MTL_FINE_BARRIERS=1) across Render <-> Compute.
-//  3. Single-pass DXIL IR optimizer (D3D12MTL_DXIL_OPT=1) + MUL-03 constant dividend guard.
-//  4. Multi-dispatch direct ExecuteIndirect (max_count = 8, count_va = 0) & multi-draw ExecuteIndirect (max_count = 16).
 #include "test_common.hpp"
 #include "phase2_opt_cs.h"
 #include "triangle_vs.h"
@@ -36,7 +31,6 @@ int main() {
   ID3D12GraphicsCommandList4 *cl4 = nullptr;
   HR(g.list->QueryInterface(__uuidof(ID3D12GraphicsCommandList4), (void **)&cl4));
 
-  // ---- Test 1 & 2: BeginRenderPass DISCARD + cross-list TBDR DontCare + Render->Compute fine barrier ----
   const UINT W = 64, H = 64;
   ID3D12Resource *rt_keep = make_rt2d(g.dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET);
   ID3D12Resource *rt_disc = make_rt2d(g.dev, W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET);
@@ -49,7 +43,6 @@ int main() {
   g.dev->CreateRenderTargetView(rt_keep, nullptr, rtv_keep);
   g.dev->CreateRenderTargetView(rt_disc, nullptr, rtv_disc);
 
-  // Simple triangle PSO (triangle_ps reads cbuffer Tint : register(b0) -> 4 root constants)
   D3D12_ROOT_PARAMETER grp = {};
   grp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   grp.Constants = {0, 0, 4};
@@ -74,7 +67,6 @@ int main() {
   ID3D12PipelineState *gfx_pso = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&gpso_d, __uuidof(ID3D12PipelineState), (void **)&gfx_pso));
 
-  // Second command list in the same submit for cross-list TBDR DontCare + Render->Compute copy
   ID3D12CommandAllocator *alloc2 = nullptr;
   ID3D12GraphicsCommandList *list2 = nullptr;
   HR(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc2));
@@ -111,7 +103,6 @@ int main() {
   cl4->EndRenderPass();
   HR(g.list->Close());
 
-  // List 2: explicitly discard rt_disc and copy rt_keep -> readback across Render -> Compute boundary
   list2->DiscardResource(rt_disc, nullptr);
   D3D12_RESOURCE_BARRIER b_rt_copy = transition(rt_keep, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
   list2->ResourceBarrier(1, &b_rt_copy);
@@ -132,7 +123,7 @@ int main() {
 
   uint8_t *px = nullptr;
   HR(rt_rb->Map(0, nullptr, (void **)&px));
-  // Corner (0,0) is untouched clear colour ~(64,128,191,255); centre (32,32) is drawn by triangle_ps
+
   const bool corner_ok = abs((int)px[0] - 64) <= 2 && abs((int)px[1] - 128) <= 2 && abs((int)px[2] - 191) <= 2;
   const uint8_t *mid = px + (32 * W + 32) * 4;
   const bool mid_drawn = !(abs((int)mid[0] - 64) <= 2 && abs((int)mid[1] - 128) <= 2 && abs((int)mid[2] - 191) <= 2);
@@ -140,7 +131,6 @@ int main() {
   CHECK(corner_ok && mid_drawn,
         "Test 1+2: BeginRenderPass DISCARD + cross-list TBDR DontCare + fine Render->Compute barrier ok");
 
-  // ---- Test 3 & 4: DXIL IR optimizer + MUL-03 const-div + Multi-Dispatch Direct ExecuteIndirect (max_count = 8) ----
   const UINT N = 256;
   D3D12_DESCRIPTOR_RANGE cranges[3] = {};
   cranges[0] = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
@@ -198,7 +188,6 @@ int main() {
   uav_raw.Buffer = {0, 64, 0, 0, D3D12_BUFFER_UAV_FLAG_RAW};
   g.dev->CreateUnorderedAccessView(cnt_buf, nullptr, &uav_raw, {hc.ptr + 2 * inc});
 
-  // Command signature for multi-dispatch ExecuteIndirect (max_count = 8, count_va = 0)
   D3D12_INDIRECT_ARGUMENT_DESC disp_arg = {};
   disp_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH;
   D3D12_COMMAND_SIGNATURE_DESC disp_csd = {sizeof(D3D12_DISPATCH_ARGUMENTS), 1, &disp_arg, 0};
@@ -210,10 +199,9 @@ int main() {
                                           D3D12_RESOURCE_STATE_GENERIC_READ);
   D3D12_DISPATCH_ARGUMENTS *da = nullptr;
   HR(disp_args->Map(0, nullptr, (void **)&da));
-  for (UINT k = 0; k < kMultiDisp; k++) da[k] = {N / 64, 1, 1}; // 4 groups * 64 threads = 256 threads per dispatch
+  for (UINT k = 0; k < kMultiDisp; k++) da[k] = {N / 64, 1, 1};
   disp_args->Unmap(0, nullptr);
 
-  // Command signature for multi-draw ExecuteIndirect (max_count = 16, exercises hoisted-IMP draw loop)
   D3D12_INDIRECT_ARGUMENT_DESC draw_arg = {};
   draw_arg.Type = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW;
   D3D12_COMMAND_SIGNATURE_DESC draw_csd = {sizeof(D3D12_DRAW_ARGUMENTS), 1, &draw_arg, 0};
@@ -244,7 +232,6 @@ int main() {
   g.list->CopyBufferRegion(out_rb, 0, out_buf, 0, N * 16);
   g.list->CopyBufferRegion(cnt_rb, 0, cnt_buf, 0, 256);
 
-  // Compute -> Render fine-grained barrier + multi-draw indirect (max_count = 16)
   D3D12_RESOURCE_BARRIER b_rt_back = transition(rt_keep, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
   g.list->ResourceBarrier(1, &b_rt_back);
   const float zero_col[4] = {0.0f, 0.0f, 0.0f, 1.0f};

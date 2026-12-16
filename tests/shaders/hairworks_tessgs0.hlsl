@@ -1,5 +1,3 @@
-// Empty-output VS (vertex_output_size_in_bytes == 0) + HS + DS + GS + PS, matching NVIDIA HairWorks:
-// VS outputs 0 bytes; HS/DS read guide endpoints from Buffer<float3> using SV_PrimitiveID.
 cbuffer C : register(b0) { float4 color; float segs; float half_w; float pad0; float pad1; };
 Buffer<float3> guides : register(t0);
 

@@ -31,6 +31,57 @@ size_t dxbc_effective_size(const void *ptr, size_t max_size) {
   return (total >= 32 && (size_t)total <= max_size) ? (size_t)total : max_size;
 }
 
+uint32_t dxbc_cs_thread_count(const void *ptr, size_t size) {
+  const auto *b = static_cast<const uint8_t *>(ptr);
+  if (!b || size < 32 || memcmp(b, "DXBC", 4) != 0) return 0;
+  uint32_t total = 0, count = 0;
+  memcpy(&total, b + 24, 4);
+  memcpy(&count, b + 28, 4);
+  if (total < 32 || (size_t)total > size) return 0;
+  const size_t lim = (size_t)total;
+  if (32 + (size_t)count * 4 > lim) return 0;
+  for (uint32_t i = 0; i < count; i++) {
+    uint32_t off = 0, sz = 0;
+    memcpy(&off, b + 32 + i * 4, 4);
+    if ((size_t)off + 8 > lim) continue;
+    memcpy(&sz, b + off + 4, 4);
+    if ((size_t)off + 8 + sz > lim) continue;
+    if (memcmp(b + off, "SHEX", 4) == 0 || memcmp(b + off, "SHDR", 4) == 0) {
+      const uint32_t nwords = sz / 4;
+      if (nwords < 2) continue;
+      const uint8_t *p = b + off + 8;
+      uint32_t pos = 2;
+      while (pos < nwords) {
+        uint32_t tok = 0;
+        memcpy(&tok, p + pos * 4, 4);
+        const uint32_t op = tok & 0x7ffu;
+        const uint32_t len = (tok >> 24) & 0x7fu;
+        if (len == 0 || pos + len > nwords) break;
+        if (op == 0x9bu && len >= 4) {
+          uint32_t x = 1, y = 1, z = 1;
+          memcpy(&x, p + (pos + 1) * 4, 4);
+          memcpy(&y, p + (pos + 2) * 4, 4);
+          memcpy(&z, p + (pos + 3) * 4, 4);
+          return x * y * z;
+        }
+        pos += len;
+      }
+    } else if (memcmp(b + off, "PSV0", 4) == 0 && sz >= 52) {
+      const uint8_t *p = b + off + 8;
+      uint32_t info_sz = 0;
+      memcpy(&info_sz, p, 4);
+      if (info_sz >= 48 && (uint64_t)4 + info_sz <= sz) {
+        uint32_t x = 0, y = 0, z = 0;
+        memcpy(&x, p + 4 + 36, 4);
+        memcpy(&y, p + 4 + 40, 4);
+        memcpy(&z, p + 4 + 44, 4);
+        if (x && y && z) return x * y * z;
+      }
+    }
+  }
+  return 0;
+}
+
 const uint8_t *find_rts0(const uint8_t *blob, size_t max_size, size_t *chunk_size) {
   if (!blob || max_size < 32 || memcmp(blob, "DXBC", 4)) return nullptr;
   uint32_t total = 0, count = 0;
@@ -90,7 +141,7 @@ bool all_hash_byte(const uint8_t *h, uint8_t v) {
   return true;
 }
 
-} // namespace
+}
 
 std::array<uint8_t, 16> compute_dxbc_retail_hash(const uint8_t *container, size_t size) {
   uint32_t state[4] = {0x67452301, 0xefcdab89, 0x98badcfe, 0x10325476};
@@ -126,7 +177,7 @@ bool validate_dxbc_container(const void *ptr, size_t max_size, bool allow_previe
   memcpy(&parts, b + 28, 4);
   if ((size_t)total != max_size) return false;
   const size_t size = (size_t)total;
-  if (parts == 0 || parts > 256 || 32 + (size_t)parts * 4 > size) return false;
+  if (parts > 256 || 32 + (size_t)parts * 4 > size) return false;
   static const bool skip_hash = getenv_any("D3D12MTL_NO_HASH_CHECK") != nullptr;
   if (!skip_hash) {
     const uint8_t *h = b + 4;
@@ -191,6 +242,23 @@ bool validate_shader_container(const D3D12_SHADER_BYTECODE &bc, bool required, b
         k += n;
       }
       has_code = true;
+    } else if (!memcmp(tag, "SFI0", 4)) {
+      if (psz >= 8) {
+        uint64_t sfi0 = 0;
+        memcpy(&sfi0, d, 8);
+        static const bool fp64_emu = getenv_any("D3D12MTL_FP64_EMU") && getenv_any("D3D12MTL_FP64_EMU")[0] == '1';
+        if ((sfi0 & 0x1ull) && !fp64_emu) return false;
+      }
+    } else if (!memcmp(tag, "PSV0", 4)) {
+      if (psz >= 28) {
+        uint32_t info_sz = 0, wmin = 0, wmax = 0;
+        memcpy(&info_sz, d, 4);
+        if (info_sz >= 24 && (uint64_t)4 + info_sz <= psz) {
+          memcpy(&wmin, d + 4 + 16, 4);
+          memcpy(&wmax, d + 4 + 20, 4);
+          if ((wmin != 0 && wmin > 32u) || (wmax != 0 && wmax != 0xffffffffu && wmax < 32u)) return false;
+        }
+      }
     } else if (!memcmp(tag, "ISG1", 4) || !memcmp(tag, "OSG1", 4) || !memcmp(tag, "PSG1", 4) ||
                !memcmp(tag, "ISGN", 4) || !memcmp(tag, "OSGN", 4) || !memcmp(tag, "PCSG", 4)) {
       if (psz < 8) return false;
@@ -198,11 +266,47 @@ bool validate_shader_container(const D3D12_SHADER_BYTECODE &bc, bool required, b
       memcpy(&cnt, d, 4);
       memcpy(&hdr, d + 4, 4);
       const size_t elem_sz = (!memcmp(tag, "ISG1", 4) || !memcmp(tag, "OSG1", 4) || !memcmp(tag, "PSG1", 4)) ? 32u : 24u;
-      if (hdr < 8 || (uint64_t)hdr + (uint64_t)cnt * elem_sz > psz) return false;
+      if (hdr < 8 || cnt > 64u || (uint64_t)hdr + (uint64_t)cnt * elem_sz > psz) return false;
+      const uint64_t str_start = (uint64_t)hdr + (uint64_t)cnt * elem_sz;
       for (uint32_t k = 0; k < cnt; k++) {
-        uint32_t name_off = 0;
-        memcpy(&name_off, d + hdr + k * elem_sz + (elem_sz == 32u ? 8u : 0u), 4);
-        if (name_off >= psz || !memchr(d + name_off, 0, psz - name_off)) return false;
+        const uint8_t *el = d + hdr + k * elem_sz;
+        uint32_t stream = 0, name_off = 0, sys_val = 0, comp_type = 0, reg = 0, min_prec = 0;
+        uint8_t mask = 0, rw_mask = 0, pad0 = 0, pad1 = 0;
+        if (elem_sz == 32u) {
+          memcpy(&stream, el + 0, 4);
+          memcpy(&name_off, el + 4, 4);
+          memcpy(&sys_val, el + 12, 4);
+          memcpy(&comp_type, el + 16, 4);
+          memcpy(&reg, el + 20, 4);
+          mask = el[24];
+          rw_mask = el[25];
+          pad0 = el[26];
+          pad1 = el[27];
+          memcpy(&min_prec, el + 28, 4);
+          if (stream > 3u || min_prec > 5u) return false;
+        } else {
+          memcpy(&name_off, el + 0, 4);
+          memcpy(&sys_val, el + 8, 4);
+          memcpy(&comp_type, el + 12, 4);
+          memcpy(&reg, el + 16, 4);
+          mask = el[20];
+          rw_mask = el[21];
+          pad0 = el[22];
+          pad1 = el[23];
+        }
+        if (name_off < str_start || name_off >= psz) return false;
+        const void *nul = memchr(d + name_off, 0, psz - name_off);
+        if (!nul) return false;
+        const size_t nlen = (size_t)((const uint8_t *)nul - (d + name_off));
+        if (nlen == 0 || nlen > 128u) return false;
+        for (size_t ci = 0; ci < nlen; ci++) {
+          uint8_t ch = d[name_off + ci];
+          if (ch < 0x20 || ch > 0x7e) return false;
+        }
+        const bool sv_ok = (sys_val <= 25u) || (sys_val >= 64u && sys_val <= 70u);
+        if (!sv_ok || comp_type < 1u || comp_type > 3u) return false;
+        if (reg >= 32u && reg != 0xffffffffu) return false;
+        if ((mask & ~0xfu) != 0 || (rw_mask & ~0xfu) != 0 || pad0 != 0 || pad1 != 0) return false;
       }
     }
   }
@@ -284,4 +388,80 @@ bool same_parsed_rs(const ParsedRootSignature &a, const ParsedRootSignature &b) 
   return true;
 }
 
-} // namespace d3d12mtl
+uint8_t ps_declared_rt_mask(const D3D12_SHADER_BYTECODE &bc) {
+  if (!bc.pShaderBytecode || bc.BytecodeLength < 32) return 0;
+  const auto *b = static_cast<const uint8_t *>(bc.pShaderBytecode);
+  const size_t n = bc.BytecodeLength;
+  if (memcmp(b, "DXBC", 4) != 0) return 0;
+  uint32_t count = 0;
+  memcpy(&count, b + 28, 4);
+  for (uint32_t i = 0; i < count && 32 + (size_t)i * 4 + 4 <= n; i++) {
+    uint32_t off = 0;
+    memcpy(&off, b + 32 + i * 4, 4);
+    if ((size_t)off + 8 > n) continue;
+    const bool is_osg1 = memcmp(b + off, "OSG1", 4) == 0;
+    const bool is_osgn = memcmp(b + off, "OSGN", 4) == 0;
+    if (!is_osg1 && !is_osgn) continue;
+    uint32_t csz = 0;
+    memcpy(&csz, b + off + 4, 4);
+    if ((size_t)off + 8 + csz > n || csz < 8) continue;
+    const uint8_t *p = b + off + 8;
+    uint32_t ne = 0;
+    memcpy(&ne, p, 4);
+    const size_t stride = is_osg1 ? 32 : 24;
+    uint8_t mask = 0;
+    for (uint32_t e = 0; e < ne && 8 + (size_t)(e + 1) * stride <= csz; e++) {
+      const uint8_t *el = p + 8 + (size_t)e * stride;
+      uint32_t noff = 0, sidx = 0, sysval = 0, rw = 0;
+      if (is_osg1) {
+        memcpy(&noff, el + 4, 4);
+        memcpy(&sidx, el + 8, 4);
+        memcpy(&sysval, el + 12, 4);
+        memcpy(&rw, el + 24, 4);
+      } else {
+        memcpy(&noff, el + 0, 4);
+        memcpy(&sidx, el + 4, 4);
+        memcpy(&sysval, el + 8, 4);
+        memcpy(&rw, el + 20, 4);
+      }
+      if ((rw & 0xfu) == 0 || sidx >= 8 || noff >= csz) continue;
+      const char *nm = reinterpret_cast<const char *>(p + noff);
+      size_t ml = strnlen(nm, csz - noff);
+      if ((sysval == 0 && ml == 9 && !strncasecmp(nm, "SV_Target", 9)) ||
+          (ml == 9 && !strncasecmp(nm, "SV_Target", 9)))
+        mask |= (uint8_t)(1u << sidx);
+    }
+    return mask;
+  }
+  return 0;
+}
+
+int shader_bytecode_stage(const D3D12_SHADER_BYTECODE &bc) {
+  if (!bc.pShaderBytecode || bc.BytecodeLength < 32) return -1;
+  const auto *b = static_cast<const uint8_t *>(bc.pShaderBytecode);
+  const size_t n = bc.BytecodeLength;
+  if (memcmp(b, "DXBC", 4) != 0) return -1;
+  uint32_t count = 0;
+  memcpy(&count, b + 28, 4);
+  for (uint32_t i = 0; i < count && 32 + (size_t)i * 4 + 4 <= n; i++) {
+    uint32_t off = 0;
+    memcpy(&off, b + 32 + i * 4, 4);
+    if ((size_t)off + 8 > n) continue;
+    uint32_t csz = 0;
+    memcpy(&csz, b + off + 4, 4);
+    if ((size_t)off + 8 + csz > n) continue;
+    if ((memcmp(b + off, "DXIL", 4) == 0 || memcmp(b + off, "ILDB", 4) == 0) && csz >= 4) {
+      uint32_t ver = 0;
+      memcpy(&ver, b + off + 8, 4);
+      return (int)(ver >> 16);
+    }
+    if ((memcmp(b + off, "SHEX", 4) == 0 || memcmp(b + off, "SHDR", 4) == 0) && csz >= 4) {
+      uint32_t ver = 0;
+      memcpy(&ver, b + off + 8, 4);
+      return (int)(ver >> 16);
+    }
+  }
+  return -1;
+}
+
+}

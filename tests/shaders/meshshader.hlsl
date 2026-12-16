@@ -1,6 +1,3 @@
-// M4 D3D12 mesh and amplification shaders. Every mesh threadgroup draws a one-pixel quad at column `col` of row
-// `row` (a root constant) holding (row + 1) * 1000 + col: the target shows which groups ran, with which IDs and
-// payload, and nothing else.
 #define W 64.0
 #define H 4.0
 cbuffer C : register(b0) { uint row; };
@@ -16,14 +13,12 @@ float4 ndc(float x, float y) { return float4(x / W * 2 - 1, 1 - y / H * 2, 0, 1)
   for (uint k = 0; k < 4; k++) v[k].value = val;                                                   \
   tri[0] = uint3(0, 1, 2); tri[1] = uint3(1, 3, 2);
 
-// No amplification shader: the DispatchMesh grid is the mesh grid (3D grids flattened x + 4y + 8z).
 [numthreads(1, 1, 1)] [outputtopology("triangle")]
 void ms_main(uint3 g : SV_GroupID, out vertices V v[4], out indices uint3 tri[2]) {
   uint col = g.x + g.y * 4 + g.z * 8;
   EMIT(col, (row + 1) * 1000 + col)
 }
 
-// Amplification: each group of 4 threads builds a payload together and launches 4 mesh groups.
 groupshared Payload P;
 [numthreads(4, 1, 1)]
 void as_main(uint3 g : SV_GroupID, uint t : SV_GroupIndex) {

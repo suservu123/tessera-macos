@@ -1,5 +1,3 @@
-//! The Rust port of `cache_gc.py` (`scan_files` and `format_mb`).
-
 #![forbid(unsafe_code)]
 
 use serde_json::{Value, json};
@@ -35,9 +33,6 @@ fn stat_max_timestamp_and_size(meta: &std::fs::Metadata) -> (f64, u64) {
     (ts, meta.len())
 }
 
-/// Normalize a path the same way Python `pathlib.PosixPath` normalizes components (collapsing
-/// repeated slashes, stripping `.` segments except on `"."` itself, and joining onto `"."` without
-/// a leading `"./"`).
 fn normalize_py_path(root: &Path) -> PathBuf {
     #[cfg(unix)]
     {
@@ -47,8 +42,7 @@ fn normalize_py_path(root: &Path) -> PathBuf {
             return PathBuf::from(".");
         }
         let abs = raw.first() == Some(&b'/');
-        // POSIX & Python pathlib.PosixPath preserve exactly two leading slashes (`//a`),
-        // whereas 1 or 3+ leading slashes collapse to a single `/`.
+
         let double_slash = raw.starts_with(b"//") && raw.get(2) != Some(&b'/');
         let mut parts: Vec<&[u8]> = Vec::new();
         for seg in raw.split(|&b| b == b'/') {
@@ -153,7 +147,6 @@ fn walk_dir_like_python(dir: &Path, items: &mut Vec<Value>) {
     }
 }
 
-/// Port of `scan_files` (`cache_gc.py:38`).
 pub fn scan_files(root: PathBuf) -> Result<Vec<Value>, String> {
     let norm = normalize_py_path(&root);
     let mut items = Vec::new();
@@ -167,8 +160,6 @@ pub fn scan_files(root: PathBuf) -> Result<Vec<Value>, String> {
     Ok(items)
 }
 
-/// Format an IEEE-754 `f64` produced by `nbytes / 1_048_576` with Python's exact `:.1f`
-/// round-half-to-even rule (preserving `"-0.0"` on negative sub-0.05 MB values).
 fn format_one_decimal_ties_to_even(val: f64) -> String {
     let negative = val.is_sign_negative();
     let bits = val.to_bits();
@@ -186,7 +177,7 @@ fn format_one_decimal_ties_to_even(val: f64) -> String {
     } else {
         (mant_bits | (1u64 << 52), exp_bits - 1075)
     };
-    // Exact value = sig * 2^exp2. Multiply by 10 to round tenths to nearest integer (ties to even).
+
     let num10 = u128::from(sig) * 10;
     let tenths = if exp2 >= 0 {
         num10 << (exp2 as u32)
@@ -209,7 +200,6 @@ fn format_one_decimal_ties_to_even(val: f64) -> String {
     format!("{sign}{}.{}", tenths / 10, tenths % 10)
 }
 
-/// Port of `format_mb` (`cache_gc.py:55`).
 pub fn format_mb(nbytes: i64) -> Result<String, String> {
     #[expect(
         clippy::cast_precision_loss,
@@ -227,8 +217,8 @@ mod tests {
     fn format_mb_matches_python_ties_to_even_and_neg_zero() {
         assert_eq!(format_mb(0), Ok("0.0 MB".to_string()));
         assert_eq!(format_mb(-1), Ok("-0.0 MB".to_string()));
-        assert_eq!(format_mb(262_144), Ok("0.2 MB".to_string())); // 0.25 -> 0.2 (even)
-        assert_eq!(format_mb(786_432), Ok("0.8 MB".to_string())); // 0.75 -> 0.8 (even)
+        assert_eq!(format_mb(262_144), Ok("0.2 MB".to_string()));
+        assert_eq!(format_mb(786_432), Ok("0.8 MB".to_string()));
         assert_eq!(format_mb(1_572_864), Ok("1.5 MB".to_string()));
         assert_eq!(format_mb(i64::MAX), Ok("8796093022208.0 MB".to_string()));
         assert_eq!(format_mb(i64::MIN), Ok("-8796093022208.0 MB".to_string()));

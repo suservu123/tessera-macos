@@ -1,6 +1,3 @@
-// M4 geometry shader over a point list, sized like Elden Ring's embers (VS 7 outputs, GS 12 outputs and
-// maxvertexcount 8): no vertex buffer, point i lands on pixel (i % 64, i / 64) of a 64x64 target and the
-// geometry shader expands it into a one-pixel quad.
 struct VSOut { float4 pos : SV_Position; float4 t0 : TEXCOORD0; float4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2;
                float4 t3 : TEXCOORD3; float4 t4 : TEXCOORD4; float4 t5 : TEXCOORD5; };
 struct GSOut { float4 pos : SV_Position; float4 t0 : TEXCOORD0; uint4 t1 : TEXCOORD1; float4 t2 : TEXCOORD2;

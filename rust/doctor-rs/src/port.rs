@@ -1,5 +1,3 @@
-//! The Rust port of `doctor.py` (`dir_size_bytes`).
-
 #![forbid(unsafe_code)]
 
 use std::path::{Path, PathBuf};
@@ -35,7 +33,6 @@ fn walk_sum_bytes(dir: &Path, total: &mut i64) {
     }
 }
 
-/// Port of `dir_size_bytes` (`doctor.py:22`).
 pub fn dir_size_bytes(path: PathBuf) -> Result<i64, String> {
     let target = if path.as_os_str().is_empty() {
         PathBuf::from(".")

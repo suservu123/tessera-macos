@@ -1,5 +1,3 @@
-// M3 null descriptors: reads through descriptors created with a null resource must return zeros
-// (D3D12 rules) and must not fault the GPU.
 Texture2D<float4> t0 : register(t0);
 Buffer<float4> b1 : register(t1);
 ByteAddressBuffer r2 : register(t2);
@@ -21,7 +19,7 @@ void cs_main() {
   o[5] = s5[2];
   o[6] = asuint(u0[uint2(1, 1)].x);
   o[7] = u1[3];
-  u0[uint2(1, 1)] = float4(1, 1, 1, 1); // writes to null UAVs are dropped
+  u0[uint2(1, 1)] = float4(1, 1, 1, 1);
   u1[3] = 7;
   o[8] = 0x1234;
 }

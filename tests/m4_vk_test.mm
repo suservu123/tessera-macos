@@ -1,12 +1,3 @@
-// End-to-end live GPU test suite for VK_LAYER_TESSERA_metal4 on Protium's KosmicKrisp (Metal 4).
-// Verifies:
-//   1. Layer discovery + Apple Silicon GPU Name Override (GetPhysicalDeviceProperties & Properties2)
-//   2. Apple Silicon P-Core QoS Steering
-//   3. Persistent Disk VkPipelineCache across device teardown & recreation
-//   4. Zero-copy Metal 4 Post-Chain: FXAA + MTL4FXSpatialScaler (640x480 -> 1280x960) + DXM-SR
-//   5. HDR10 PQ (VK_COLOR_SPACE_HDR10_ST2084_EXT) -> Extended Linear EDR (RGBA16Float)
-//   6. Present Watchdog Stall Recovery + Optional ANR FG-V.B20 2x Frame Generation
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #import <Cocoa/Cocoa.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -256,7 +247,6 @@ int main() {
     vk.EnumerateInstanceLayerProperties = (PFN_vkEnumerateInstanceLayerProperties)vk.gipa(nullptr, "vkEnumerateInstanceLayerProperties");
     vk.CreateInstance = (PFN_vkCreateInstance)vk.gipa(nullptr, "vkCreateInstance");
 
-    // ---- Test 1: Layer discovery + GPU Name Override ----
     uint32_t n_layers = 0;
     vk.EnumerateInstanceLayerProperties(&n_layers, nullptr);
     std::vector<VkLayerProperties> layers(n_layers);
@@ -309,7 +299,6 @@ int main() {
           "Test 1d: GPU name override applied to Properties1 & Properties2 (\"%s\", vendor=0x%04x)",
           p1.deviceName, p1.vendorID);
 
-    // ---- Test 2: Apple Silicon P-Core QoS Steering ----
     CHECK(qos_class_self() == QOS_CLASS_USER_INTERACTIVE,
           "Test 2: P-core QoS steering promoted init thread to USER_INTERACTIVE (qos=0x%x)", (unsigned)qos_class_self());
 
@@ -331,7 +320,6 @@ int main() {
       return dr == VK_SUCCESS ? dev : nullptr;
     };
 
-    // ---- Test 3: Persistent Disk VkPipelineCache ----
     {
       VkDevice d1 = make_device();
       DevApi da = load_dev_api(vk, d1);
@@ -357,7 +345,6 @@ int main() {
       CHECK(pr == VK_SUCCESS && saved_bytes > 0,
             "Test 3a: persistent disk VkPipelineCache saved %zu bytes (app passed VK_NULL_HANDLE)", saved_bytes);
 
-      // Reload cache cleanly on a second device!
       VkDevice d2 = make_device();
       DevApi da2 = load_dev_api(vk, d2);
       da2.CreateShaderModule(d2, &smci, nullptr, &sm);
@@ -372,7 +359,6 @@ int main() {
       CHECK(pr2 == VK_SUCCESS, "Test 3b: persistent disk VkPipelineCache reloaded cleanly on 2nd device");
     }
 
-    // Create headless-friendly NSWindow + CAMetalLayer (1280x960 points @ scale 1.0)
     NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(60, 60, 1280, 960)
                                                 styleMask:NSWindowStyleMaskTitled
                                                   backing:NSBackingStoreBuffered
@@ -398,7 +384,6 @@ int main() {
     VkQueue queue = nullptr;
     da.GetDeviceQueue(dev, qf, 0, &queue);
 
-    // ---- Test 4: Zero-Copy Metal 4 Post-Chain — FXAA + MetalFX 4 Spatial (640x480 -> 1280x960) + DXM-SR ----
     {
       setenv("TESSERA_VK_POST", "1", 1);
       setenv("TESSERA_VK_UPSCALE", "1", 1);
@@ -433,7 +418,6 @@ int main() {
             (unsigned long long)st.upscaled_frames, (unsigned long long)st.aa_frames, pr, pg, pb);
     }
 
-    // ---- Test 5: HDR10 PQ (VK_COLOR_SPACE_HDR10_ST2084_EXT) -> Extended Linear EDR ----
     {
       setenv("TESSERA_VK_UPSCALE", "0", 1);
       setenv("TESSERA_VK_AA", "0", 1);
@@ -448,7 +432,7 @@ int main() {
           VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR, VK_PRESENT_MODE_FIFO_KHR, VK_TRUE, nullptr};
       VkSwapchainKHR sc = nullptr;
       VkResult sr = da.CreateSwapchainKHR(dev, &swci, nullptr, &sc);
-      const float pq_203nits[4] = {0.58f, 0.58f, 0.58f, 1.0f}; // ST.2084 ~203 nits -> ~1.0 linear
+      const float pq_203nits[4] = {0.58f, 0.58f, 0.58f, 1.0f};
       if (sr == VK_SUCCESS) {
         run_present_frames(da, dev, queue, qf, sc, 3, pq_203nits, false);
       }
@@ -463,7 +447,6 @@ int main() {
             st.last_probe_linear[0], st.last_probe_linear[1], st.last_probe_linear[2]);
     }
 
-    // ---- Test 6a: Present Watchdog Stall Recovery ----
     {
       setenv("TESSERA_VK_HDR", "0", 1);
       setenv("TESSERA_VK_UPSCALE", "0", 1);
@@ -494,7 +477,6 @@ int main() {
             (unsigned long long)st.watchdog_recoveries, (unsigned long long)st.presented_frames, pr, pg, pb);
     }
 
-    // ---- Test 6b: Built-in DXM-FG Next v3.2 2x Neural Frame Generation (zero external runtime) ----
     {
       setenv("TESSERA_VK_TEST_STALL_MS", "0", 1);
       setenv("TESSERA_VK_FG", "1", 1);
@@ -521,7 +503,6 @@ int main() {
             (unsigned long long)st.fg_generated_frames, (unsigned long long)st.presented_frames);
     }
 
-    // ---- Test 6c: Optional Legacy ANR FG-V.B20 2x Fallback ----
     {
       std::string anr_manifest = std::string(getenv("HOME")) + "/projects/protium-release/anr_runtime_v20/manifest.json";
       if (access(anr_manifest.c_str(), R_OK) == 0) {

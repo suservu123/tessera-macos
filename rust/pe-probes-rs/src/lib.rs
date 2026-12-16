@@ -1,8 +1,5 @@
-//! Python bindings for `steam-tool/pe_probes.py`: generated from the signatures in `port.rs` by rust-anything.
-//! Regenerate with `rust-anything refresh` after changing them.
-
 #![allow(clippy::too_many_arguments)]
-// Without the module (a front door links the crate as a plain library) nothing calls these.
+
 #![cfg_attr(not(feature = "python-module"), allow(dead_code, unused_imports))]
 
 use pyo3::prelude::*;
@@ -10,8 +7,6 @@ use pyo3::prelude::*;
 pub mod js;
 pub mod port;
 
-/// mimalloc: faster than the system allocator per call, and batches on all cores do not
-/// serialize on it.
 #[cfg(feature = "global-allocator")]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
@@ -114,9 +109,7 @@ fn error(message: String) -> PyErr {
     }
     use pyo3::exceptions as e;
     const ORIGINAL_PACKAGES: &[&str] = &["pe_probes"];
-    /// The subclass that prints the message, made once per original class and kept, so every raise
-    /// of the class gives the same type. It pickles through `_unpickled_error`, since pickle looks the
-    /// name up and finds the original.
+
     fn printing<'py>(
         py: Python<'py>,
         class: &Bound<'py, pyo3::types::PyType>,
@@ -176,10 +169,7 @@ def make(rebuild):
             .unwrap_or(built);
         kept.cast_into().ok()
     }
-    /// The class made without running its `__init__`, for a constructor that takes other arguments
-    /// than the message (or none): `__new__` keeps the message as the exception's `args`. A class
-    /// whose own `__str__` reads what its `__init__` would have set is raised through a subclass of
-    /// the same name and module that prints the message, so `except` on the class still catches it.
+
     fn without_init<'py>(
         py: Python<'py>,
         class: &Bound<'py, pyo3::types::PyType>,
@@ -197,12 +187,11 @@ def make(rebuild):
             printing(py, class, &base_str)?
         };
         let value = target.call_method1("__new__", (&target, text)).ok()?;
-        // A `__new__` of the class's own may hand back another object: leave that one alone.
+
         if !value.is_instance(class).ok()? {
             return None;
         }
-        // It may also drop its arguments: the message goes in `args` either way, through
-        // `BaseException.args` itself, since the class may override `__setattr__`.
+
         builtins
             .getattr("BaseException")
             .ok()?
@@ -212,12 +201,10 @@ def make(rebuild):
             .ok()?;
         Some(value)
     }
-    /// `Err("Kind: text")` for a `Kind` the match below does not know: a built-in exception's name or
-    /// `package.module.Class`, called with the text, or made without its `__init__` when that takes
-    /// other arguments. None when it names no `Exception` subclass or no instance can be made.
+
     fn named_error(kind: &str, text: &str) -> Option<PyErr> {
         Python::attach(|py| {
-            // Each dotted part must be a Python identifier, by Python's own rules (`str.isidentifier`).
+
             let identifier = |part: &str| {
                 pyo3::types::PyString::new(py, part)
                     .call_method0("isidentifier")
@@ -319,11 +306,8 @@ class KeyText(str):
     }
 }
 
-/// The native module, kept so `error()` can name `_unpickled_error` for pickle.
 static NATIVE: pyo3::sync::PyOnceLock<Py<PyModule>> = pyo3::sync::PyOnceLock::new();
 
-/// What unpickling (or copying) an error of an original class calls: the error `error()` raises
-/// for `kind: text`.
 #[pyfunction]
 #[pyo3(name = "_unpickled_error")]
 fn unpickled_error(py: Python<'_>, kind: &str, text: &str) -> Py<PyAny> {
@@ -340,7 +324,6 @@ fn has_dualsense_bytes_inner(data: Bound<'_, PyAny>) -> Result<bool, String> {
     Ok(out)
 }
 
-/// `has_dualsense_bytes`.
 #[pyfunction]
 #[pyo3(name = "has_dualsense_bytes", signature = (data))]
 fn has_dualsense_bytes_py(data: Bound<'_, PyAny>) -> PyResult<bool> {
@@ -353,7 +336,6 @@ fn pe_uses_mscoree_inner(data: Bound<'_, PyAny>) -> Result<bool, String> {
     Ok(out)
 }
 
-/// `pe_uses_mscoree`.
 #[pyfunction]
 #[pyo3(name = "pe_uses_mscoree", signature = (data))]
 fn pe_uses_mscoree_py(data: Bound<'_, PyAny>) -> PyResult<bool> {
@@ -366,7 +348,6 @@ fn pe_malloc_compact_mb_inner(data: Bound<'_, PyAny>) -> Result<String, String> 
     Ok(out)
 }
 
-/// `pe_malloc_compact_mb`.
 #[pyfunction]
 #[pyo3(name = "pe_malloc_compact_mb", signature = (data))]
 fn pe_malloc_compact_mb_py(data: Bound<'_, PyAny>) -> PyResult<String> {
@@ -379,7 +360,6 @@ fn pe_is_32bit_inner(data: Bound<'_, PyAny>) -> Result<bool, String> {
     Ok(out)
 }
 
-/// `pe_is_32bit`.
 #[pyfunction]
 #[pyo3(name = "pe_is_32bit", signature = (data))]
 fn pe_is_32bit_py(data: Bound<'_, PyAny>) -> PyResult<bool> {
@@ -392,7 +372,6 @@ fn ags_version_str_inner(data: Bound<'_, PyAny>) -> Result<String, String> {
     Ok(out)
 }
 
-/// `ags_version_str`.
 #[pyfunction]
 #[pyo3(name = "ags_version_str", signature = (data))]
 fn ags_version_str_py(data: Bound<'_, PyAny>) -> PyResult<String> {
@@ -404,7 +383,6 @@ fn vi_fonts_reg_bytes_inner() -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// `vi_fonts_reg_bytes`.
 #[pyfunction]
 #[pyo3(name = "vi_fonts_reg_bytes", signature = ())]
 fn vi_fonts_reg_bytes_py(py: Python<'_>) -> PyResult<Py<PyAny>> {

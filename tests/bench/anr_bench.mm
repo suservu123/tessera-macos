@@ -1,7 +1,3 @@
-// ANR FG runtime benchmark (needs the external runtime: FSR4_ANR_RUNTIME or ~/projects/protium-release/anr_runtime_v20).
-// Synthetic 1728x1117 SRGB8 frames (a textured pattern moving 3 px a frame, flat depth, matching motion), the runtime
-// as framegen.mm drives it (one encode_frame per real frame: pair + 1 or 2 phases), timed on the GPU.
-//   build/anr_bench [phases=2] [frames=60] [out.ppm]   -> ms per real frame (pair + phases), per-stage profile
 #include "../../src/backend/anr_runtime.hpp"
 #import <Metal/Metal.h>
 #include <algorithm>
@@ -49,7 +45,7 @@ int main(int argc, char **argv) {
     std::vector<float> dp(W * H, 0.5f);
     [depth replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:dp.data() bytesPerRow:W * 4];
     std::vector<uint16_t> mv(W * H * 2);
-    const uint16_t m3 = 0xC200; // -3.0 half: previous position is 3 px to the left
+    const uint16_t m3 = 0xC200;
     for (size_t i = 0; i < mv.size(); i += 2) { mv[i] = m3; mv[i + 1] = 0; }
     [motion replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:mv.data() bytesPerRow:W * 4];
     std::vector<uint8_t> px(W * H * 4);
@@ -77,8 +73,7 @@ int main(int argc, char **argv) {
       double ph[2] = {phases == 1 ? 0.5 : 1.0 / 3.0, 2.0 / 3.0};
       id<MTLTexture> outs[2] = {out[0], out[1]};
       std::string e;
-      // ANR_REPEAT=N (timed frames): the frame encoded N times in one command buffer, the time divided by N,
-      // so the GPU stays busy and its clock up (single frames leave it idle between them, at lower clocks)
+
       static const unsigned rep = getenv("ANR_REPEAT") ? std::max(1, atoi(getenv("ANR_REPEAT"))) : 1;
       const unsigned reps = timed ? rep : 1;
       bool ok = f == 0 ? (rt.reset_history(cb, true, e) && rt.encode_frame(cb, color[f & 1], depth, motion, frame, 204, nullptr, nullptr, 0, e))
@@ -98,8 +93,8 @@ int main(int argc, char **argv) {
       rt.swap_history();
       return (ge - gs) * 1000.0 / reps;
     };
-    for (unsigned f = 0; f < 5; f++) run(f, false); // warm-up (pipelines, history)
-    // ANR_PROFILE=N: GPU time of every stage (timestamps around each dispatch), N frames, summed by kernel
+    for (unsigned f = 0; f < 5; f++) run(f, false);
+
     if (const char *pe = getenv("ANR_PROFILE")) {
       const unsigned n = std::max(1, atoi(pe));
       MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new];
@@ -156,8 +151,7 @@ int main(int argc, char **argv) {
     std::sort(t.begin(), t.end());
     printf("ANR %ux, %ux%u: GPU per real frame median %.2f ms, p10 %.2f, p90 %.2f (%u frames)\n", phases + 1, W, H,
            t[t.size() / 2], t[t.size() / 10], t[t.size() * 9 / 10], frames);
-    // ANR_AB_DUMP=<dir> (with ANR_DUMP_BUFFERS=1: shared, unaliased buffers): every runtime buffer and the output after the
-    // timed frames, for tools/anr/ab.py (original runtime vs one patched by patch_runtime.py, same synthetic frames).
+
     if (const char *ab = getenv("ANR_AB_DUMP")) {
       for (unsigned i = 0; id<MTLBuffer> b = rt.diagnostic_buffer(i); i++) {
         char fn[512]; snprintf(fn, sizeof fn, "%s/buf%03u.bin", ab, i);

@@ -1,8 +1,3 @@
-// M4 render passes continuing across command lists of one ExecuteCommandLists (D3D12MTL_LIST_MERGE):
-// four lists draw into the same render target with different viewports, scissors and pipelines and
-// no barriers between them (only the first clears, only the last copies). The middle third is drawn
-// green by list 1 and white by list 3, so the order across lists shows; list 2 blends additively.
-// Lists 1-3 start with a WriteBufferImmediate marker (Cyberpunk 2077), which must not stop the pass going on.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -131,8 +126,6 @@ int main() {
   for (int l = 0; l < LISTS; l++) { lists[l]->Release(); allocs[l]->Release(); }
   rb->Release(); rtvs->Release(); rt->Release(); add->Release(); opaque->Release();
 
-  // Subtest 2: multi-RT + multi-plane Depth32Float_Stencil8 (subresource 0 = depth, 1 = stencil)
-  // across separate ExecuteCommandLists(1, ...) submits with symmetric COMMON <-> RT/DEPTH_WRITE barriers.
   {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd2 = {};
     pd2.pRootSignature = root;

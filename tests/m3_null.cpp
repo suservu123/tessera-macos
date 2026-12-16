@@ -1,6 +1,3 @@
-// M3 null descriptors: SRVs/UAVs created with a null resource (D3D12: reads return 0, writes are
-// dropped) read by a compute shader, once per command list over several rounds; the GPU must not
-// fault or time out (Expedition 33's FSR pass timed out on its first frame).
 #include "test_common.hpp"
 #include "nullread_cs.h"
 #include "oob_cs.h"
@@ -43,7 +40,7 @@ int main() {
       v.Buffer.StructureByteStride = stride;
       v.Buffer.Flags = raw ? D3D12_BUFFER_SRV_FLAG_RAW : D3D12_BUFFER_SRV_FLAG_NONE;
     } else {
-      v.Texture2D.MipLevels = 1; // same offset in every texture union member
+      v.Texture2D.MipLevels = 1;
     }
     g.dev->CreateShaderResourceView(nullptr, &v, h);
     h.ptr += inc;
@@ -94,7 +91,6 @@ int main() {
   CHECK(bad == 0, "null descriptors read 0: t2d %x buf %x raw %x cube %x 3d %x struct %x uav2d %x uavbuf %x, ran %x",
         last[0], last[1], last[2], last[3], last[4], last[5], last[6], last[7], last[8]);
 
-  // ---- 2. robust buffer access ----
   {
     D3D12_DESCRIPTOR_RANGE r2[2] = {{D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 3, 0, 0, 0}, {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 3}};
     D3D12_ROOT_PARAMETER p2[2] = {};
@@ -108,7 +104,7 @@ int main() {
     c2.CS = {oob_cs, oob_cs_len};
     ID3D12PipelineState *pso2 = nullptr;
     HR(g.dev->CreateComputePipelineState(&c2, __uuidof(ID3D12PipelineState), (void **)&pso2));
-    // data: 64 uints 0x100 + i, uploaded into a UAV-capable default buffer
+
     ID3D12Resource *up = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 256, D3D12_RESOURCE_STATE_GENERIC_READ);
     uint32_t *u = nullptr;
     HR(up->Map(0, nullptr, (void **)&u));

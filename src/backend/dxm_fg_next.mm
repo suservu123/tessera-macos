@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// DXM-FG Next v5.3 — Built-in Apple Silicon Metal 4 Neural Frame Generation Runtime.
 #include "dxm_fg_next.hpp"
 
 #include <algorithm>
@@ -1016,7 +1014,7 @@ static MTLSize grid2d(uint32_t w, uint32_t h, uint32_t tx = 16, uint32_t ty = 16
   return MTLSizeMake((w + tx - 1) / tx, (h + ty - 1) / ty, 1);
 }
 
-} // namespace
+}
 
 struct DxmFgRuntime::Impl {
   id<MTLComputePipelineState> p_prep = nil, p_cues = nil, p_down = nil;
@@ -1172,7 +1170,7 @@ bool DxmFgRuntime::initialize(id<MTLDevice> dev, id<MTL4Compiler> compiler, uint
   I.scene_buf = mkBuf(16u, MTLResourceStorageModePrivate);
   I.wbuf = [dev newBufferWithBytes:kDxmFgNextWeights length:sizeof(kDxmFgNextWeights) options:MTLResourceStorageModeShared];
   track(I.wbuf);
-  // 4 frame slots x 4 param slots (0=pair, 1..3=phases) x 256B = 4 KB
+
   I.pbuf = mkBuf(4u * 4u * 256u, MTLResourceStorageModeShared);
   I.mbuf = mkBuf(4u * 64u, MTLResourceStorageModeShared);
 
@@ -1344,7 +1342,6 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     id<MTLTexture> d0 = I.hist_depth[I.histCur ^ 1u];
     id<MTLTexture> d1 = I.hist_depth[I.histCur];
 
-    // Pair passes (run once per real frame)
     bindRun(I.p_prep, {c0, c1, d0, d1, motion, I.h_img0, I.h_img1, I.h_mv10}, {{I.scene_buf, 0}, {I.pbuf, slotBase}}, I.HW, I.HH);
     bindRun(I.p_cues, {I.h_img0, I.h_img1, I.h_mv10, I.h_mv_init, I.h_cue}, {{I.pbuf, slotBase}}, I.HW, I.HH);
     bindRun(I.p_down, {I.h_img0, I.h_img1, I.h_mv_init, I.h_cue, I.q_mv_in}, {{I.q_in, 0}, {I.scene_buf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
@@ -1353,7 +1350,6 @@ bool DxmFgRuntime::encode_frame(id<MTL4CommandBuffer> cb, id<MTLTexture> motion,
     bindRun(I.p_q3,   {I.q_mv_in, I.q_mv_ref, I.q_occ_ctx}, {{I.q_f2, 0}, {I.wbuf, 0}, {I.pbuf, slotBase}}, I.QW, I.QH);
     bindRun(I.p_ref,  {I.h_img0, I.h_img1, I.h_mv_init, I.q_mv_ref, I.q_occ_ctx, I.h_mv_out, I.h_occ_out}, {{I.wbuf, 0}, {I.pbuf, slotBase}}, I.HW, I.HH);
 
-    // Phase passes (1 for 2x, 2 for 3x, 3 for 4x)
     for (unsigned k = 0; k < phaseCount; ++k) {
       const size_t poff = slotBase + (size_t)(k + 1u) * 256u;
       bindRun1D(I.p_sclear, {{I.splat_buf, 0}, {I.pbuf, poff}}, (I.HW * I.HH + 3u) >> 2);
@@ -1418,4 +1414,4 @@ bool DxmFgRuntime::encode_menu_detect(id<MTL4CommandBuffer> cb, id<MTLTexture> u
   return true;
 }
 
-} // namespace d3d12mtl::backend
+}

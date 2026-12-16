@@ -1,17 +1,3 @@
-// d3d12mtl backend: adapter facts and swap chains (window output).
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// The window's CAMetalLayer comes from Wine's Mac driver. Protium's winemac.drv exports a table
-// `macdrv_functions` with CrossOver's winemetal layout (dlls/winemac.drv/window.c @ 989127a2):
-// get_win_data(hwnd) returns window data whose 4th pointer field is the window's client view;
-// macdrv_view_create_metal_view(view, device) puts a Metal view in it, and
-// macdrv_view_get_metal_layer(metal_view) returns its CAMetalLayer. Both hop to the main thread
-// themselves.
-//
-// Present: [layer nextDrawable] -> a render pass that copies the back buffer into the drawable
-// (one full-screen triangle, texel-exact, also converts RGBA <-> BGRA) -> Metal 4's
-// waitForDrawable / commit / signalDrawable / present on the presenting queue, after the
-// application's own submissions to it.
 #include <unistd.h>
 #include <sys/stat.h>
 #include <sys/mman.h>
@@ -40,7 +26,7 @@ namespace d3d12mtl::backend {
 
 namespace {
 
-struct MacdrvFunctions { // dlls/winemac.drv/window.c, struct macdrv_functions_t
+struct MacdrvFunctions {
   void (*init_display_devices)(int);
   void *(*get_win_data)(uint64_t hwnd);
   void (*release_win_data)(void *data);
@@ -239,8 +225,7 @@ NSString *const kPresentSource = @
 "  return float4(col, a);\n"
 "}\n";
 
-// SwapChain struct and Frame Generation live in present_internal.hpp / framegen.mm.
-} // namespace
+}
 
 uint32_t bytes_per_pixel(MTLPixelFormat f) {
   switch (f) {
@@ -353,8 +338,7 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
   mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
   if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) == KERN_SUCCESS) a->process_footprint = vm.phys_footprint;
   a->supports_metal4 = [mtl supportsFamily:MTLGPUFamilyMetal4];
-  // HDR: the screen's EDR headroom (16 on a MacBook Pro XDR display). NSScreen through the
-  // runtime: AppKit is loaded in Wine's process (winemac.drv), not in the native tests.
+
   a->edr_headroom_x100 = 100;
   if (Class screen = NSClassFromString(@"NSScreen")) {
     id main = [screen valueForKey:@"mainScreen"];
@@ -367,7 +351,7 @@ void fill_adapter(id<MTLDevice> mtl, d3dmtl_device_create *a) {
     if ([mtl supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) { a->gpu_family_apple = n; break; }
 }
 
-} // namespace
+}
 
 uint32_t adapter_info(d3dmtl_device_create *a) {
   id<MTLDevice> mtl = MTLCreateSystemDefaultDevice();
@@ -380,14 +364,12 @@ bool swapchain_is_hdr10_pq(const SwapChain *S, id<MTLTexture> src) {
   if (!S || !src) return false;
   const bool is_rgb10 = src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm;
   if (!is_rgb10) return false;
-  // Only the game's own SetColorSpace1(HDR10) counts: an RGBA16F scene colour also happens in SDR (E33 native AA),
-  // and decoding SDR as PQ burnt the picture out.
+
   return S->color_space == 12;
 }
 
 static void apply_layer_colorspace(CAMetalLayer *layer, uint32_t cs) {
-  // V1: HDR10 PQ (cs == 12) decodes BT.2020 -> Extended Linear Display P3 for full wide-gamut XDR
-  // coverage without double-tonemapping; scRGB (cs == 1) uses Extended Linear sRGB; SDR uses sRGB.
+
   const bool edr = (cs == 12 || cs == 1);
   CFStringRef name = (cs == 12) ? kCGColorSpaceExtendedLinearDisplayP3
                    : (cs == 1)  ? kCGColorSpaceExtendedLinearSRGB
@@ -676,6 +658,29 @@ static void sync_swapchain_hdr10_mode(SwapChain *S, id<MTLTexture> src) {
   }
 }
 
+static void sync_layer_retina_bounds(CAMetalLayer *layer, uint32_t width, uint32_t height) {
+  if (!layer || !width || !height) return;
+  layer.contentsGravity = kCAGravityResize;
+  CALayer *super_layer = layer.superlayer;
+  if (super_layer) {
+    CGRect sb = super_layer.bounds;
+    CGRect lb = layer.bounds;
+    if (sb.size.width > 0 && sb.size.height > 0 && lb.size.width > 0 && lb.size.height > 0) {
+      const double rx = sb.size.width / lb.size.width;
+      const double ry = sb.size.height / lb.size.height;
+      if (rx > 1.75 && rx < 2.25 && ry > 1.75 && ry < 2.25) {
+        layer.frame = sb;
+      }
+    }
+  }
+  layer.drawableSize = CGSizeMake(width, height);
+  if (layer.bounds.size.width > 0 && layer.bounds.size.height > 0) {
+    const CGFloat sx = (CGFloat)width / layer.bounds.size.width;
+    const CGFloat sy = (CGFloat)height / layer.bounds.size.height;
+    layer.contentsScale = fmax((CGFloat)1.0, fmax(sx, sy));
+  }
+}
+
 uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   ensure_app_lifecycle_observers();
   Device *d = dev(a->device);
@@ -691,7 +696,7 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
     BERR("%s", a->error);
     return D3DMTL_E_FAIL;
   }
-  void *client_view = ((void **)data)[3]; // hwnd, cocoa_window, (unused view), client view
+  void *client_view = ((void **)data)[3];
   void *metal_view = client_view ? m->view_create_metal_view(client_view, (__bridge void *)d->mtl) : nullptr;
   m->release_win_data(data);
   if (!metal_view) {
@@ -717,14 +722,12 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   const uint32_t init_cs = (MTLPixelFormat)a->layer_format == MTLPixelFormatRGBA16Float ? 1u : 0u;
   layer.device = d->mtl;
   layer.pixelFormat = (MTLPixelFormat)a->layer_format;
-  // Explicitly set initial color space: scRGB linear EDR only for FP16 swap chains; integer 8/10-bit
-  // swap chains start strictly in SDR sRGB (until HDR10 PQ is explicitly set or detected).
+
   apply_layer_colorspace(layer, init_cs);
   bool probing = getenv("D3D12MTL_PRESENT_PROBE") != nullptr;
-  layer.framebufferOnly = !probing; // the probe copies out of the drawable
-  layer.opaque = YES; // required by macOS for Direct-to-Display (bypassing WindowServer alpha compositing)
-  layer.drawableSize = CGSizeMake(a->width, a->height);
-  if (a->width && layer.bounds.size.width > 0) layer.contentsScale = (CGFloat)a->width / layer.bounds.size.width;
+  layer.framebufferOnly = !probing;
+  layer.opaque = YES;
+  sync_layer_retina_bounds(layer, a->width, a->height);
   layer.maximumDrawableCount = 3;
   layer.allowsNextDrawableTimeout = YES;
 
@@ -766,10 +769,6 @@ uint32_t swapchain_create(d3dmtl_swapchain_create *a) {
   return D3DMTL_OK;
 }
 
-// Present watchdog: a present queue that makes no progress for 1 s (a drawable macOS never hands back)
-// would leave the game queue waiting on pq_ev until Metal kills it for a GPU timeout and every later
-// command buffer fails (the frozen game after Cmd+Tab, 2026-12-02). Signal pq_ev from the CPU instead,
-// so the game queue goes on, and let the next present start a new queue.
 static std::mutex &pq_watch_lock() { static std::mutex &m = *new std::mutex; return m; }
 static std::unordered_set<SwapChain *> &pq_watched() { static auto &s = *new std::unordered_set<SwapChain *>; return s; }
 static void pq_watch(SwapChain *S) {
@@ -804,10 +803,6 @@ static void pq_unwatch(SwapChain *S) {
   pq_watched().erase(S);
 }
 
-
-// STALL watchdog (D3D12MTL_STALL_MS, default 6000, 0 = off): when no Present has completed for that long while the app is
-// active, log once per stall the swap chain's present queue, every queue's timeline / commit counters, the zeroing event,
-// and the frame-pointer stack of every thread, to diagnose the rare Wine/FEX/Metal deadlocks. Logs only, changes nothing.
 static std::atomic<double> g_present_t{0};
 static std::atomic<SwapChain *> g_present_sc{nullptr};
 static void stall_dump(SwapChain *S, double idle) {
@@ -830,7 +825,7 @@ static void stall_dump(SwapChain *S, double idle) {
   const mach_port_t me = mach_thread_self();
   struct Stack { mach_port_t t; int depth; uint64_t pc[24]; };
   std::vector<Stack> st(n);
-  for (mach_msg_type_number_t i = 0; i < n; i++) { // only plain loads while the thread is suspended: no allocation, no locks
+  for (mach_msg_type_number_t i = 0; i < n; i++) {
     st[i].t = th[i]; st[i].depth = 0;
     if (th[i] == me || thread_suspend(th[i]) != KERN_SUCCESS) continue;
     arm_thread_state64_t ts; mach_msg_type_number_t cnt = ARM_THREAD_STATE64_COUNT;
@@ -889,7 +884,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   S->fg_shutting_down.store(true, std::memory_order_release);
   pq_unwatch(S);
   { SwapChain *e = S; g_present_sc.compare_exchange_strong(e, nullptr); }
-  if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000]; // presents still on their queue
+  if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000];
   if (S->probe && (S->probe_queue || S->pq)) {
     if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
     const uint8_t *px = (const uint8_t *)S->probe.contents;
@@ -897,7 +892,7 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
             px[2], px[3]);
     S->device->remove(S->probe);
   }
-  fg_queue_idle(S); // frame generation work still reads our textures and presents drawables
+  fg_queue_idle(S);
   fg_destroy(S);
   if (S->hdr_params) { S->device->remove(S->hdr_params); S->hdr_params = nil; }
   if (S->lut_tex) { S->device->remove(S->lut_tex); S->lut_tex = nil; }
@@ -907,10 +902,9 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   return D3DMTL_OK;
 }
 
-// D3D12MTL_CAPTURE_DIR: see present (the trigger is checked at every present, frame generation or not).
 static void capture_tick(SwapChain *S) {
   if (const char *cdir = getenv("D3D12MTL_CAPTURE_DIR")) {
-    static int state = 0; // 0 idle, 1 capturing
+    static int state = 0;
     MTLCaptureManager *cm = [MTLCaptureManager sharedCaptureManager];
     std::string trig = std::string(cdir) + "/capture";
     if (state == 1) {
@@ -972,8 +966,7 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
   if (a->width) {
     S->width = a->width;
     S->height = a->height;
-    S->layer.drawableSize = CGSizeMake(a->width, a->height);
-    if (S->layer.bounds.size.width > 0) S->layer.contentsScale = (CGFloat)a->width / S->layer.bounds.size.width;
+    sync_layer_retina_bounds(S->layer, a->width, a->height);
   }
   return D3DMTL_OK;
 }
@@ -1055,7 +1048,6 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
 }
 
-// Draw `tex` into `drawable` (full-screen triangle), in a new render encoder of `cb`.
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable) {
   bool scale_nearest = false, need_clear = false;
   MTLViewport vp = compute_present_viewport((uint32_t)tex.width, (uint32_t)tex.height,
@@ -1081,17 +1073,12 @@ void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex
   [enc endEncoding];
 }
 
-
-
-// D3D12MTL_UPSCALE (live, default 0; the Steam tool's -dxm-upscale): for games without an upscaler. Play at a lower
-// resolution than the window (the game's own setting); the back buffer then goes to the window's size through MetalFX's
-// spatial scaler. upscale_prepare: true when on (the drawable gets the window's size); upscale_encode: the scaled texture.
 bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
   CGSize b = S->layer.bounds.size;
   const char *retina = getenv("WINE_MAC_RETINA");
-  double k = 1.0; // Wine's Retina mode: the game sees pixels, the layer's bounds are points
+  double k = 1.0;
   if (retina && atoi(retina) > 0) {
-    refresh_edr_headroom(S); // asynchronously updates window's NSScreen backingScaleFactor
+    refresh_edr_headroom(S);
     const float cached_scale = S->backing_scale->load(std::memory_order_relaxed);
     if (cached_scale >= 0.5f) {
       k = (double)cached_scale;
@@ -1159,9 +1146,9 @@ bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
 
 id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src) {
   id<MTL4FXSpatialScaler> sc = S->up_sc;
-  // -dxm-aa: FXAA on the game's image first (its encoder waits for the game's work itself)
+
   if (S->up_aa && dxm_aa_encode(S->device, q, cb, src, S->up_aa)) src = S->up_aa;
-  // the game's rendering into src first (earlier work of this queue), then the scaler (it waits for the fence)
+
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
   [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
   [ce updateFence:S->up_fence afterEncoderStages:MTLStageDispatch | MTLStageBlit];
@@ -1172,7 +1159,7 @@ id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, 
   sc.inputContentHeight = src.height;
   sc.fence = S->up_fence;
   [sc encodeToCommandBuffer:cb];
-  // then our DXM-SR (detail and noise clean-up after MetalFX, decoded to linear as in training; D3D12MTL_MFX_SR=0 off)
+
   const MTLPixelFormat pf = S->up_tex.pixelFormat;
   const uint32_t sr_enc = (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatBGRA8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB)
                             ? 0u
@@ -1205,9 +1192,6 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   }
   S->reflex_sleep_active = (a->flags & D3DMTL_PRESENT_REFLEX_SLEEP) != 0;
 
-  // Cmd+Tab freeze & power guard: while the app is inactive or minimized, never contend on
-  // CAMetalLayer drawables or ANR worker semaphores, demote P-core overrides so background
-  // apps & battery aren't starved, and throttle present loop to D3D12MTL_BG_FPS (default 15 fps).
   if (!present_app_active() && !S->probe) {
     S->layer.displaySyncEnabled = NO;
     fg_invalidate_history(S);
@@ -1231,8 +1215,6 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   const int ll_mode = pacing_effective_low_latency(S);
   S->layer.displaySyncEnabled = pacing_display_sync(a->sync_interval, ll_mode);
 
-  // Periodically return idle libmalloc magazine pages (PSO job zone + LLVM/MSC/DXC bursts) to macOS
-  // off the present thread (0 ms latency impact).
   {
     static std::atomic<double> last_trim{0.0};
     const double now_t = CACurrentMediaTime();
@@ -1240,22 +1222,21 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     if (now_t - prev_t >= 20.0 && last_trim.compare_exchange_strong(prev_t, now_t))
       reclaim_pso_memory(false);
   }
-  // ANR 2x / 3x frame generation (framegen.mm): a prepare arrived since the last present and FG is on.
-  capture_tick(S); // (before frame generation, which returns early)
-  peek_present();  // (also before the queue lock: it waits for the GPU)
+
+  capture_tick(S);
+  peek_present();
   flush_batched_cbs(q);
   if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
 
-  fg_queue_idle(S); // frame generation presents first, in order
-  // Under Apple Low Latency (non-FG path), trim CAMetalLayer swapchain depth 3 -> 2 to save 1 VBlank (~8-16 ms),
-  // except when heavily GPU-bound (<33 FPS) where keeping 3 drawables avoids nextDrawable stalls.
+  fg_queue_idle(S);
+
   const NSUInteger want_drw = (pacing_effective_low_latency(S) >= 1 && !S->probe && !pacing_heavy_gpu()) ? 2u : 3u;
   if (S->layer.maximumDrawableCount != want_drw) {
     if (want_drw < S->layer.maximumDrawableCount && S->pq && S->pq_ev && S->pq_ev.signaledValue < S->pq_val)
       [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:100];
     S->layer.maximumDrawableCount = want_drw;
   }
-  const bool upscale = upscale_prepare(S, src); // (sets the drawable's size: before nextDrawable)
+  const bool upscale = upscale_prepare(S, src);
   const double t_draw = CACurrentMediaTime();
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
   const double waited = CACurrentMediaTime() - t_draw;
@@ -1264,17 +1245,16 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     BLOG("present: nextDrawable took %.0f ms (%s)%s", waited * 1000, pacing_state_text().c_str(), drawable ? "" : ", none");
   if (!drawable) {
     BERR("present: no drawable (window hidden or minimized?)");
-    return D3DMTL_OK; // D3D12 presents still succeed when nothing is visible
+    return D3DMTL_OK;
   }
 
   std::lock_guard<QueueMutex> g(q->lock);
   q->device->commit_residency();
-  // Under Reflex On + Boost (ll_mode >= 2), present directly on q->mtl to eliminate the cross-queue
-  // MTLSharedEvent hop (~0.5-2 ms), unless D3D12MTL_PRESENT_QUEUE or stall test explicitly overrides.
+
   const bool pq_forced_env = (getenv("D3D12MTL_PRESENT_QUEUE") != nullptr) || (getenv("D3D12MTL_TEST_PQ_STALL") != nullptr);
   const bool own_pq = pq_forced_env ? (live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0)
                                     : (ll_mode >= 2 ? false : (live_value("D3D12MTL_PRESENT_QUEUE", 1) != 0));
-  if (S->pq && S->pq_forced.load()) { // the watchdog released a stuck present queue: start a new one
+  if (S->pq && S->pq_forced.load()) {
     std::lock_guard<std::mutex> wg(pq_watch_lock());
     S->pq_graveyard.push_back(S->pq);
     S->pq_graveyard.push_back(S->pq_ev);
@@ -1311,8 +1291,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   }
   id<MTL4CommandBuffer> cb = [q->device->mtl newCommandBuffer];
   [cb beginCommandBufferWithAllocator:alloc];
-  // Drawables are not in the device residency set; CAMetalLayer keeps its own (macOS 26+),
-  // which Metal 4 requires for rendering into them. The back buffer is in the device's set.
+
   if (id<MTLResidencySet> rs = S->layer.residencySet) [cb useResidencySet:rs];
   id<MTLTexture> shown = src;
   if (upscale) {
@@ -1330,7 +1309,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
   pass.colorAttachments[0].storeAction = MTLStoreActionStore;
   id<MTL4RenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:pass];
-  // Wait for the application's rendering into the back buffer (earlier submits on this queue).
+
   [enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:MTL4VisibilityOptionDevice];
   if (upscale) [enc waitForFence:S->up_fence beforeEncoderStages:MTLStageFragment];
   [enc setRenderPipelineState:(S->hdr10_active && S->pso_pq_edr) ? S->pso_pq_edr : S->pso];
@@ -1343,14 +1322,12 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
   draw_fg_osd(S->device, enc, drawable.texture.pixelFormat, (uint32_t)drawable.texture.width, (uint32_t)drawable.texture.height);
   [enc endEncoding];
-  // D3D12MTL_SCREENSHOT_DIR=<dir>: save what is shown (the back buffer, or its upscale) as a PPM image, for checking a game's
-  // output without screen access. D3D12MTL_SCREENSHOT_EVERY=N: also every Nth present, quarter size (each waits for
-  // the GPU: a ~45 ms hitch).
+
   static const char *shot_dir = getenv("D3D12MTL_SCREENSHOT_DIR");
   static const int shot_every = getenv("D3D12MTL_SCREENSHOT_EVERY") ? atoi(getenv("D3D12MTL_SCREENSHOT_EVERY")) : 0;
   id<MTLBuffer> shot = nil;
   uint32_t shot_bpr = 0;
-  // Touching <dir>/shot takes one full-size screenshot at the next present (the file is removed).
+
   bool full_shot = false;
   if (shot_dir) {
     std::string trig = std::string(shot_dir) + "/shot";
@@ -1384,10 +1361,9 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   const double tw0 = CACurrentMediaTime();
   if (own_pq) {
     flush_queue_waits_now(q);
-    // the present queue: after everything the game queue has been given, then the drawable
+
     [S->pq waitForEvent:q->timeline value:q->submits];
-    // D3D12MTL_TEST_PQ_STALL=N (tests only): present N waits for an event nobody signals, as a drawable
-    // that macOS never hands back would; the watchdog must keep the game queue going.
+
     static const long stall_at = getenv("D3D12MTL_TEST_PQ_STALL") ? atol(getenv("D3D12MTL_TEST_PQ_STALL")) : 0;
     if (stall_at > 0 && S->presents + 1 == (uint64_t)stall_at) {
       static id<MTLSharedEvent> never = [q->device->mtl newSharedEvent];
@@ -1403,13 +1379,12 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     [S->pq signalEvent:S->pq_ev value:++S->pq_val];
     for (auto &a : S->pq_allocs)
       if (a.first == alloc) a.second = S->pq_val;
-    // The game queue goes on, but not into the back buffer of the present before this one until
-    // that present has read it (with two buffers, the next frame draws into it).
+
     if (S->pq_prev_done) [q->mtl waitForEvent:S->pq_ev value:S->pq_prev_done];
     S->pq_prev_done = S->pq_val;
   } else {
     flush_queue_waits_now(q);
-    // Safe live transition from own_pq -> direct q->mtl: ensure prior present-queue blit completed.
+
     if (S->pq && S->pq_ev && S->pq_prev_done > 0) {
       [q->mtl waitForEvent:S->pq_ev value:S->pq_prev_done];
       S->pq_prev_done = 0;
@@ -1417,7 +1392,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     [q->mtl waitForDrawable:drawable];
     id<MTL4CommandBuffer> cbs[] = {cb};
     [q->mtl commit:cbs count:1 options:commit_options(q)];
-    trace_present(q, tw0, CACurrentMediaTime()); // the present's command buffer is the one just committed
+    trace_present(q, tw0, CACurrentMediaTime());
     [q->mtl signalDrawable:drawable];
     pacing_present_drawable(S, drawable, a->sync_interval);
     q->submits++;
@@ -1428,7 +1403,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   S->probe_queue = q;
   S->probe_done_at = q->submits;
   if (own_pq) {
-    S->probe_queue = nullptr; // (the probe is read after the present queue's event below)
+    S->probe_queue = nullptr;
     if (S->probe) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000];
   }
   if (shot) {
@@ -1438,11 +1413,9 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
                      full_shot ? 1 : 4);
     S->device->remove(shot);
   }
-  // D3D12MTL_CAPTURE_DIR=<dir> (debugging, needs MTL_CAPTURE_ENABLED=1): touch <dir>/capture
-  // while the game runs; the GPU work of the next frame (present to present) is written to
-  // <dir>/frame<N>.gputrace, for gpudebug / Xcode.
+
   {
-    // Frame rate every 5 s (always logged with D3D12MTL_LOG): presents per second, worst frame.
+
     double now = CACurrentMediaTime();
     if (S->fps_t0 == 0) S->fps_t0 = S->fps_last = now;
     S->fps_worst = std::max(S->fps_worst, now - S->fps_last);
@@ -1455,7 +1428,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
            S->fps_n / (now - S->fps_t0), live_tag().c_str(), 1000 * (now - S->fps_t0) / S->fps_n, 1000 * S->fps_worst, a->sync_interval, su / 1000.0 / S->fps_n,
            (unsigned long long)sn, (unsigned long long)zf, zf ? zw / 1000.0 / zf : 0.0);
       {
-        // Memory held by the back end (look for growth over time).
+
         Device *md = S->device;
         size_t graves = 0, chunks = 0, chunk_mb = 0, allocs = 0, alloc_mb = 0;
         {
@@ -1536,7 +1509,7 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     BLOG("present #%llu (%ux%u): Metal allocated %.0f MB, process footprint %.0f MB, residency %.0f MB",
          (unsigned long long)S->presents, S->width, S->height, S->device->mtl.currentAllocatedSize / 1048576.0,
          vm.phys_footprint / 1048576.0, S->device->residency.allocatedSize / 1048576.0);
-    // D3D12MTL_MEMDUMP=1: the 40 largest allocations, by kind and size class.
+
     if (getenv("D3D12MTL_MEMDUMP")) {
       NSArray<id<MTLAllocation>> *all;
       {
@@ -1585,8 +1558,6 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   return D3DMTL_OK;
 }
 
-// Update the macOS Dock / Cmd+Tab / menu bar display name to the running game's window title
-// instead of wine.app's static "wine" CFBundleName, and mirror the game's app icon to the window.
 static void sync_app_identity(SwapChain *S) {
   if (!S->layer) return;
   static double last = 0;
@@ -1618,9 +1589,9 @@ static void sync_app_identity(SwapChain *S) {
           static CFStringRef *k_name = (CFStringRef *)(cs ? dlsym(cs, "_kLSDisplayNameKey") : nullptr);
           if (get_asn && set_item && k_name && *k_name) {
             if (const void *asn = get_asn())
-              set_item(-2 /* kLSDefaultSessionID */, asn, *k_name, (__bridge CFStringRef)title, nullptr);
+              set_item(-2  , asn, *k_name, (__bridge CFStringRef)title, nullptr);
           }
-          // Also update the top-left macOS application menu title.
+
           id menu = app && [app respondsToSelector:sel_registerName("mainMenu")] ? msg_o(app, "mainMenu") : nil;
           if (menu && [menu respondsToSelector:sel_registerName("numberOfItems")] &&
               ((NSInteger (*)(id, SEL))objc_msgSend)(menu, sel_registerName("numberOfItems")) > 0) {
@@ -1633,7 +1604,7 @@ static void sync_app_identity(SwapChain *S) {
           }
           BLOG("app identity: set macOS display name to \"%s\"", last_title.c_str());
         }
-        // Mirror the game's Dock icon onto the window's miniwindow image.
+
         id icon = app && [app respondsToSelector:sel_registerName("applicationIconImage")] ? msg_o(app, "applicationIconImage") : nil;
         if (win && icon && [win respondsToSelector:sel_registerName("setMiniwindowImage:")])
           ((void (*)(id, SEL, id))objc_msgSend)(win, sel_registerName("setMiniwindowImage:"), icon);
@@ -1665,31 +1636,25 @@ uint32_t swapchain_present(d3dmtl_swapchain_present *a) {
   return r;
 }
 
-
-// The Linux engine (src/linux_engine): no CAMetalLayer in the game's process. Its window server, wsd, shows frames from
-// shared memory the guest attached (wsd BUFFER_ATTACH); this copies the back buffer into one such buffer, after the
-// queue's earlier work. wsd wants complete frames at PRESENT: with fence null it returns once the GPU is done, else it
-// returns at once with the queue's timeline value to wait for (d3d12mtl_present_wait, on the guest's present thread). The memory stays
-// wrapped (no copy) until d3d12mtl_present_forget. dst_format: MTLPixelFormat of the buffer = the back buffer's.
 namespace {
 struct MemTarget {
   id<MTLBuffer> buf;
   id<MTLTexture> tex;
-  id<MTLRenderPipelineState> pso; // set when the back buffer's format is not one wsd shows: drawn as BGRA8 instead
+  id<MTLRenderPipelineState> pso;
   id<MTL4ArgumentTable> args;
   uint64_t size;
   uint32_t stride, width, height, format, target;
 };
 std::mutex mem_targets_lock;
 std::unordered_map<void *, MemTarget> *mem_targets = new std::unordered_map<void *, MemTarget>;
-} // namespace
+}
 
 uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t size, uint32_t stride, uint32_t width,
                            uint32_t height, uint32_t format, uint64_t *fence) {
   Queue *q = que(queue);
   id<MTLTexture> src = borrow<id<MTLTexture>>(texture);
   if (!q || !src || !mem) return D3DMTL_E_INVALIDARG;
-  peek_present(); // D3D12MTL_PEEK_DIR on the Linux engine too (before the queue lock: it waits for the GPU)
+  peek_present();
   Device *d = q->device;
   MemTarget t;
   {
@@ -1704,8 +1669,7 @@ uint32_t present_to_memory(uint64_t queue, uint64_t texture, void *mem, uint64_t
       n.buf = [d->mtl newBufferWithBytesNoCopy:mem length:size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked
                                    deallocator:nil];
       if (!n.buf) return D3DMTL_E_OUTOFMEMORY;
-      // `format` is the frame's layout (guest.c's wsd format, as a Metal format): a back buffer with the same layout
-      // is copied, others (RGBA8 into BGRA8, FP16) are drawn into it.
+
       const MTLPixelFormat sf = src.pixelFormat, tf = (MTLPixelFormat)format;
       const bool copy = sf == tf || (tf == MTLPixelFormatBGRA8Unorm && sf == MTLPixelFormatBGRA8Unorm_sRGB) ||
                         (tf == MTLPixelFormatRGBA8Unorm && sf == MTLPixelFormatRGBA8Unorm_sRGB);
@@ -1794,7 +1758,7 @@ void present_forget(void *mem) {
   mem_targets->erase(mem);
 }
 
-} // namespace d3d12mtl::backend
+}
 
 extern "C" __attribute__((visibility("default"))) uint32_t d3d12mtl_present_to_memory(uint64_t queue, uint64_t texture, void *mem,
                                                                                      uint64_t size, uint32_t stride,

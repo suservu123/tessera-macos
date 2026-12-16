@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// Exhaustive closed-loop simulation & regression test for FgPacer (src/backend/fg_pacer.hpp).
-// Simulates realistic CoreAnimation CAMetalLayer (fixed-VBlank 60/120/144 Hz AND continuous VRR,
-// maximumDrawableCount=3) across 5..120 fps, 2x/3x/4x FG, traversal spikes, and jittery game frametimes,
-// comparing new FgPacer against the old relative-step + asymmetric-EMA baseline.
 #include "fg_pacer.hpp"
 #include "reflex_pacer.hpp"
 
@@ -28,7 +23,6 @@ struct SimResult {
   uint64_t reordered = 0;
 };
 
-// Simulates CoreAnimation's 3-drawable swapchain queue + presentAfterMinimumDuration semantics.
 static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr, bool use_new_pacer,
                           bool inject_jitter, bool inject_spike, int low_latency_mode = 0) {
   const double vblank = 1.0 / refresh_hz;
@@ -37,13 +31,12 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
   FgPacer pacer;
   pacer.set_refresh_hz(refresh_hz);
 
-  // Old pacer baseline state (exact logic from framegen.mm before v5.0)
   double old_last = 0.0, old_period = 0.0;
 
   double game_t = 0.0;
   double prev_backlog = 0.0;
   double last_shown_t = 0.0;
-  std::deque<double> inflight_scanout_done; // models maximumDrawableCount = 3
+  std::deque<double> inflight_scanout_done;
   constexpr size_t kMaxDrawables = 3;
 
   std::vector<double> all_dts, gen_dts, real_dts;
@@ -53,21 +46,19 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
   const int n_frames = 180;
 
   for (int f = 0; f < warmup + n_frames; ++f) {
-    // Deterministic pseudo-jitter + optional 100 ms traversal spike
+
     double ft = base_period;
     if (inject_jitter) {
       const double j = ((f % 4 == 0) ? -0.14 : (f % 4 == 1) ? 0.16 : (f % 4 == 2) ? -0.10 : 0.08);
       ft *= (1.0 + j);
     }
     if (inject_spike && f == warmup + 45) {
-      ft = 0.105; // 105 ms shader-compile / traversal hitch
+      ft = 0.105;
     }
 
-    // Advance game clock by render time, then wait if presenter backlogged all drawables
     double arrival_t = game_t + ft;
     double this_backlog = 0.0;
 
-    // Estimate smoothed period
     double eff_period = 0.0;
     if (use_new_pacer) {
       eff_period = pacer.record_real_arrival(arrival_t, prev_backlog, ft * 1000.0);
@@ -90,11 +81,10 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
       for (int k = 0; k < mult; ++k) steps[k] = s;
     }
 
-    // Schedule each of the `mult` drawables (gen0..gen_{m-2}, real)
-    double ready_t = arrival_t + 0.0015; // FG GPU finishes ~1.5 ms after real frame
+    double ready_t = arrival_t + 0.0015;
     double worker_t = arrival_t;
     for (int k = 0; k < mult; ++k) {
-      // nextDrawable blocks until < 3 drawables are in-flight
+
       if (inflight_scanout_done.size() >= kMaxDrawables) {
         const double free_t = inflight_scanout_done.front();
         inflight_scanout_done.pop_front();
@@ -103,12 +93,12 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
       const double earliest = std::max({ready_t, worker_t, last_shown_t + steps[k]});
       double shown_t = earliest;
       if (!vrr) {
-        // Fixed refresh grid: snaps to first VBlank >= earliest (strictly > last_shown_t)
+
         const double min_next = last_shown_t > 0.0 ? (last_shown_t + vblank * 0.5) : 0.0;
         const double target = std::max(earliest, min_next);
         shown_t = std::ceil((target - 1e-9) / vblank) * vblank;
       } else {
-        // Continuous VRR: can present at any time >= last_shown_t + vblank (min interval = 1/max_hz)
+
         if (last_shown_t > 0.0 && shown_t < last_shown_t + vblank) shown_t = last_shown_t + vblank;
       }
 
@@ -126,7 +116,6 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
       inflight_scanout_done.push_back(shown_t + vblank);
     }
 
-    // With double-buffered worker (sem=2 on new, sem=1 on old), game stalls if worker exceeded arrival
     const double stall_margin = use_new_pacer ? base_period : 0.0;
     if (worker_t > arrival_t + stall_margin) {
       this_backlog = worker_t - (arrival_t + stall_margin);
@@ -163,7 +152,7 @@ static SimResult simulate(double game_fps, int mult, double refresh_hz, bool vrr
   return r;
 }
 
-} // namespace
+}
 
 int main() {
   struct Case {
@@ -174,7 +163,7 @@ int main() {
     bool vrr;
     bool jitter;
     bool spike;
-    double min_real_fps_ratio; // new real_fps must stay >= ratio * min(game_fps, hz/mult)
+    double min_real_fps_ratio;
     double max_sd_ms;
   };
 
@@ -222,12 +211,10 @@ int main() {
     return 1;
   }
 
-  // ---- Suite B: ReflexPacer 32-frame sliding-minimum closed-loop & FgMenuHysteresis 80%/90% ----
   {
     d3d12mtl::ReflexPacer rp;
     uint64_t t_us = 1000000ull;
 
-    // 1. GPU-bound (uncapped 38 fps, ~100 us Present hold) -> must sleep 0 us (0 FPS penalty).
     for (int i = 0; i < 12; ++i) {
       uint64_t s = rp.plan_pre_input_sleep_us(0);
       rp.note_slept_before_input(s);
@@ -239,7 +226,6 @@ int main() {
       }
     }
 
-    // 2. Display-capped 60 real FPS (120 Hz 2x FG: 16,667 us period, 11,000 us render -> 5,667 us total slack).
     rp.reset(false);
     uint64_t final_sleep = 0, final_hold = 0;
     for (int i = 0; i < 20; ++i) {
@@ -257,7 +243,6 @@ int main() {
       return 1;
     }
 
-    // 2b. Isolated 1-frame Wine/FEX CPU spike (slack drops to 500 us on 1 frame) must NOT nuke sleep to 0!
     rp.note_slept_before_input(0);
     t_us += 16667ull;
     rp.on_present_complete(t_us, 500ull);
@@ -268,7 +253,6 @@ int main() {
       return 1;
     }
 
-    // 3. Sudden GPU workload spike (Present hold drops to 80 us while sleeping ~5067 us) -> immediate backoff!
     uint64_t pre_spike_sleep = rp.plan_pre_input_sleep_us(0);
     rp.note_slept_before_input(pre_spike_sleep);
     t_us += 16667ull;
@@ -280,7 +264,6 @@ int main() {
       return 1;
     }
 
-    // 4. Pause / loading gap (>125 ms) -> immediate reset to 0 sleep.
     t_us += 250000ull;
     rp.on_present_complete(t_us, 5000ull);
     if (rp.resets < 1 || rp.plan_pre_input_sleep_us(0) != 0) {
@@ -289,7 +272,6 @@ int main() {
       return 1;
     }
 
-    // 5. ReflexPacer On + Boost (300 us cushion vs 600 us On, plus immediate backoff on hold < 100 us).
     rp.reset(false);
     rp.set_boost(true);
     uint64_t boost_sleep = 0, boost_hold = 0;
@@ -319,8 +301,6 @@ int main() {
       return 1;
     }
 
-    // 5b. Timer oversleep anti-runaway: if OS timer coalescing oversleeps by +1200 us while Present
-    // hold drops to 0 (uncapped / GPU-bound), sleep must decay cleanly to 0 (never ratchet toward 50 ms!).
     rp.reset(false);
     rp.set_boost(false);
     for (int i = 0; i < 10; ++i) {
@@ -344,7 +324,6 @@ int main() {
       return 1;
     }
 
-    // 6. FgPacer low_latency_mode=1 (On) & 2 (Boost): 0 reorder, full base FPS, and real-frame trim at 35 fps & 45 fps!
     {
       SimResult ll1_40 = simulate(40.0, 2, 120.0, false, true, false, false, 1);
       SimResult ll2_40 = simulate(40.0, 2, 120.0, false, true, false, false, 2);
@@ -377,7 +356,6 @@ int main() {
              (unsigned long long)boost_sleep, (sum_boost_real / 10.0) * 1000.0, (sum_on_real / 10.0) * 1000.0);
     }
 
-    // 7. FgMenuHysteresis 80% / 90% Schmitt-trigger check.
     d3d12mtl::FgMenuHysteresis mh;
     if (mh.update(180) || mh.paused) { fprintf(stderr, "FAIL [MenuHyst 17%%]\n"); return 1; }
     if (mh.update(880) || mh.paused) { fprintf(stderr, "FAIL [MenuHyst 85%% rising]\n"); return 1; }

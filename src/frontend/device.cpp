@@ -1,6 +1,9 @@
-// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
 #include "frontend.hpp"
+#include "rootsig_deserialize.hpp"
 #include "format_caps.hpp"
+#include "planar_nv12.hpp"
+#include "adapter_validate.hpp"
+#include "desc_sidecar.hpp"
 #include "view_validate.hpp"
 #include "../common/formats.hpp"
 
@@ -20,7 +23,7 @@ void log_line(const char *text) {
 
 FormatInfo format_info(DXGI_FORMAT f) {
   namespace m = mtlfmt;
-  // {MTLPixelFormat, bytes per pixel (per 4x4 block when block = 4), block size}
+
   switch (f) {
   case DXGI_FORMAT_R32G32B32A32_TYPELESS: case DXGI_FORMAT_R32G32B32A32_FLOAT: return {m::RGBA32Float, 16, 1};
   case DXGI_FORMAT_R32G32B32A32_UINT: return {m::RGBA32Uint, 16, 1};
@@ -38,7 +41,8 @@ FormatInfo format_info(DXGI_FORMAT f) {
   case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT: case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
     return {m::Depth32Float_Stencil8, 4, 1};
   case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: return {m::X32_Stencil8, 4, 1};
-  case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM: return {m::RGB10A2Unorm, 4, 1};
+  case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
+  case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM: return {m::RGB10A2Unorm, 4, 1};
   case DXGI_FORMAT_R10G10B10A2_UINT: return {m::RGB10A2Uint, 4, 1};
   case DXGI_FORMAT_R11G11B10_FLOAT: return {m::RG11B10Float, 4, 1};
   case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM: return {m::RGBA8Unorm, 4, 1};
@@ -55,7 +59,7 @@ FormatInfo format_info(DXGI_FORMAT f) {
   case DXGI_FORMAT_D32_FLOAT: return {m::Depth32Float, 4, 1};
   case DXGI_FORMAT_R32_UINT: return {m::R32Uint, 4, 1};
   case DXGI_FORMAT_R32_SINT: return {m::R32Sint, 4, 1};
-  // Apple GPUs have no 24-bit depth: D24S8 becomes D32S8.
+
   case DXGI_FORMAT_R24G8_TYPELESS: case DXGI_FORMAT_D24_UNORM_S8_UINT: case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
     return {m::Depth32Float_Stencil8, 4, 1};
   case DXGI_FORMAT_X24_TYPELESS_G8_UINT: return {m::X32_Stencil8, 4, 1};
@@ -81,7 +85,7 @@ FormatInfo format_info(DXGI_FORMAT f) {
   case DXGI_FORMAT_B8G8R8A8_TYPELESS: case DXGI_FORMAT_B8G8R8A8_UNORM:
   case DXGI_FORMAT_B8G8R8X8_TYPELESS: case DXGI_FORMAT_B8G8R8X8_UNORM: return {m::BGRA8Unorm, 4, 1};
   case DXGI_FORMAT_B8G8R8A8_UNORM_SRGB: case DXGI_FORMAT_B8G8R8X8_UNORM_SRGB: return {m::BGRA8Unorm_sRGB, 4, 1};
-  // Block-compressed (4x4 texel blocks)
+
   case DXGI_FORMAT_BC1_TYPELESS: case DXGI_FORMAT_BC1_UNORM: return {m::BC1_RGBA, 8, 4};
   case DXGI_FORMAT_BC1_UNORM_SRGB: return {m::BC1_RGBA_sRGB, 8, 4};
   case DXGI_FORMAT_BC2_TYPELESS: case DXGI_FORMAT_BC2_UNORM: return {m::BC2_RGBA, 16, 4};
@@ -126,7 +130,9 @@ uint32_t vertex_format(DXGI_FORMAT f) {
   case DXGI_FORMAT_R8G8B8A8_UNORM: return v::UChar4Normalized;
   case DXGI_FORMAT_R8G8B8A8_UINT: return v::UChar4;
   case DXGI_FORMAT_B8G8R8A8_UNORM: return v::UChar4Normalized_BGRA;
+  case DXGI_FORMAT_B8G8R8X8_UNORM: return v::UChar4Normalized_BGRA;
   case DXGI_FORMAT_R10G10B10A2_UNORM: return v::UInt1010102Normalized;
+  case DXGI_FORMAT_R10G10B10A2_UINT: return v::UInt;
   case DXGI_FORMAT_R11G11B10_FLOAT: return v::FloatRG11B10;
   case DXGI_FORMAT_R8G8B8A8_SNORM: return v::Char4Normalized;
   case DXGI_FORMAT_R8G8B8A8_SINT: return v::Char4;
@@ -174,13 +180,14 @@ D3D12_RESOURCE_DESC normalize_desc(const D3D12_RESOURCE_DESC &in) {
   return d;
 }
 
-// ---- Device ----
-
 HRESULT Device::init() {
   d3dmtl_device_create a = {};
   a.abi_version = D3DMTL_ABI_VERSION;
 #ifdef _WIN32
   a.exe_base = (uint64_t)(uintptr_t)GetModuleHandleW(nullptr);
+  char ctb[32] = {};
+  if (GetEnvironmentVariableA("MULLION_D3D12_THREADS_AT_ONCE", ctb, sizeof(ctb)) > 0)
+    a.coherent_threads_budget = (uint32_t)strtoul(ctb, nullptr, 10);
 #endif
   if (backend_call(D3DMTL_CALL_DEVICE_CREATE, &a) != D3DMTL_OK) return E_FAIL;
   handle_ = a.device;
@@ -246,21 +253,35 @@ Device *&live_singleton_device() {
   static Device *d = nullptr;
   return d;
 }
-} // namespace
+}
+
+HRESULT STDMETHODCALLTYPE Device::QueryInterface(REFIID riid, void **ppv) {
+  if (riid == kIidDeviceConfig || riid == kIidDeviceConfig1) {
+    if (!ppv) return E_POINTER;
+    AddRef();
+    *ppv = get_device_configuration_tearoff(this);
+    return S_OK;
+  }
+  return ComObject::QueryInterface(riid, ppv);
+}
 
 ULONG STDMETHODCALLTYPE Device::Release() {
   ULONG r = --refs_;
   if (r == 0) {
+    refs_.store(0x40000000u, std::memory_order_relaxed);
     {
       std::lock_guard<std::mutex> g(device_singleton_lock());
       if (live_singleton_device() == this) live_singleton_device() = nullptr;
     }
+    destruction_.fire_all();
     delete this;
   }
   return r;
 }
 
 Device::~Device() {
+  sidecar_cleanup_device(this);
+  destroy_device_configuration_tearoff(this);
   if (handle_) {
     d3dmtl_handle_arg a = {handle_};
     backend_call(D3DMTL_CALL_DEVICE_DESTROY, &a);
@@ -294,12 +315,12 @@ void Device::register_swapchain_latency(HANDLE ev, bool add) {
   }
 }
 
-void STDMETHODCALLTYPE Device::RemoveDevice() {
+void Device::set_removed_reason(HRESULT hr) {
   std::vector<std::shared_ptr<FenceCore>> live;
   {
     std::lock_guard<std::mutex> g(fences_lock_);
     HRESULT expected = S_OK;
-    removed_reason_.compare_exchange_strong(expected, DXGI_ERROR_DEVICE_REMOVED, std::memory_order_acq_rel);
+    removed_reason_.compare_exchange_strong(expected, hr, std::memory_order_acq_rel);
     for (auto &w : fences_)
       if (auto sp = w.lock()) live.push_back(std::move(sp));
   }
@@ -312,16 +333,23 @@ void STDMETHODCALLTYPE Device::RemoveDevice() {
 #ifdef _WIN32
   {
     std::lock_guard<std::mutex> g(swapchain_lat_lock_);
-    for (HANDLE ev : swapchain_latency_events_)
-      if (ev) SetEvent(ev);
+    for (HANDLE ev : swapchain_latency_events_) {
+      if (ev) {
+        ReleaseSemaphore(ev, 16, nullptr);
+        SetEvent(ev);
+      }
+    }
   }
 #endif
 }
 
+void STDMETHODCALLTYPE Device::RemoveDevice() { set_removed_reason(DXGI_ERROR_DEVICE_REMOVED); }
+
 HRESULT STDMETHODCALLTYPE Device::CreateCommandQueue(const D3D12_COMMAND_QUEUE_DESC *pDesc, REFIID riid, void **ppv) {
   if (ppv) *ppv = nullptr;
   if (!pDesc) return E_INVALIDARG;
-  if (FAILED(GetDeviceRemovedReason())) return GetDeviceRemovedReason();
+  if (FAILED(GetDeviceRemovedReason())) return DXGI_ERROR_DEVICE_REMOVED;
+  if (pDesc->Priority == D3D12_COMMAND_QUEUE_PRIORITY_GLOBAL_REALTIME) return E_ACCESSDENIED;
   if (!ppv) return S_FALSE;
   return create_object<CommandQueue>(riid, ppv, this, *pDesc);
 }
@@ -341,7 +369,8 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommandList(UINT nodeMask, D3D12_COMMAND
   if (ppv) *ppv = nullptr;
   if (!pAllocator) return E_INVALIDARG;
   auto *l = new CommandList(this, type);
-  l->Reset(pAllocator, pInitialState); // a new list starts open, recording
+  HRESULT rhr = l->Reset(pAllocator, pInitialState);
+  if (FAILED(rhr)) { l->Release(); return rhr; }
   if (!ppv) { l->Release(); return S_FALSE; }
   HRESULT hr = l->QueryInterface(riid, ppv);
   l->Release();
@@ -375,32 +404,35 @@ void STDMETHODCALLTYPE Device::CreateDepthStencilView(ID3D12Resource *pResource,
   d->mtl_format = format_info(resolved_fmt).mtl ? format_info(resolved_fmt).mtl : r->mtl_format();
   d->level = lvl;
   d->slice = sl0;
-  d->layers = (nsl && !sl0) ? nsl : 1;
+  d->layers = nsl ? nsl : 1;
+  d->dsv_flags = pDesc ? (uint32_t)pDesc->Flags : 0u;
 }
 
 void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource, const D3D12_RENDER_TARGET_VIEW_DESC *pDesc,
                                                       D3D12_CPU_DESCRIPTOR_HANDLE dest) {
   auto *d = reinterpret_cast<RtvDescriptor *>(dest.ptr);
   memset(d, 0, sizeof(*d));
-  if (!pResource) return; // null descriptor
+  if (!pResource) return;
   auto *r = static_cast<Resource *>(pResource);
-  uint32_t lvl = 0, sl0 = 0, nsl = 1;
+  uint32_t lvl = 0, sl0 = 0, nsl = 1, plane = 0;
   DXGI_FORMAT resolved_fmt = DXGI_FORMAT_UNKNOWN;
-  if (!validate_texture_rtv(r, pDesc, lvl, sl0, nsl, resolved_fmt)) {
+  if (!validate_texture_rtv(r, pDesc, lvl, sl0, nsl, resolved_fmt, &plane)) {
     D3D12MTL_ERR("CreateRenderTargetView: invalid RTV refused (res fmt %u, view fmt %u)",
                  r->desc().Format, pDesc ? pDesc->Format : 0);
     return;
   }
-  d->texture = r->handle();
-  d->resource = r->handle();
-  d->mtl_format = r->mtl_format();
+  const d3dmtl_handle ph = r->plane_handle(plane);
+  const uint32_t pfmt = r->plane_mtl_format(plane);
+  d->texture = ph;
+  d->resource = ph;
+  d->mtl_format = pfmt;
   d->level = lvl;
   d->slice = sl0;
   d->layers = nsl;
   uint32_t fmt = format_info(resolved_fmt).mtl;
-  if (fmt && fmt != r->mtl_format()) {
+  if (fmt && fmt != pfmt) {
     uint32_t type = r->texture_type() == mtltex::Type3D ? mtltex::Type3D : mtltex::Type2D;
-    if (d3dmtl_handle v = r->view_handle(fmt, type, d->level, type == mtltex::Type3D ? 0 : d->slice)) {
+    if (d3dmtl_handle v = r->view_handle(fmt, type, d->level, type == mtltex::Type3D ? 0 : d->slice, plane)) {
       d->texture = v;
       d->level = 0;
       if (type != mtltex::Type3D) d->slice = 0;
@@ -413,17 +445,12 @@ void STDMETHODCALLTYPE Device::CreateRenderTargetView(ID3D12Resource *pResource,
     }
   }
   if (!d->layers) d->layers = 1;
-  if (d->layers > 1 && d->slice) {
-    static bool once;
-    if (!once) { once = true; D3D12MTL_ERR("layered render target view starting at slice %u: only that slice is bound", d->slice); }
-    d->layers = 1;
-  }
 }
 
 D3D12_HEAP_PROPERTIES Device::custom_heap_properties(UINT nodeMask, D3D12_HEAP_TYPE heapType) const {
   D3D12_HEAP_PROPERTIES p = {};
   p.Type = D3D12_HEAP_TYPE_CUSTOM;
-  p.MemoryPoolPreference = D3D12_MEMORY_POOL_L0; // UMA (features.cpp reports UMA = TRUE, CacheCoherentUMA = TRUE)
+  p.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
   const UINT mask = nodeMask ? nodeMask : 1u;
   p.CreationNodeMask = mask;
   p.VisibleNodeMask = mask;
@@ -432,8 +459,8 @@ D3D12_HEAP_PROPERTIES Device::custom_heap_properties(UINT nodeMask, D3D12_HEAP_T
     p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE;
     break;
   case D3D12_HEAP_TYPE_UPLOAD:
-  case 5 /* D3D12_HEAP_TYPE_GPU_UPLOAD */:
-    // CacheCoherentUMA = TRUE -> WRITE_BACK in L0 per D3D12 GPU Upload Heaps specification.
+  case 5  :
+
     p.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_BACK;
     break;
   case D3D12_HEAP_TYPE_READBACK:
@@ -453,8 +480,8 @@ HRESULT STDMETHODCALLTYPE Device::CreateCommittedResource(const D3D12_HEAP_PROPE
   if (ppv) *ppv = nullptr;
   if (!pHeap || !pDesc) return E_INVALIDARG;
   if (FAILED(GetDeviceRemovedReason())) return GetDeviceRemovedReason();
-  // Validate UMA heap properties: L1 and GPU_UPLOAD (when unsupported) are invalid on UMA.
-  if ((int)pHeap->Type == 5 /* D3D12_HEAP_TYPE_GPU_UPLOAD */) return E_INVALIDARG;
+
+  if ((int)pHeap->Type == 5  ) return E_INVALIDARG;
   if (pHeap->Type == D3D12_HEAP_TYPE_CUSTOM) {
     if (pHeap->MemoryPoolPreference != D3D12_MEMORY_POOL_L0) return E_INVALIDARG;
     if (pHeap->CPUPageProperty != D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE &&
@@ -508,15 +535,16 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC *
     }
     return;
   }
+  const bool nv12 = is_nv12_format(d.Format);
   FormatInfo fi = format_info(d.Format);
-  if (!fi.bytes) {
+  if (!fi.bytes && !nv12) {
     D3D12MTL_ERR("GetCopyableFootprints: unsupported format %u", d.Format);
     if (total) *total = UINT64_MAX;
     return;
   }
   const bool planar_ds = (d.Format == DXGI_FORMAT_D24_UNORM_S8_UINT || d.Format == DXGI_FORMAT_R24G8_TYPELESS ||
                           d.Format == DXGI_FORMAT_D32_FLOAT_S8X24_UINT || d.Format == DXGI_FORMAT_R32G8X24_TYPELESS);
-  const UINT planes = planar_ds ? 2u : 1u;
+  const UINT planes = (planar_ds || nv12) ? 2u : 1u;
   const UINT array = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? 1u : (UINT)d.DepthOrArraySize;
   const UINT per_plane = (UINT)d.MipLevels * array;
   const UINT max_subs = per_plane * planes;
@@ -524,25 +552,25 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC *
     if (total) *total = UINT64_MAX;
     return;
   }
-  const UINT64 pitch_align = planar_ds ? D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT : D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
+  const UINT64 pitch_align = (planar_ds || nv12) ? D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT : D3D12_TEXTURE_DATA_PITCH_ALIGNMENT;
   UINT64 rel_off = 0, end = 0;
   for (UINT i = 0; i < num; i++) {
     UINT sub = first + i;
     if (sub >= max_subs) break;
     UINT plane = sub / per_plane;
     UINT level = sub % d.MipLevels;
-    UINT w = std::max<UINT>(1, (UINT)(d.Width >> level));
-    UINT h = std::max<UINT>(1, d.Height >> level);
+    UINT w = nv12 ? nv12_plane_width(d, plane) : std::max<UINT>(1, (UINT)(d.Width >> level));
+    UINT h = nv12 ? nv12_plane_height(d, plane) : std::max<UINT>(1, d.Height >> level);
     UINT depth = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D ? std::max<UINT>(1, d.DepthOrArraySize >> level) : 1;
-    UINT block = planar_ds ? 1u : fi.block;
-    UINT bpp = planar_ds ? (plane == 0 ? 4u : 1u) : fi.bytes;
-    DXGI_FORMAT fp_fmt = planar_ds ? (plane == 0 ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R8_TYPELESS) : d.Format;
-    UINT bw = (w + block - 1) / block, bh = (h + block - 1) / block; // in blocks
+    UINT block = (planar_ds || nv12) ? 1u : fi.block;
+    UINT bpp = nv12 ? nv12_plane_bpp(plane) : (planar_ds ? (plane == 0 ? 4u : 1u) : fi.bytes);
+    DXGI_FORMAT fp_fmt = nv12 ? nv12_footprint_format(plane) : (planar_ds ? (plane == 0 ? DXGI_FORMAT_R32_TYPELESS : DXGI_FORMAT_R8_TYPELESS) : d.Format);
+    UINT bw = (w + block - 1) / block, bh = (h + block - 1) / block;
     UINT64 row = (UINT64)bw * bpp;
     UINT pitch = (UINT)((row + pitch_align - 1) & ~(pitch_align - 1));
     if (layouts) {
       layouts[i].Offset = base + rel_off;
-      // D3D12 rounds block-compressed footprints up to whole blocks
+
       layouts[i].Footprint = {fp_fmt, block > 1 ? bw * block : w, block > 1 ? bh * block : h, depth, pitch};
     }
     if (num_rows) num_rows[i] = bh;
@@ -553,9 +581,7 @@ void STDMETHODCALLTYPE Device::GetCopyableFootprints(const D3D12_RESOURCE_DESC *
   if (total) *total = end;
 }
 
-} // namespace d3d12mtl
-
-// ---- exports ----
+}
 
 #include "../wine/x64_bridge.hpp"
 
@@ -566,26 +592,18 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, 
   D3D12MTL_X64_FWD(D3D12CreateDevice, pAdapter, MinimumFeatureLevel, riid, ppDevice);
   if (ppDevice) *ppDevice = nullptr;
   log_printf("d3d12mtl: ", "D3D12CreateDevice(adapter %p, minimum feature level %#x)", (void *)pAdapter, MinimumFeatureLevel);
-  if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0 || MinimumFeatureLevel > kMaxFeatureLevel) {
-    D3D12MTL_ERR("D3D12CreateDevice: feature level %#x requested, valid range is 11_0..%#x", MinimumFeatureLevel, kMaxFeatureLevel);
+  const D3D_FEATURE_LEVEL max_fl = max_feature_level();
+  if (MinimumFeatureLevel < D3D_FEATURE_LEVEL_11_0 || MinimumFeatureLevel > max_fl) {
+    D3D12MTL_ERR("D3D12CreateDevice: feature level %#x requested, valid range is 11_0..%#x", MinimumFeatureLevel, max_fl);
     return E_INVALIDARG;
   }
 #ifdef _WIN32
-  if (pAdapter) {
-    // Accept IDXGIAdapter or IDXCoreAdapter without leaking any reference on pAdapter.
-    static constexpr GUID kIdxgiAdapter = {0x2411e7e1, 0x12ac, 0x4ccf, {0xbd, 0x14, 0x97, 0x98, 0xe8, 0x53, 0x4d, 0xc0}};
-    static constexpr GUID kIdxcoreAdapter = {0xf0db4c7f, 0xfe5a, 0x42a2, {0xbd, 0x62, 0xf2, 0xa6, 0xcf, 0x6f, 0xc8, 0x3e}};
-    IUnknown *probe = nullptr;
-    if (SUCCEEDED(pAdapter->QueryInterface(kIdxgiAdapter, (void **)&probe)) && probe) {
-      probe->Release();
-    } else if (SUCCEEDED(pAdapter->QueryInterface(kIdxcoreAdapter, (void **)&probe)) && probe) {
-      probe->Release();
-    } else {
-      return E_INVALIDARG;
-    }
+  {
+    HRESULT ahr = validate_d3d12_adapter(pAdapter);
+    if (FAILED(ahr)) return ahr;
   }
 #endif
-  // Singleton per adapter LUID while a live Device exists (matches D3D12 on Windows).
+
   {
     std::lock_guard<std::mutex> g(device_singleton_lock());
     Device *cur = live_singleton_device();
@@ -604,7 +622,7 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateDevice(IUnknown *pAdapter, 
       return hr;
     }
   }
-  // Capability probe (ppDevice == nullptr): avoid constructing/destroying a Metal device + MTL4Compiler.
+
   if (!ppDevice) return S_FALSE;
   auto *obj = new Device;
   HRESULT hr = obj->init();
@@ -626,7 +644,7 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetDebugInterface(REFIID riid, vo
 }
 
 namespace {
-// CLSID_D3D12SDKConfiguration & CLSID_D3D12DeviceFactory: defined inline so PE builds do not depend on an external GUID archive.
+
 static constexpr GUID kClsidD3D12SDKConfiguration = {
     0x7cda6aca, 0xa03e, 0x49c8, {0x94, 0x58, 0x03, 0x34, 0xd2, 0x0e, 0x07, 0xce}};
 static constexpr GUID kClsidD3D12DeviceFactory = {
@@ -650,7 +668,7 @@ public:
   HRESULT STDMETHODCALLTYPE CreateDevice(IUnknown *adapter, D3D_FEATURE_LEVEL feature_level, REFIID riid,
                                          void **ppvDevice) override {
     if (ppvDevice) *ppvDevice = nullptr;
-    if (feature_level > kMaxFeatureLevel) return E_INVALIDARG;
+    if (feature_level > max_feature_level()) return E_INVALIDARG;
     if (!ppvDevice) return S_FALSE;
     if (flags_ & D3D12_DEVICE_FACTORY_FLAG_DISALLOW_STORING_NEW_DEVICE_AS_SINGLETON) {
       return create_object<Device>(riid, ppvDevice);
@@ -680,12 +698,10 @@ public:
   }
   void STDMETHODCALLTYPE FreeUnusedSDKs() override {}
 };
-} // namespace
+}
 
-// Agility SDK version symbol (619 matches GPTK 4.0b3 d3d12core.dll).
 extern "C" D3D12MTL_EXPORT const UINT D3D12SDKVersion = 619;
 
-// Agility SDK configuration (ID3D12SDKConfiguration1) & ID3D12DeviceFactory via D3D12GetInterface.
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12GetInterface(REFCLSID clsid, REFIID riid, void **ppv) {
   D3D12MTL_X64_FWD(D3D12GetInterface, clsid, riid, ppv);
   if (ppv) *ppv = nullptr;
@@ -729,17 +745,13 @@ extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12EnableExperimentalFeatures(UINT n
 
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid, void **ppv) {
   D3D12MTL_X64_FWD(D3D12CreateRootSignatureDeserializer, data, size, riid, ppv);
-  D3D12MTL_ERR("D3D12CreateRootSignatureDeserializer is not implemented yet");
-  if (ppv) *ppv = nullptr;
-  return E_NOTIMPL;
+  return create_rootsig_deserializer_impl(data, size, riid, ppv, false);
 }
 
 extern "C" D3D12MTL_EXPORT HRESULT WINAPI D3D12CreateVersionedRootSignatureDeserializer(const void *data, SIZE_T size, REFIID riid,
                                                                                        void **ppv) {
   D3D12MTL_X64_FWD(D3D12CreateVersionedRootSignatureDeserializer, data, size, riid, ppv);
-  D3D12MTL_ERR("D3D12CreateVersionedRootSignatureDeserializer is not implemented yet");
-  if (ppv) *ppv = nullptr;
-  return E_NOTIMPL;
+  return create_rootsig_deserializer_impl(data, size, riid, ppv, true);
 }
 
 extern "C" D3D12MTL_EXPORT uint64_t d3d12mtl_debug_backend_calls(void) {

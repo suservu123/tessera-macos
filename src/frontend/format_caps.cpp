@@ -116,7 +116,8 @@ bool is_depth_family_dxgi_format(DXGI_FORMAT f) {
 
 bool is_renderable_rt_format(DXGI_FORMAT f) {
   if (f == DXGI_FORMAT_UNKNOWN || is_typeless_dxgi_format(f) || is_depth_family_dxgi_format(f)) return false;
-  if (f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) return false;
+  if (f == DXGI_FORMAT_R9G9B9E5_SHAREDEXP || f == DXGI_FORMAT_B4G4R4A4_UNORM ||
+      f == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM) return false;
   FormatInfo fi = format_info(f);
   return fi.mtl != 0 && fi.block == 1;
 }
@@ -147,7 +148,7 @@ uint32_t dxgi_format_family(DXGI_FORMAT f) {
   case DXGI_FORMAT_R32G8X24_TYPELESS: case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
   case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS: case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT: return 5;
   case DXGI_FORMAT_R10G10B10A2_TYPELESS: case DXGI_FORMAT_R10G10B10A2_UNORM:
-  case DXGI_FORMAT_R10G10B10A2_UINT: return 6;
+  case DXGI_FORMAT_R10G10B10A2_UINT: case DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM: return 6;
   case DXGI_FORMAT_R11G11B10_FLOAT: return 7;
   case DXGI_FORMAT_R8G8B8A8_TYPELESS: case DXGI_FORMAT_R8G8B8A8_UNORM:
   case DXGI_FORMAT_R8G8B8A8_UNORM_SRGB: case DXGI_FORMAT_R8G8B8A8_UINT:
@@ -184,20 +185,27 @@ uint32_t dxgi_format_family(DXGI_FORMAT f) {
 }
 
 uint32_t msaa_quality_levels(DXGI_FORMAT f, UINT sample_count) {
-  if (sample_count != 1 && sample_count != 2 && sample_count != 4) return 0;
+  if (!is_valid_dxgi_format_enum(f) || f == DXGI_FORMAT_R1_UNORM) return 0;
+  if (sample_count == 1) return 1;
+  if (sample_count != 2 && sample_count != 4 && sample_count != 8) return 0;
+  if (sample_count == 8 && dxgi_format_family(f) == 1) return 0;
   if (is_depth_stencil_dxgi_format(f)) return 1;
-  if (!is_renderable_rt_format(f)) return 0;
-  if (sample_count > 1 && (f == DXGI_FORMAT_R32G32B32A32_UINT || f == DXGI_FORMAT_R32G32B32A32_SINT))
-    return 0;
-  return 1;
+  if (is_renderable_rt_format(f)) return 1;
+  if (is_typeless_dxgi_format(f) && f != DXGI_FORMAT_R32G32B32_TYPELESS && !is_depth_plane_view_only_format(f)) {
+    FormatInfo fi = format_info(f);
+    if (fi.mtl != 0 && fi.block == 1) return 1;
+  }
+  return 0;
 }
 
 bool can_resource_have_depth_stencil(DXGI_FORMAT fmt) {
   return is_depth_stencil_dxgi_format(fmt) || fmt == DXGI_FORMAT_R32G8X24_TYPELESS ||
-         fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R32_TYPELESS || fmt == DXGI_FORMAT_R16_TYPELESS;
+         fmt == DXGI_FORMAT_R24G8_TYPELESS || fmt == DXGI_FORMAT_R32_TYPELESS || fmt == DXGI_FORMAT_R16_TYPELESS ||
+         fmt == DXGI_FORMAT_R32_FLOAT || fmt == DXGI_FORMAT_R16_UNORM;
 }
 
 bool can_resource_have_render_target(DXGI_FORMAT fmt) {
+  if (fmt == DXGI_FORMAT_NV12 || fmt == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM) return true;
   if (is_renderable_rt_format(fmt)) return true;
   if (!is_typeless_dxgi_format(fmt)) return false;
   FormatInfo fi = format_info(fmt);
@@ -206,17 +214,31 @@ bool can_resource_have_render_target(DXGI_FORMAT fmt) {
 
 HRESULT query_dxgi_format_plane_count(DXGI_FORMAT fmt, UINT8 &planes) {
   planes = 0;
-  if (!is_valid_dxgi_format_enum(fmt)) return E_INVALIDARG;
-  if (fmt == DXGI_FORMAT_UNKNOWN) {
-    planes = 0;
+  if (!is_valid_dxgi_format_enum(fmt) || fmt == DXGI_FORMAT_R1_UNORM) return E_INVALIDARG;
+  switch (fmt) {
+  case DXGI_FORMAT_R32G8X24_TYPELESS:
+  case DXGI_FORMAT_D32_FLOAT_S8X24_UINT:
+  case DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS:
+  case DXGI_FORMAT_X32_TYPELESS_G8X24_UINT:
+  case DXGI_FORMAT_R24G8_TYPELESS:
+  case DXGI_FORMAT_D24_UNORM_S8_UINT:
+  case DXGI_FORMAT_R24_UNORM_X8_TYPELESS:
+  case DXGI_FORMAT_X24_TYPELESS_G8_UINT:
+  case DXGI_FORMAT_NV12:
+  case DXGI_FORMAT_NV11:
+  case DXGI_FORMAT_P010:
+  case DXGI_FORMAT_P016:
+  case DXGI_FORMAT_P208:
+    planes = 2;
+    return S_OK;
+  case DXGI_FORMAT_V208:
+  case DXGI_FORMAT_V408:
+    planes = 3;
+    return S_OK;
+  default:
+    planes = 1;
     return S_OK;
   }
-  FormatInfo fi = format_info(fmt);
-  if (!fi.mtl && fmt != DXGI_FORMAT_R32G32B32_TYPELESS && fmt != DXGI_FORMAT_R32G32B32_FLOAT &&
-      fmt != DXGI_FORMAT_R32G32B32_UINT && fmt != DXGI_FORMAT_R32G32B32_SINT)
-    return E_INVALIDARG;
-  planes = is_planar_depth_dxgi_format(fmt) ? 2 : 1;
-  return S_OK;
 }
 
 HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3D12_FORMAT_SUPPORT2 &s2) {
@@ -228,12 +250,33 @@ HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3
   }
   if (!is_valid_dxgi_format_enum(fmt)) return E_FAIL;
 
+  if (fmt == DXGI_FORMAT_SAMPLER_FEEDBACK_MIN_MIP_OPAQUE || fmt == DXGI_FORMAT_SAMPLER_FEEDBACK_MIP_REGION_USED_OPAQUE) {
+    s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_MIP;
+    s2 = D3D12_FORMAT_SUPPORT2_SAMPLER_FEEDBACK;
+    return S_OK;
+  }
+  if (fmt == DXGI_FORMAT_R10G10B10_XR_BIAS_A2_UNORM) {
+    s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_DISPLAY |
+         D3D12_FORMAT_SUPPORT1_CAST_WITHIN_BIT_LAYOUT;
+    return S_OK;
+  }
+  if (fmt == DXGI_FORMAT_NV12) {
+    s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+         D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_GATHER |
+         D3D12_FORMAT_SUPPORT1_RENDER_TARGET | D3D12_FORMAT_SUPPORT1_BLENDABLE |
+         D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW;
+    s2 = D3D12_FORMAT_SUPPORT2_UAV_TYPED_STORE;
+    return S_OK;
+  }
   if (fmt == DXGI_FORMAT_R32G32B32_TYPELESS) {
-    s1 = D3D12_FORMAT_SUPPORT1_BUFFER;
+    s1 = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+         D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_MIP;
     return S_OK;
   }
   if (fmt == DXGI_FORMAT_R32G32B32_FLOAT || fmt == DXGI_FORMAT_R32G32B32_UINT || fmt == DXGI_FORMAT_R32G32B32_SINT) {
-    s1 = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER | D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+    s1 = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_IA_VERTEX_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D |
+         D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_MIP |
+         D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
     return S_OK;
   }
   if (is_depth_plane_view_only_format(fmt)) {
@@ -246,18 +289,22 @@ HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3
 
   FormatInfo fi = format_info(fmt);
   UINT vtx = vertex_format(fmt);
-  if (!fi.mtl && !vtx) return E_FAIL;
+  if (!fi.mtl && !vtx) return S_OK;
 
   if (is_typeless_dxgi_format(fmt)) {
     if (fi.block > 1) {
       s1 = D3D12_FORMAT_SUPPORT1_TEXTURE2D | D3D12_FORMAT_SUPPORT1_TEXTURE3D |
            D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP;
+      s2 = D3D12_FORMAT_SUPPORT2_TILED;
     } else if (is_planar_depth_dxgi_format(fmt)) {
       s1 = D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
-           D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP;
+           D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
+           D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
     } else {
       s1 = D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
-           D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP;
+           D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
+           D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET;
+      s2 = D3D12_FORMAT_SUPPORT2_TILED;
     }
     return S_OK;
   }
@@ -275,6 +322,7 @@ HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3
       s1 |= D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
             D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE_COMPARISON | D3D12_FORMAT_SUPPORT1_SHADER_GATHER |
             D3D12_FORMAT_SUPPORT1_SHADER_GATHER_COMPARISON | D3D12_FORMAT_SUPPORT1_MULTISAMPLE_LOAD;
+      s2 |= D3D12_FORMAT_SUPPORT2_TILED;
     }
     return S_OK;
   }
@@ -284,15 +332,25 @@ HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3
           D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
           D3D12_FORMAT_SUPPORT1_SHADER_LOAD | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE |
           D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
+    s2 |= D3D12_FORMAT_SUPPORT2_TILED;
     return S_OK;
   }
 
   s1 |= D3D12_FORMAT_SUPPORT1_BUFFER | D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
         D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE | D3D12_FORMAT_SUPPORT1_MIP |
         D3D12_FORMAT_SUPPORT1_SHADER_LOAD;
+  s2 |= D3D12_FORMAT_SUPPORT2_TILED;
 
   if (fmt == DXGI_FORMAT_R9G9B9E5_SHAREDEXP) {
     s1 |= D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
+    return S_OK;
+  }
+  if (fmt == DXGI_FORMAT_B4G4R4A4_UNORM) {
+    s1 = D3D12_FORMAT_SUPPORT1_TEXTURE1D | D3D12_FORMAT_SUPPORT1_TEXTURE2D |
+         D3D12_FORMAT_SUPPORT1_TEXTURE3D | D3D12_FORMAT_SUPPORT1_TEXTURECUBE |
+         D3D12_FORMAT_SUPPORT1_MIP | D3D12_FORMAT_SUPPORT1_SHADER_LOAD |
+         D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE | D3D12_FORMAT_SUPPORT1_SHADER_GATHER;
+    s2 = D3D12_FORMAT_SUPPORT2_TILED;
     return S_OK;
   }
 
@@ -327,4 +385,4 @@ HRESULT query_dxgi_format_support(DXGI_FORMAT fmt, D3D12_FORMAT_SUPPORT1 &s1, D3
   return S_OK;
 }
 
-} // namespace d3d12mtl
+}

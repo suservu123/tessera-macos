@@ -1,9 +1,3 @@
-// M4 ResolveSubresource(Region): a 4x multisampled target with a triangle whose diagonal edge
-// leaves partly covered pixels (black outside, 0.5 grey inside) is resolved
-//  1. into a render-target texture (resolved by the pass directly),
-//  2. into a texture without render-target use (resolved into scratch, then copied),
-//  3. by ResolveSubresourceRegion: its top-left 16x16 into (8, 8) of a cleared texture.
-// Inside pixels must be grey, outside black, edge pixels in between (averaged samples).
 #include "test_common.hpp"
 #include "missinginput_ps.h"
 #include "missinginput_vs.h"
@@ -31,7 +25,7 @@ int main() {
   ID3D12PipelineState *pso = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso));
 
-  const float verts[6] = {-1, 1, 1, 1, -1, -1}; // top-left half, diagonal edge
+  const float verts[6] = {-1, 1, 1, 1, -1, -1};
   ID3D12Resource *vb = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, sizeof(verts), D3D12_RESOURCE_STATE_GENERIC_READ);
   void *vp = nullptr;
   HR(vb->Map(0, nullptr, &vp));
@@ -97,8 +91,7 @@ int main() {
   }
   g.submit_and_wait();
 
-  // Pixel centre (x+0.5, y+0.5): inside when x + y + 1 < W - 1 or so; judge only clear cases.
-  auto expect = [&](int x, int y) { // 0 outside, 128 inside, -1 edge (in between)
+  auto expect = [&](int x, int y) {
     const int s = x + y;
     return s < W - 2 ? 128 : s > W ? 0 : -1;
   };
@@ -112,7 +105,7 @@ int main() {
         const uint8_t *p = m + fp.Offset + y * fp.Footprint.RowPitch + x * 4;
         int want;
         if (i == 2) {
-          if (x < 8 || y < 8 || x >= 24 || y >= 24) want = 255; // the white clear
+          if (x < 8 || y < 8 || x >= 24 || y >= 24) want = 255;
           else want = expect(x - 8, y - 8);
         } else
           want = expect(x, y);

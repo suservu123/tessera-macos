@@ -38,7 +38,7 @@ void compiler_signal_handler(int sig, siginfo_t *si, void *uc) {
   raise(sig);
 }
 
-} // namespace
+}
 
 void install_compiler_guard() {
   std::call_once(g_guard_once, [] {
@@ -70,4 +70,4 @@ bool run_compiler_guarded(const std::function<bool()> &fn, std::string &error_ou
   return ok;
 }
 
-} // namespace d3d12mtl::backend
+}

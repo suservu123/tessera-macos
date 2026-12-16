@@ -1,9 +1,3 @@
-// D3D12MTL_CRASH_INFO=1 (debugging): a vectored exception handler that logs access violations and
-// other hardware faults (the first 4) with registers, the faulting module and offset, the code bytes,
-// return addresses found on the stack, and 64 bytes at each register that points to readable memory.
-// Unlike WINEDEBUG=+seh it costs nothing until a fault, so timing-dependent crashes still happen
-// (Expedition 33's Nanite streaming quit hid under +seh). Written to <STEAMPLAY_LOG>.crash.
-// Included by dxgi.cpp.
 #pragma once
 #include <windows.h>
 
@@ -11,8 +5,6 @@
 
 namespace crash_info {
 
-// To <STEAMPLAY_LOG>.crash (a Unix path seen through drive Z:; a game's stderr goes nowhere under
-// Wine), else stderr.
 inline void log(const char *text) {
   static FILE *f = [] {
     char e[1024], path[1100];
@@ -80,7 +72,7 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS *ep) {
   for (int i = 0; i < 16; i++)
     if (i != 7) hex(names[i], (const void *)r[i], 192);
   hex("rsp", (const void *)c->Rsp, 192);
-  // Return addresses: stack words that point into a loaded module's code.
+
   const DWORD64 *sp = (const DWORD64 *)c->Rsp;
   o = snprintf(line, sizeof(line), "crash: stack");
   int found = 0;
@@ -89,7 +81,7 @@ inline LONG CALLBACK handler(EXCEPTION_POINTERS *ep) {
     if (sp[i] < 0x10000 || !GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)sp[i], &m) ||
         !m || sp[i] <= (DWORD64)m)
       continue;
-    MEMORY_BASIC_INFORMATION mbi; // code only
+    MEMORY_BASIC_INFORMATION mbi;
     if (!VirtualQuery((const void *)sp[i], &mbi, sizeof(mbi)) ||
         !(mbi.Protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
       continue;
@@ -110,7 +102,7 @@ inline void install() {
   HMODULE self = nullptr;
   GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                      reinterpret_cast<LPCWSTR>(&handler), &self);
-  AddVectoredExceptionHandler(1, handler); // no log here: DllMain holds the loader lock, and logging loads d3d12.dll
+  AddVectoredExceptionHandler(1, handler);
 }
 
-} // namespace crash_info
+}

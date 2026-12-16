@@ -1,7 +1,3 @@
-// Shared Metal 4 safety helpers (MUL-04):
-//  - Safe flock-guarded cleanup of macOS Metal's LMDB archiveUsage.db (>= 768 KB) and stale gpuarchiver-* dirs.
-//  - Per-MTLDevice shared MTL4Compiler lookup/registration via Objective-C associated object.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
 #include <dirent.h>
@@ -57,7 +53,6 @@ static inline void tessera_cleanup_metal_archive_usage_db_once(void) {
   int fd = open(lock_path, O_CREAT | O_RDWR | O_CLOEXEC, 0644);
   if (fd < 0) return;
 
-  // Only prune when we are the sole active Metal process (non-blocking LOCK_EX succeeds).
   if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
     char db_dir[PATH_MAX], data_mdb[PATH_MAX];
     if (snprintf(db_dir, sizeof(db_dir), "%s/archiveUsage.db", metal_dir) < (int)sizeof(db_dir) &&
@@ -67,9 +62,7 @@ static inline void tessera_cleanup_metal_archive_usage_db_once(void) {
         tessera_rmdir_recursive(db_dir);
       }
     }
-    // Remove orphaned gpuarchiver-* temp dirs. Top-level cache/metal dirs use a 1-hour age guard;
-    // com.apple.gpuarchiver subdirs use a 60s guard since LOCK_EX proves no other Tessera/Wine
-    // Metal process is active.
+
     const time_t now = time(NULL);
     char archiver_dir[PATH_MAX], wine_archiver_dir[PATH_MAX];
     const int has_arch = snprintf(archiver_dir, sizeof(archiver_dir), "%s/com.apple.gpuarchiver", cache_dir) < (int)sizeof(archiver_dir);
@@ -99,7 +92,7 @@ static inline void tessera_cleanup_metal_archive_usage_db_once(void) {
       closedir(d);
     }
   }
-  // Hold a shared lock for the lifetime of this process so concurrent Metal processes skip pruning.
+
   (void)flock(fd, LOCK_SH);
 }
 

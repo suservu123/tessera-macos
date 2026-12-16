@@ -28,7 +28,7 @@ enum SM50_BINDING_INDEX: uint32_t {
   SM50_BINDING_INDEX_DRAW_ARGUMENTS = 4,
   SM50_BINDING_INDEX_INDIRECT_ARGUMENTS = 4,
   SM50_BINDING_INDEX_STREAM_OUTPUT0 = 5,
-  /* For multiple stages in the same shader function */
+
   SM50_BINDING_INDEX_CONSTANT_BUFFER2 = 6,
   SM50_BINDING_INDEX_ARGUMENT_TABLE2 = 7,
 
@@ -50,13 +50,7 @@ enum MTL_SM50_SHADER_ARGUMENT_FLAG : uint32_t {
 
 struct MTL_SM50_SHADER_ARGUMENT {
   SM50BindingType Type;
-  /**
-  bind point of it's corresponding resource space
-  constant buffer:    cb1 -> 1
-  srv:                t10 -> 10
-  uav:                u0  -> 0
-  sampler:            s2  -> 2
-  */
+
   uint32_t SM50BindingSlot;
   enum MTL_SM50_SHADER_ARGUMENT_FLAG Flags;
   uint32_t StructurePtrOffset;
@@ -109,9 +103,7 @@ struct MTL_SHADER_REFLECTION {
     struct MTL_TESSELLATOR_REFLECTION Tessellator;
     struct MTL_GEOMETRY_SHADER_REFLECTION GeometryShader;
     struct MTL_POST_TESSELLATOR_REFLECTION PostTessellator;
-    /**
-    \deprecated for compatibility, use PixelShader.ValidRenderTargets instead
-     */
+
     uint32_t PSValidRenderTargets;
     struct MTL_PIXEL_SHADER_REFLECTION PixelShader;
   };
@@ -253,7 +245,7 @@ struct SM50_SHADER_PSO_PIXEL_SHADER_DATA {
   bool dual_source_blending;
   bool disable_depth_output;
   uint32_t unorm_output_reg_mask;
-  /** MTLPixelFormat */
+
   uint32_t pixel_formats[8];
 };
 
@@ -261,7 +253,7 @@ struct SM50_IA_INPUT_ELEMENT {
   uint32_t reg;
   uint32_t slot;
   uint32_t aligned_byte_offset;
-  /** MTLAttributeFormat */
+
   uint32_t format;
   uint32_t step_function: 1;
   uint32_t step_rate: 31;

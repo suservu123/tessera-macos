@@ -1,6 +1,3 @@
-// M4 SV_CullDistance (Elden Ring's LOD meshes): Metal Shader Converter drops it, so both LODs drew and fought. The
-// back end rewrites it as a clip distance: the left half (cull distance -1 at all vertices) must stay black, the right
-// half green.
 #include "test_common.hpp"
 #include "culldist_ps.h"
 #include "culldist_vs.h"
@@ -27,7 +24,6 @@ int main() {
   HRESULT hr = g.dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso);
   CHECK(SUCCEEDED(hr) && pso, "pipeline with SV_CullDistance is created (hr %08x)", (unsigned)hr);
   if (!pso) return finish("m4_culldist");
-
 
   const UINT W = 64, H = 64;
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};

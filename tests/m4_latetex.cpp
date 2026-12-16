@@ -1,11 +1,3 @@
-// M4 late passes after a barrier that orders vertex work (D3D12MTL_LATE_FORCE): K times in one list,
-//   1. pass P: a slow pixel shader writes a full-screen triangle's positions into X[k] (4x1, zero before);
-//   2. barrier X[k] RENDER_TARGET -> ALL_SHADER_RESOURCE (vertex consumers too);
-//   3. pass N: a vertex shader reads X[k] as a texture, green into Y[k].
-// N starts its vertex stage early (a late pass), so its draw must wait mid-pass for P (a queue barrier before the
-// first draw whose vertex shader reads resources). Every pixel of every Y[k] must be green.
-// LATETEX_MID=1: a pass M (red into Z, its vertex shader reads nothing) between P and N, and a barrier before N that
-// orders fragment work only: N is a late pass after a late pass and must still wait (the barrier M owed).
 #include "test_common.hpp"
 #include <utility>
 #include "fullscreen_ps.h"

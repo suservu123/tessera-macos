@@ -1,7 +1,3 @@
-// M4 root signature compatibility remapping test: verifies binding a specialized root signature
-// (reordered subset tables, combined->split multi-range table, and switching back to the PSO's
-// own uber root signature mid-command-list) against a compute PSO compiled with an uber root
-// signature (RE Engine / DMC5 pattern), with zero backend calls during command-list recording.
 #include "test_common.hpp"
 #include "compute_cs.h"
 
@@ -10,13 +6,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // Uber root signature passed to CreateComputePipelineState (matches RE Engine's generic compute RS + b0/u1):
-  //   [0] TABLE CBV(b1..b14) (unused)
-  //   [1] TABLE SRV(t0..t63)
-  //   [2] TABLE UAV(u0..u7)
-  //   [3] TABLE SMP(s0..s15) (unused)
-  //   [4] CONSTANTS b0 (2 x 32-bit)
-  //   [5] ROOT UAV u1
   D3D12_DESCRIPTOR_RANGE r_cbv = {D3D12_DESCRIPTOR_RANGE_TYPE_CBV, 14, 1, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
   D3D12_DESCRIPTOR_RANGE r_srv = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 64, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
   D3D12_DESCRIPTOR_RANGE r_uav = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 8, 0, 0, D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND};
@@ -38,11 +27,6 @@ int main() {
   ID3D12RootSignature *rs_uber = make_root_signature(g.dev, uber_d);
   CHECK(rs_uber != nullptr, "uber compute root signature");
 
-  // Specialized RS A (RE Engine fastCopy order):
-  //   [0] TABLE UAV(u0)
-  //   [1] TABLE SRV(t0)
-  //   [2] ROOT UAV u1
-  //   [3] CONSTANTS b0 (2 x 32-bit)
   D3D12_DESCRIPTOR_RANGE r_uav1 = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
   D3D12_DESCRIPTOR_RANGE r_srv1 = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
   D3D12_ROOT_PARAMETER spec_p[4] = {};
@@ -58,10 +42,6 @@ int main() {
   ID3D12RootSignature *rs_spec = make_root_signature(g.dev, spec_d);
   CHECK(rs_spec != nullptr, "specialized reordered compute root signature");
 
-  // Specialized RS B (combined multi-range table -> split uber tables):
-  //   [0] CONSTANTS b0 (2 x 32-bit)
-  //   [1] TABLE { SRV(t0) @ off 0, UAV(u0) @ off 1 }
-  //   [2] ROOT UAV u1
   D3D12_DESCRIPTOR_RANGE comb_r[2] = {
       {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
       {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1},
@@ -101,8 +81,6 @@ int main() {
   for (UINT i = 0; i < N; i++) in[i] = i * 2 + 5;
   input->Unmap(0, nullptr);
 
-  // Heap layout:
-  //   [0] SRV(input), [1] UAV(out_a), [2] SRV(input), [3] UAV(out_b), [4] UAV(out_c)
   D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 5, D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE};
   ID3D12DescriptorHeap *heap = nullptr;
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap));
@@ -133,27 +111,24 @@ int main() {
   g.list->SetPipelineState(pso);
   g.list->SetDescriptorHeaps(1, &heap);
 
-  // Test A: RE Engine reordered subset RS ([0]=UAV, [1]=SRV, [2]=root u1, [3]=constants b0)
   g.list->SetComputeRootSignature(rs_spec);
-  g.list->SetComputeRootDescriptorTable(0, gh_at(1)); // u0 -> out_a
-  g.list->SetComputeRootDescriptorTable(1, gh_at(0)); // t0 -> input
+  g.list->SetComputeRootDescriptorTable(0, gh_at(1));
+  g.list->SetComputeRootDescriptorTable(1, gh_at(0));
   g.list->SetComputeRootUnorderedAccessView(2, dir_a->GetGPUVirtualAddress());
   const UINT ka[2] = {3, 17};
   g.list->SetComputeRoot32BitConstants(3, 2, ka, 0);
   g.list->Dispatch(N / 64, 1, 1);
 
-  // Test B: combined multi-range table RS ({t0 @ 0, u0 @ 1} -> split uber tables [1] & [2]) without re-binding PSO
   g.list->SetComputeRootSignature(rs_comb);
   const UINT kb[2] = {7, 29};
   g.list->SetComputeRoot32BitConstants(0, 2, kb, 0);
-  g.list->SetComputeRootDescriptorTable(1, gh_at(2)); // [2]=SRV(input), [3]=UAV(out_b)
+  g.list->SetComputeRootDescriptorTable(1, gh_at(2));
   g.list->SetComputeRootUnorderedAccessView(2, dir_a->GetGPUVirtualAddress());
   g.list->Dispatch(N / 64, 1, 1);
 
-  // Test C: switch back to uber RS on same command list without re-binding PSO
   g.list->SetComputeRootSignature(rs_uber);
-  g.list->SetComputeRootDescriptorTable(1, gh_at(0)); // t0 -> input
-  g.list->SetComputeRootDescriptorTable(2, gh_at(4)); // u0 -> out_c
+  g.list->SetComputeRootDescriptorTable(1, gh_at(0));
+  g.list->SetComputeRootDescriptorTable(2, gh_at(4));
   const UINT kc[2] = {11, 3};
   g.list->SetComputeRoot32BitConstants(4, 2, kc, 0);
   g.list->SetComputeRootUnorderedAccessView(5, dir_a->GetGPUVirtualAddress());

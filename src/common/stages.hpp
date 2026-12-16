@@ -1,7 +1,3 @@
-// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// MTLStages / MTL4VisibilityOptions bit values (Metal/MTLCommandEncoder.h, MTL4CommandEncoder.h),
-// usable on the PE side without Metal headers. backend.mm static_asserts each one.
 #pragma once
 #include <cstdint>
 
@@ -16,9 +12,9 @@ constexpr uint64_t Dispatch = 1ull << 27;
 constexpr uint64_t Blit = 1ull << 28;
 constexpr uint64_t AccelerationStructure = 1ull << 29;
 constexpr uint64_t MachineLearning = 1ull << 30;
-constexpr uint64_t All = 0x7fffffffffffffffull; // NSIntegerMax
+constexpr uint64_t All = 0x7fffffffffffffffull;
 
 constexpr uint32_t VisibilityNone = 0;
 constexpr uint32_t VisibilityDevice = 1u << 0;
 constexpr uint32_t VisibilityResourceAlias = 1u << 1;
-} // namespace d3d12mtl::mtlstage
+}

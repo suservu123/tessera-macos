@@ -1,6 +1,3 @@
-/* steam_probe.exe: checks the Steam API path of the Linux engine (tools/linux-engine/run.sh -a APPID). Loads a game's
- * steam_api64.dll (argument 1, else steam_api64.dll beside the program), calls SteamAPI_Init and prints whether the
- * user is logged on and the Steam ID. SPDX-License-Identifier: LGPL-2.1-or-later */
 #include <stdint.h>
 #include <stdio.h>
 #include <windows.h>
@@ -11,7 +8,6 @@ typedef BOOL(__cdecl *logged_fn)(void *);
 typedef uint64_t(__cdecl *id_fn)(void *);
 typedef void(__cdecl *shutdown_fn)(void);
 
-/* Steam's steam.exe starts the program without our console: results also go to C:\\steam_probe.log */
 static FILE *g_log;
 #define printf(...) do { fprintf(stdout, __VA_ARGS__); if (g_log) { fprintf(g_log, __VA_ARGS__); fflush(g_log); } } while (0)
 

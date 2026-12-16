@@ -1,5 +1,3 @@
-// Inline RayQuery (DXR 1.1 / SM 6.5) test shader.
-// Root signature: table { t0 = TLAS, u0 = RWStructuredBuffer<float> }
 RaytracingAccelerationStructure g_scene : register(t0);
 RWStructuredBuffer<float> g_out : register(u0);
 

@@ -1,4 +1,3 @@
-// Shared scaffolding for the d3d12mtl tests (native macOS and Windows/Wine builds).
 #pragma once
 #ifdef _WIN32
 #include <windows.h>
@@ -33,7 +32,6 @@ static int failures = 0;
     if (FAILED(hr_)) { printf("FAIL: %s -> %#x\n", #x, (unsigned)hr_); fflush(stdout); return 1; } \
   } while (0)
 
-// MSVC returns structs from COM methods through a hidden pointer; mingw spells that out.
 static inline D3D12_CPU_DESCRIPTOR_HANDLE cpu_start(ID3D12DescriptorHeap *h) {
 #if defined(_WIN32) && !defined(_MSC_VER)
   D3D12_CPU_DESCRIPTOR_HANDLE r;
@@ -81,7 +79,6 @@ static inline ID3D12Resource *make_buffer(ID3D12Device *dev, D3D12_HEAP_TYPE typ
   return r;
 }
 
-// Device, direct queue, allocator, list (closed), fence.
 struct Gpu {
   ID3D12Device *dev = nullptr;
   ID3D12CommandQueue *queue = nullptr;
@@ -108,7 +105,7 @@ struct Gpu {
     alloc->Reset();
     list->Reset(alloc, nullptr);
   }
-  // Close, submit, wait for the GPU.
+
   void submit_and_wait() {
     list->Close();
     ID3D12CommandList *l[] = {list};
@@ -116,7 +113,7 @@ struct Gpu {
     queue->Signal(fence, ++value);
     fence->SetEventOnCompletion(value, nullptr);
   }
-  // Wait for everything submitted so far.
+
   void flush() {
     queue->Signal(fence, ++value);
     fence->SetEventOnCompletion(value, nullptr);

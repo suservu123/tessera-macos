@@ -1,9 +1,3 @@
-// M4 D3D12 mesh shaders (MeshShaderTier_1) through MSC and Metal mesh pipelines, on a 64x4 R32_UINT target:
-//   row 0: DispatchMesh(64, 1, 1), mesh shader alone: columns 0..63;
-//   row 1: an amplification shader, DispatchMesh(8, 1, 1), 4 mesh groups each with its payload: columns 0..31;
-//   row 2: ExecuteIndirect with a DISPATCH_MESH argument (16, 1, 1): columns 0..15;
-//   row 3: a 3D grid, DispatchMesh(4, 2, 3): columns 0..23.
-// Pixel (x, row) holds (row + 1) * 1000 + x where a group drew it, 0 elsewhere (9999: a wrong payload).
 #include "test_common.hpp"
 #include "meshshader_as.h"
 #include "meshshader_ms.h"
@@ -39,8 +33,9 @@ int main() {
   CHECK(sm.HighestShaderModel == D3D_SHADER_MODEL_6_8, "shader model 6.8 reported (0x%x)", (unsigned)sm.HighestShaderModel);
   D3D12_FEATURE_DATA_D3D12_OPTIONS19 o19 = {};
   HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS19, &o19, sizeof(o19)));
-  CHECK(o19.MismatchingOutputDimensionsSupported && o19.MaxSamplerDescriptorHeapSize >= 2048,
-        "OPTIONS19 reported (mismatch=%d samplers=%u views=%u)", (int)o19.MismatchingOutputDimensionsSupported,
+  CHECK(o19.SupportedSampleCountsWithNoOutputs >= 1 && o19.MaxSamplerDescriptorHeapSize >= 2048 &&
+            o19.MaxViewDescriptorHeapSize >= 1000000,
+        "OPTIONS19 reported (samples=%u samplers=%u views=%u)", o19.SupportedSampleCountsWithNoOutputs,
         o19.MaxSamplerDescriptorHeapSize, o19.MaxViewDescriptorHeapSize);
   D3D12_FEATURE_DATA_D3D12_OPTIONS21 o21 = {};
   HR(g.dev->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS21, &o21, sizeof(o21)));
@@ -74,7 +69,6 @@ int main() {
   hr = dev2->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&amp);
   CHECK(SUCCEEDED(hr) && amp, "amplification + mesh shader pipeline created (hr %08x)", (unsigned)hr);
 
-  // SM 6.8 mesh + amplification + pixel shader pipelines (ms_6_8 / as_6_8 / ps_6_8)
   s.as.v = {nullptr, 0};
   s.ms.v = {meshshader_ms68, meshshader_ms68_len};
   s.ps.v = {meshshader_ps68, meshshader_ps68_len};

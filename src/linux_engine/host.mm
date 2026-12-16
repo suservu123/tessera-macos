@@ -1,15 +1,3 @@
-// Tessera on the Linux engine: the host plugin (arm64 macOS). SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// The Linux engine (voile-lkd: LKD + FEX's Darwin port) runs an x86-64 Linux Wine inside native macOS processes, so
-// games whose Easy Anti-Cheat has a Linux module run with it on. There, our PE front end (d3d12.dll, x86-64) calls
-// its unix library, d3d12.so for x86-64 Linux (src/linux_engine/guest.c), which hands every call to this plugin
-// through one FEX thunk. fexdarwin-run loads the plugin at startup (FEXDARWIN_THUNKS) and calls
-// fexdarwin_thunk_init; the plugin runs the Metal backend in the game's own process, on the calling thread.
-//
-// Guest address g is host address base + g. Calls carry guest pointers (command streams, shader bytecode, root
-// signature tables): each call's struct is copied, its pointers translated, the backend called, and the struct copied
-// back with the guest's pointers restored. Memory the PE side reads or writes (shared buffers) is mapped by guest.c
-// and handed to the backend through d3d12mtl_host_hooks, so the cpu_address the backend hands back is a guest address.
 #include "d3d12mtl_abi.h"
 
 #include <CommonCrypto/CommonDigest.h>
@@ -27,7 +15,6 @@ extern "C" uint32_t d3d12mtl_present_to_memory(uint64_t queue, uint64_t texture,
 extern "C" uint32_t d3d12mtl_present_wait(uint64_t queue, uint64_t value);
 extern "C" void d3d12mtl_present_forget(void *mem);
 
-// fexdarwin-run's plugin interface (its fexdarwin_thunks.h, API version 1), declared here as the ABI facts it is.
 extern "C" {
 struct fexdarwin_thunk_api {
   uint32_t version;
@@ -46,20 +33,16 @@ namespace {
 fexdarwin_thunk_api g_api;
 
 template <class T = void> T *host(uint64_t guest) { return guest ? (T *)(uintptr_t)(g_api.guest_base + guest) : nullptr; }
-uint64_t hp(uint64_t guest) { return guest ? g_api.guest_base + guest : 0; } // a guest pointer field, as a host one
+uint64_t hp(uint64_t guest) { return guest ? g_api.guest_base + guest : 0; }
 
-// Shared buffers live in guest memory, so the PE side reaches them. guest.c maps it (anonymous, one host page more
-// than needed) before each shared BUFFER_CREATE and passes the mapping with the call; alloc_shared hands its 16 KiB
-// aligned part to Metal (newBufferWithBytesNoCopy needs host-page alignment). Metal frees buffers on any thread, after
-// the GPU is done with them, so freed mappings queue up here and guest.c unmaps them (tessera_reclaim_v1).
 constexpr uint64_t kHostPage = 16384;
 struct Mapping {
-  uint64_t orig, len; // guest
+  uint64_t orig, len;
 };
 thread_local Mapping t_prealloc{};
 thread_local bool t_prealloc_used = false;
 std::mutex g_maps_lock;
-auto *g_maps = new std::unordered_map<uint64_t, Mapping>; // aligned guest address -> mapping
+auto *g_maps = new std::unordered_map<uint64_t, Mapping>;
 auto *g_freed = new std::vector<Mapping>;
 
 void *alloc_shared(uint64_t size) {
@@ -86,7 +69,6 @@ uint64_t pe_address(const void *p) {
 }
 const d3d12mtl_host_hooks g_hooks = {1, 16384, alloc_shared, free_shared, pe_address};
 
-// Copy the guest's struct, let fix() translate its pointers, call, copy it back with the guest's pointers kept.
 template <class T, class Fix> uint32_t call_copied(uint32_t code, uint64_t guest, Fix fix) {
   T *g = host<T>(guest);
   if (!g) return D3DMTL_E_INVALIDARG;
@@ -194,14 +176,13 @@ uint32_t dispatch(uint32_t code, uint64_t guest) {
     return call_copied<d3dmtl_texture_subresource_io>(code, guest, TexSubresourceIO{});
   case D3DMTL_CALL_DEVICE_CREATE:
   case D3DMTL_CALL_ADAPTER_INFO: return call_copied<d3dmtl_device_create>(code, guest, DeviceCreate{});
-  default: return d3d12mtl_backend_call(code, host(guest)); // no pointers in the struct
+  default: return d3d12mtl_backend_call(code, host(guest));
   }
 }
 
-// The guest's call record (src/linux_engine/guest.c).
 struct BridgeCall {
   uint64_t code, params, ret;
-  uint64_t map, map_len; // BUFFER_CREATE: guest memory for a shared buffer; map_len 0 on return when it was not used
+  uint64_t map, map_len;
 };
 
 void call_thunk(uint64_t guest_args) {
@@ -218,7 +199,6 @@ void call_thunk(uint64_t guest_args) {
   c->ret = dispatch((uint32_t)c->code, c->params);
 }
 
-// Mappings of freed shared buffers, for guest.c to unmap.
 struct BridgeReclaim {
   uint64_t count;
   uint64_t maps[64][2];
@@ -238,11 +218,9 @@ void reclaim_thunk(uint64_t guest_args) {
   r->count = n;
 }
 
-// guest.c's present record. op 0: copy the back buffer into a wsd frame (guest memory) and wait for the GPU;
-// op 1: the same without the wait, fence = the value to wait for; op 2: wait for fence; op 3: forget the frame at mem.
 struct BridgePresent {
   uint64_t op, queue, texture, mem, size, stride, width, height, ret;
-  uint64_t format; // the frame's layout, as a Metal pixel format
+  uint64_t format;
   uint64_t fence;
 };
 
@@ -267,7 +245,7 @@ void present_thunk(uint64_t guest_args) {
 
 fexdarwin_thunk_export g_exports[3];
 
-} // namespace
+}
 
 extern "C" __attribute__((visibility("default"))) const fexdarwin_thunk_export *
 fexdarwin_thunk_init(const fexdarwin_thunk_api *api, size_t *count) {
@@ -276,7 +254,7 @@ fexdarwin_thunk_init(const fexdarwin_thunk_api *api, size_t *count) {
     return nullptr;
   }
   g_api = *api;
-  // guest.c's thunk bytes are the SHA-256 of these names
+
   static const char kCall[] = "tessera_d3d12_call_v1", kPresent[] = "tessera_present_v1",
                     kReclaim[] = "tessera_reclaim_v1";
   CC_SHA256(kCall, (CC_LONG)strlen(kCall), g_exports[0].sha256);

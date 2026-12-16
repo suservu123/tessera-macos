@@ -1,7 +1,3 @@
-// M4 UMA texture test: GetCustomHeapProperties, Shared CPU-visible textures (committed & placed),
-// WriteToSubresource / ReadFromSubresource (full, sub-box, BC3 small mip), texture Map/Unmap
-// (both nullptr for WriteToSubresource and non-null pointer staging on Shared and Private textures),
-// and CommandList::ClearState.
 #include "test_common.hpp"
 #include <algorithm>
 #include <vector>
@@ -30,7 +26,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // 1. GetCustomHeapProperties on UMA adapter
   D3D12_HEAP_PROPERTIES hp_def = custom_heap(g.dev, 0, D3D12_HEAP_TYPE_DEFAULT);
   D3D12_HEAP_PROPERTIES hp_up = custom_heap(g.dev, 0, D3D12_HEAP_TYPE_UPLOAD);
   D3D12_HEAP_PROPERTIES hp_rb = custom_heap(g.dev, 1, D3D12_HEAP_TYPE_READBACK);
@@ -45,7 +40,6 @@ int main() {
             hp_rb.CPUPageProperty == D3D12_CPU_PAGE_PROPERTY_WRITE_BACK && hp_rb.VisibleNodeMask == 1,
         "GetCustomHeapProperties(READBACK) -> CUSTOM/L0/WRITE_BACK");
 
-  // 2. Shared custom-heap texture: Map(nullptr) + WriteToSubresource (full + sub-box) + ReadFromSubresource + GPU copy
   const UINT W = 16, H = 16;
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -63,14 +57,13 @@ int main() {
   for (UINT y = 0; y < H; y++)
     for (UINT x = 0; x < W; x++) src[y * W + x] = 0xff000000u | (y << 8) | x;
   HR(shared_tex->WriteToSubresource(0, nullptr, src.data(), W * 4, W * H * 4));
-  // Patch a 4x4 sub-box at (4, 4)
+
   uint32_t patch[16];
   for (int i = 0; i < 16; i++) patch[i] = 0xff112233u + (uint32_t)i;
   D3D12_BOX box = {4, 4, 0, 8, 8, 1};
   HR(shared_tex->WriteToSubresource(0, &box, patch, 4 * 4, 16 * 4));
   shared_tex->Unmap(0, nullptr);
 
-  // Verify via ReadFromSubresource
   std::vector<uint32_t> got(W * H, 0);
   HR(shared_tex->ReadFromSubresource(got.data(), W * 4, W * H * 4, 0, nullptr));
   UINT bad_cpu = 0;
@@ -82,13 +75,12 @@ int main() {
   }
   CHECK(bad_cpu == 0, "Shared texture WriteToSubresource + sub-box + ReadFromSubresource exact (%u wrong)", bad_cpu);
 
-  // Verify GPU sees the exact CPU-uploaded shared texture via CopyTextureRegion -> readback buffer
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp = {};
   UINT64 rb_bytes = 0;
   g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &rb_bytes);
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, rb_bytes, D3D12_RESOURCE_STATE_COPY_DEST);
   g.begin();
-  // Also test ClearState mid-command-list before recording the copy
+
   g.list->ClearState(nullptr);
   D3D12_TEXTURE_COPY_LOCATION rdst = {rb, D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT, {}};
   rdst.PlacedFootprint = fp;
@@ -109,7 +101,6 @@ int main() {
   rb->Unmap(0, nullptr);
   CHECK(bad_gpu == 0, "GPU CopyTextureRegion after WriteToSubresource + ClearState exact (%u wrong)", bad_gpu);
 
-  // 3. Texture Map(&ptr) + write + Unmap + Map(&ptr2) readback on ROW_MAJOR CUSTOM heap, and opaque/DEFAULT rejection
   {
     void *opaque_ptr = nullptr;
     CHECK(shared_tex->Map(0, nullptr, &opaque_ptr) == E_INVALIDARG && opaque_ptr == nullptr,
@@ -144,7 +135,6 @@ int main() {
     t->Release();
   }
 
-  // 4. Placed texture inside a CPU-visible CUSTOM heap
   D3D12_RESOURCE_ALLOCATION_INFO ai = alloc_info(g.dev, &td);
   D3D12_HEAP_DESC hd = {};
   hd.SizeInBytes = ai.SizeInBytes < 65536 ? 65536 : ai.SizeInBytes;
@@ -163,7 +153,6 @@ int main() {
   placed_tex->Release();
   heap->Release();
 
-  // 5. BC3_UNORM 8x8 mip chain (including 2x2 mip level 2)
   D3D12_RESOURCE_DESC bc = td;
   bc.Width = 8;
   bc.Height = 8;

@@ -1,6 +1,3 @@
-// M4 vertex shader inputs the input layout lacks read 0, as in D3D12 (Cyberpunk's vehicle shaders
-// have such inputs; the pipeline used to become a placeholder). A float and a uint input are missing;
-// the full-screen triangle must come out exactly 0.5 grey.
 #include "test_common.hpp"
 #include "missinginput_ps.h"
 #include "missinginput_vs.h"

@@ -1,13 +1,3 @@
-// M4 NVAPI for NVIDIA Streamline (x86-64 Windows build only): our nvapi64.dll (src/nvapi, next to
-// this program) and the D3DKMT filter of our dxgi.dll (src/dxgi/ngx_trust.hpp), with the GPU
-// reported as NVIDIA (D3D12MTL_VENDOR_ID=0x10DE), as the Steam tool does for DLSS.
-//  1. nvapi_QueryInterface: initialise, driver version, one physical and one logical GPU, the
-//     architecture (Ada), and the adapter LUID, which must be the DXGI adapter's (Streamline
-//     matches them).
-//  2. Reflex calls on a D3D12 device are accepted; shader extension opcodes are not supported;
-//     unknown functions are null.
-//  3. D3DKMTEnumAdapters2 / D3DKMTQueryAdapterInfo looked up with GetProcAddress: an adapter has
-//     the DXGI LUID and its WDDM 2.7 caps report hardware scheduling enabled.
 #include "test_common.hpp"
 
 #include <dxgi1_6.h>
@@ -44,8 +34,8 @@ struct KmtQuery { UINT hAdapter; UINT Type; void *pData; UINT size; };
 
 int main() {
   SetEnvironmentVariableA("D3D12MTL_VENDOR_ID", "0x10DE");
-  SetEnvironmentVariableA("D3D12MTL_NGX_SIGNED_FILE", "test"); // the D3DKMT filter is on only when the Steam tool put our core in
-  // The DXGI adapter's LUID
+  SetEnvironmentVariableA("D3D12MTL_NGX_SIGNED_FILE", "test");
+
   IDXGIFactory1 *factory = nullptr;
   HR(CreateDXGIFactory1(__uuidof(IDXGIFactory1), (void **)&factory));
   IDXGIAdapter1 *adapter = nullptr;
@@ -64,7 +54,6 @@ int main() {
   CHECK(qi != nullptr, "nvapi_QueryInterface exported");
   if (!qi) return finish("m4_nvapi");
 
-  // 1.
   CHECK(((PFN_V)qi(0x0150e828))() == 0, "NvAPI_Initialize");
   unsigned ver = 0;
   char branch[64] = {};
@@ -85,7 +74,6 @@ int main() {
   ai.version = sizeof(ai) | (2 << 16);
   CHECK(((PFN_Arch)qi(0xd8265d24))(phys[0], &ai) == 0 && ai.architecture >= 0x190, "architecture %#x (Ada or later)", ai.architecture);
 
-  // 2.
   ID3D12Device *dev = nullptr;
   HR(D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, __uuidof(ID3D12Device), (void **)&dev));
   SleepMode sm = {};
@@ -109,7 +97,6 @@ int main() {
           "Reflex latency markers recorded & returned (frameID=%llu simStart=%llu)",
           lr.reports[63].frameID, lr.reports[63].simStart);
 
-    // 2a-bis. Reflex 32-frame sliding-minimum Present-hold -> pre-input Sleep test (minimumIntervalUs = 0, as DLSS-G sets):
     SleepMode sm_auto = {};
     sm_auto.version = sizeof(sm_auto) | (1 << 16);
     sm_auto.bLowLatencyMode = 1;
@@ -126,9 +113,9 @@ int main() {
       fn_sleep(dev);
       QueryPerformanceCounter(&qt1);
       last_slept_ms = (double)(qt1.QuadPart - qt0.QuadPart) * 1000.0 / (double)qf.QuadPart;
-      // Simulate a display-synced frame whose remaining Present hold shrinks as pre-input sleep absorbs the 3.0 ms excess slack.
-      LatencyMarker mp0 = {sizeof(mp0) | (1 << 16), fid, 4 /* PRESENT_START */, {}};
-      LatencyMarker mp1 = {sizeof(mp1) | (1 << 16), fid, 5 /* PRESENT_END */, {}};
+
+      LatencyMarker mp0 = {sizeof(mp0) | (1 << 16), fid, 4  , {}};
+      LatencyMarker mp1 = {sizeof(mp1) | (1 << 16), fid, 5  , {}};
       set_marker(dev, &mp0);
       const double rem_hold_ms = (3.2 > last_slept_ms) ? (3.2 - last_slept_ms) : 0.2;
       if (rem_hold_ms >= 1.0) Sleep((DWORD)rem_hold_ms);
@@ -151,7 +138,6 @@ int main() {
         "Flip Metering V2 caps supported (flags %#x)", fc.flags);
   CHECK(qi(0x12345678) == nullptr, "unknown function: null");
 
-  // 2b. GAP-A-13: Display HDR capabilities & DRS session stubs
   {
     typedef int(__cdecl *PFN_GetDispId)(unsigned *);
     typedef int(__cdecl *PFN_GetHdr)(unsigned, void *);
@@ -174,7 +160,6 @@ int main() {
           "NVAPI DRS session + base profile ok");
   }
 
-  // 3.
   HMODULE gdi = LoadLibraryW(L"gdi32.dll");
   auto enum2 = (LONG(WINAPI *)(KmtEnumAdapters2 *))(void *)GetProcAddress(gdi, "D3DKMTEnumAdapters2");
   auto query = (LONG(WINAPI *)(KmtQuery *))(void *)GetProcAddress(gdi, "D3DKMTQueryAdapterInfo");

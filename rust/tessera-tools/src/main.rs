@@ -1,9 +1,3 @@
-//! Standalone native CLI front door linking the `rust-anything`-verified `steam-tool-rs`,
-//! `cache-gc-rs`, `pe-probes-rs`, and `doctor-rs` ports:
-//!   - `detect-api`, `apple-hw`, `cache-gc`
-//!   - `dualsense-probe`, `mscoree-probe`, `malloc-compact-probe`, `pe32-probe`,
-//!     `ags-version`, `write-vi-fonts`, `doctor`
-
 use std::collections::HashSet;
 use std::env;
 use std::ffi::CString;
@@ -224,7 +218,7 @@ fn cmd_dualsense_probe(args: &[String]) -> ExitCode {
         let Ok(data) = fs::read(&p) else {
             continue;
         };
-        // Fast SIMD check identical to `pe_probes_rs::port::has_dualsense_bytes`.
+
         if contains_exact_bytes(&data, b"DualSense") || contains_exact_bytes(&data, UTF16_DS) {
             return ExitCode::SUCCESS;
         }
@@ -706,7 +700,7 @@ fn cmd_cache_gc(args: &[String]) -> ExitCode {
 
 fn posix_pathconf(path: &Path, name: libc::c_int) -> Result<i64, String> {
     let cpath = CString::new(path.as_os_str().as_bytes()).map_err(|e| e.to_string())?;
-    // SAFETY: `cpath` is a valid NUL-terminated C string; `libc::pathconf` is thread-safe and read-only.
+
     let val = unsafe { libc::pathconf(cpath.as_ptr(), name) };
     if val < 0 {
         Err(std::io::Error::last_os_error().to_string())
@@ -786,7 +780,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         });
     };
 
-    // 1. Hardware & macOS / Metal 4
     let macos_ver = run_cmd_trim("sw_vers", &["-productVersion"]);
     let os_build = run_cmd_trim("sysctl", &["-n", "kern.osversion"]);
     let cpu_brand = run_cmd_trim("sysctl", &["-n", "machdep.cpu.brand_string"]);
@@ -818,7 +811,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 2. Metal Shader Converter (MSC)
     let msc_path = env::var_os("D3D12MTL_MSC_PATH").map_or_else(
         || PathBuf::from("/usr/local/lib/libmetalirconverter.dylib"),
         PathBuf::from,
@@ -839,7 +831,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 3. Tessera Runtimes & Core Binaries
     let rt_dx12 = protium_root.join("runtime-d3d12mtl");
     let rt_stock = protium_root.join("runtime-stock");
     let required = [
@@ -898,7 +889,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 4. Steam Play Compatibility Tool + NotProton Hook
     let steam_base = home.join("Library/Application Support/Steam/compatibilitytools.d");
     let steam_tool_dirs = [
         steam_base.join("tessera-macos/run"),
@@ -946,7 +936,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 5. APFS Case-Sensitivity & Path Health (_PC_CASE_SENSITIVE = 11, _PC_PATH_MAX = 5 on macOS)
     let steam_common = home.join("Library/Application Support/Steam/steamapps/common");
     let probe_dir = if steam_common.exists() {
         &steam_common
@@ -990,7 +979,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         }
     }
 
-    // 6. Shader/PSO Caches & macOS Metal archiveUsage.db Health
     let d3d12_cache =
         doctor_rs::port::dir_size_bytes(home.join("Library/Caches/d3d12mtl")).unwrap_or(0);
     let vk_cache =
@@ -1046,7 +1034,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         }
     }
 
-    // 7. Power & Battery Status
     let batt_txt = run_cmd_trim("pmset", &["-g", "batt"]);
     if !batt_txt.is_empty() {
         let mut lines = batt_txt.lines();
@@ -1062,7 +1049,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 8. CoreAudio / Bluetooth Audio Check
     let audio_txt = run_cmd_trim("system_profiler", &["SPAudioDataType"]);
     let bt_warn =
         audio_txt.contains("Bluetooth") && audio_txt.contains("Default Input Device: Yes");
@@ -1083,7 +1069,6 @@ fn cmd_doctor(args: &[String]) -> ExitCode {
         );
     }
 
-    // 9. Wine Core Patches & DXMsync Check
     let wineserver = rt_dx12.join("bin/wineserver");
     let ntdll_so = rt_dx12.join("lib/wine/aarch64-unix/ntdll.so");
     if wineserver.exists() && ntdll_so.exists() {

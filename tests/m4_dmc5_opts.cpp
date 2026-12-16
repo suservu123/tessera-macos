@@ -1,14 +1,3 @@
-// M4 Wave 1 optimization regression test (RE Engine / DMC5 patterns):
-//   1. Cross-list hoist_ei_prepass (count_va != 0) + ei_prepare_batch_flat + targeted args cache:
-//      List 1 draws into RT1 (leaving render pass open); List 2 binds same RT1 with no barrier/clear
-//      and executes indirect draws with count_va != 0 (including mixed max_count=4,1,16 to trigger
-//      1D flat batch dispatch). Both lists merge into one render pass and respect count_va.
-//   2. Smart pending clear retention across unrelated Dispatch:
-//      ClearRTV(RT2, green) -> unrelated compute Dispatch -> OMSetRenderTargets(RT2) -> half Draw(red).
-//      Verifies clear folds cleanly across Dispatch without corrupting either buffer or RT2.
-//   3. Barrier-triggered clear flush ordering safety (D3DMTL_BARRIER_CLEARED_TEX):
-//      Pre-fill RT3 red -> ClearRTV(RT3, blue) -> ResourceBarrier(RT3: RT -> NON_PIXEL_SRV) ->
-//      Dispatch(uavread_cs sampling RT3 into buffer). Verifies blue clear flushed BEFORE the barrier.
 #include "test_common.hpp"
 #include "compute_cs.h"
 #include "triangle_ps.h"
@@ -20,7 +9,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // ---- graphics pipeline (4 root constants b0 = tint) ----
   D3D12_ROOT_PARAMETER grp = {};
   grp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   grp.Constants.Num32BitValues = 4;
@@ -41,7 +29,6 @@ int main() {
   ID3D12PipelineState *gpso = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&gpd, __uuidof(ID3D12PipelineState), (void **)&gpso));
 
-  // Command signature {4 root constants, DRAW} + pure {DRAW} (tests both root-patch and zero-patch fast path)
   D3D12_INDIRECT_ARGUMENT_DESC gargs[2] = {};
   gargs[0].Type = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
   gargs[0].Constant = {0, 0, 4};
@@ -56,7 +43,6 @@ int main() {
   ID3D12CommandSignature *pure_sig = nullptr;
   HR(g.dev->CreateCommandSignature(&pure_sd, nullptr, __uuidof(ID3D12CommandSignature), (void **)&pure_sig));
 
-  // ---- compute pipeline 1: compute_cs (unrelated dispatch) ----
   D3D12_DESCRIPTOR_RANGE cranges[2] = {
       {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
       {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1},
@@ -75,7 +61,6 @@ int main() {
   ID3D12PipelineState *cpso = nullptr;
   HR(g.dev->CreateComputePipelineState(&cpd, __uuidof(ID3D12PipelineState), (void **)&cpso));
 
-  // ---- compute pipeline 2: uavread_cs (reads RT3 Texture2D t0 -> RWStructuredBuffer<float4> u0) ----
   D3D12_ROOT_PARAMETER urp = {};
   urp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   urp.DescriptorTable = {2, cranges};
@@ -86,7 +71,6 @@ int main() {
   ID3D12PipelineState *upso = nullptr;
   HR(g.dev->CreateComputePipelineState(&upd, __uuidof(ID3D12PipelineState), (void **)&upso));
 
-  // ---- resources ----
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -116,7 +100,6 @@ int main() {
   g.dev->CreateRenderTargetView(rt2, nullptr, rtv2);
   g.dev->CreateRenderTargetView(rt3, nullptr, rtv3);
 
-  // Indirect args + count buffer (upload heap)
   struct DrawCmd { float tint[4]; UINT verts, inst, fv, fi; };
   struct PureDraw { UINT verts, inst, fv, fi; };
   ID3D12Resource *argbuf = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
@@ -128,13 +111,13 @@ int main() {
       {{0, 0, 1, 1}, 3, 1, 0, 0},
       {{1, 1, 0, 1}, 3, 1, 0, 0},
   };
-  memcpy(ab + 0, cmds_a, sizeof(cmds_a)); // offset 0: 4 commands, count=2 -> green
+  memcpy(ab + 0, cmds_a, sizeof(cmds_a));
   DrawCmd cmds_b[16] = {};
-  cmds_b[0] = {{0, 1, 1, 1}, 3, 1, 0, 0}; // cyan
-  for (int i = 1; i < 16; i++) cmds_b[i] = {{1, 0, 1, 1}, 3, 1, 0, 0}; // magenta (must NOT run)
-  memcpy(ab + 512, cmds_b, sizeof(cmds_b)); // offset 512: 16 commands, count=1 -> cyan
+  cmds_b[0] = {{0, 1, 1, 1}, 3, 1, 0, 0};
+  for (int i = 1; i < 16; i++) cmds_b[i] = {{1, 0, 1, 1}, 3, 1, 0, 0};
+  memcpy(ab + 512, cmds_b, sizeof(cmds_b));
   const PureDraw pure_draw = {3, 1, 0, 0};
-  memcpy(ab + 1536, &pure_draw, sizeof(pure_draw)); // offset 1536: 1 command, count=1 -> fast zero-patch path
+  memcpy(ab + 1536, &pure_draw, sizeof(pure_draw));
   const UINT cnt2 = 2, cnt1 = 1;
   memcpy(ab + 2048, &cnt2, 4);
   memcpy(ab + 2052, &cnt1, 4);
@@ -193,7 +176,6 @@ int main() {
   const UINT64 off_rt3 = off_out + N * 4;
   ID3D12Resource *rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, off_rt3 + 64 * 16, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Second command allocator + list for cross-list render pass continuation
   ID3D12CommandAllocator *alloc2 = nullptr;
   ID3D12GraphicsCommandList *list2 = nullptr;
   HR(g.dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, __uuidof(ID3D12CommandAllocator), (void **)&alloc2));
@@ -201,13 +183,11 @@ int main() {
                               (void **)&list2));
   HR(list2->Close());
 
-  // Pre-fill RT3 red so Test 3 proves blue ClearRTV ran BEFORE the barrier + Dispatch.
   g.begin();
   const float red[4] = {1, 0, 0, 1};
   g.list->ClearRenderTargetView(rtv3, red, 0, nullptr);
   g.submit_and_wait();
 
-  // ---- Test 1: Cross-list hoist_ei_prepass (count_va != 0) + flat 1D batch ----
   HR(g.alloc->Reset());
   HR(g.list->Reset(g.alloc, nullptr));
   HR(alloc2->Reset());
@@ -224,10 +204,9 @@ int main() {
   g.list->RSSetScissorRects(1, &sc);
   g.list->RSSetViewports(1, &vp_left);
   g.list->SetGraphicsRoot32BitConstants(0, 4, red, 0);
-  g.list->DrawInstanced(3, 1, 0, 0); // [0..16) = red; leaves RT1 render pass OPEN
+  g.list->DrawInstanced(3, 1, 0, 0);
   HR(g.list->Close());
 
-  // List 2 continues RT1 with NO barrier, NO clear, starting with ExecuteIndirect (count_va != 0)
   list2->OMSetRenderTargets(1, &rtv1, FALSE, nullptr);
   list2->SetGraphicsRootSignature(groot);
   list2->SetPipelineState(gpso);
@@ -236,19 +215,18 @@ int main() {
 
   const D3D12_VIEWPORT vp_q2 = {16, 0, 16, (float)H, 0, 1};
   list2->RSSetViewports(1, &vp_q2);
-  list2->ExecuteIndirect(gsig, 4, argbuf, 0, argbuf, 2048); // count=2 -> [16..32) = green
+  list2->ExecuteIndirect(gsig, 4, argbuf, 0, argbuf, 2048);
 
   const D3D12_VIEWPORT vp_q3 = {32, 0, 16, (float)H, 0, 1};
   const float yellow[4] = {1, 1, 0, 1};
   list2->RSSetViewports(1, &vp_q3);
   list2->SetGraphicsRoot32BitConstants(0, 4, yellow, 0);
-  list2->ExecuteIndirect(pure_sig, 1, argbuf, 1536, argbuf, 2052); // count=1 zero-patch -> [32..48) = yellow
+  list2->ExecuteIndirect(pure_sig, 1, argbuf, 1536, argbuf, 2052);
 
   const D3D12_VIEWPORT vp_q4 = {48, 0, 16, (float)H, 0, 1};
   list2->RSSetViewports(1, &vp_q4);
-  list2->ExecuteIndirect(gsig, 16, argbuf, 512, argbuf, 2052); // count=1 (widest=16 -> flat 1D) -> [48..64) = cyan
+  list2->ExecuteIndirect(gsig, 16, argbuf, 512, argbuf, 2052);
 
-  // ---- Test 2: Smart clear retention across unrelated Dispatch ----
   const float green[4] = {0, 1, 0, 1};
   list2->ClearRenderTargetView(rtv2, green, 0, nullptr);
   list2->SetDescriptorHeaps(1, &sheap);
@@ -268,9 +246,8 @@ int main() {
   list2->RSSetScissorRects(1, &sc);
   list2->RSSetViewports(1, &vp_half);
   list2->SetGraphicsRoot32BitConstants(0, 4, red, 0);
-  list2->DrawInstanced(3, 1, 0, 0); // [0..32) = red, [32..64) = green (cleared before Dispatch!)
+  list2->DrawInstanced(3, 1, 0, 0);
 
-  // ---- Test 3: Barrier-triggered clear flush ordering safety ----
   const float blue[4] = {0, 0, 1, 1};
   list2->ClearRenderTargetView(rtv3, blue, 0, nullptr);
   D3D12_RESOURCE_BARRIER b_rt3 =
@@ -283,7 +260,6 @@ int main() {
   list2->SetComputeRootDescriptorTable(0, ugh);
   list2->Dispatch(1, 1, 1);
 
-  // ---- copy everything to readback ----
   D3D12_RESOURCE_BARRIER b_end[4] = {
       transition(rt1, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
       transition(rt2, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),

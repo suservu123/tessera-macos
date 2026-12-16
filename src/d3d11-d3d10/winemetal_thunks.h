@@ -1,4 +1,3 @@
-
 #ifndef __WINEMETAL_THUNKS_H
 #define __WINEMETAL_THUNKS_H
 
@@ -432,6 +431,25 @@ struct unixcall_mtldevice_newicb {
   struct WMTMemoryPointer info;
   uint64_t max_count;
   uint64_t options;
+  obj_handle_t ret;
+};
+
+struct unixcall_interop_lookup_texture {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer name;
+  struct WMTMemoryPointer info;
+  obj_handle_t ret;
+};
+
+struct unixcall_interop_lookup_buffer {
+  obj_handle_t device;
+  struct WMTConstMemoryPointer name;
+  struct WMTMemoryPointer info;
+  obj_handle_t ret;
+};
+
+struct unixcall_interop_lookup_event {
+  struct WMTConstMemoryPointer name;
   obj_handle_t ret;
 };
 

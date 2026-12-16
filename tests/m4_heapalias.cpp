@@ -1,11 +1,3 @@
-// M4 placed resources alias in their heap (D3D12MTL_HEAP_ALIAS=1: ID3D12Heap -> MTLHeap of placement
-// type), as Unreal's transient allocator expects.
-//  1. Two buffers placed at the same offset share memory: what a copy writes through one, a copy
-//     out of the other reads.
-//  2. Two textures with the same description at the same offset share memory: a clear of one is
-//     what the other reads.
-//  3. A texture placed after them, at the offset GetResourceAllocationInfo gives, does not disturb them.
-//  4. Offset 0 of a heap is 64 KB-aligned in GPU address space (Unreal's transient allocator needs it).
 #include "test_common.hpp"
 
 #include <cstring>
@@ -34,7 +26,6 @@ int main() {
   ID3D12Heap *heap = nullptr;
   HR(g.dev->CreateHeap(&hd, __uuidof(ID3D12Heap), (void **)&heap));
 
-  // 1. Buffers
   D3D12_RESOURCE_DESC bd = {};
   bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
   bd.Width = MB;
@@ -68,7 +59,6 @@ int main() {
   rb->Unmap(0, nullptr);
   CHECK(bad == 0, "a buffer reads what its alias at the same offset was given (%u wrong words)", bad);
 
-  // 2-3. Textures
   const UINT W = 256, H = 256;
   D3D12_RESOURCE_DESC td = tex_desc(W, H);
   D3D12_RESOURCE_ALLOCATION_INFO ai = {};
@@ -98,7 +88,7 @@ int main() {
   g.begin();
   const float red[4] = {1, 0, 0, 1}, blue[4] = {0, 0, 1, 1};
   g.list->ClearRenderTargetView(ha, red, 0, nullptr);
-  g.list->ClearRenderTargetView(hc, blue, 0, nullptr); // the neighbour: must not touch ta/tb
+  g.list->ClearRenderTargetView(hc, blue, 0, nullptr);
   D3D12_RESOURCE_BARRIER bs[2] = {};
   bs[0].Type = D3D12_RESOURCE_BARRIER_TYPE_ALIASING;
   bs[0].Aliasing.pResourceBefore = ta;
@@ -122,9 +112,6 @@ int main() {
   CHECK(badpx == 0, "a texture reads the clear of its alias at the same offset, and the next texture did not "
         "overwrite it (%u of %u pixels wrong)", badpx, W * H);
 
-  // 4. Offset 0 of a heap is 64 KB-aligned in GPU address space, as in D3D12 (Unreal's transient
-  // allocator aligns heap address + offset; an MTLHeap can start 32 KB-aligned). Odd-sized buffers
-  // first, so the heaps do not happen to start aligned.
   ID3D12Resource *odd[6];
   uint32_t misaligned = 0;
   for (int i = 0; i < 6; i++) {
@@ -134,7 +121,7 @@ int main() {
     ID3D12Heap *h2 = nullptr;
     HR(g.dev->CreateHeap(&hd2, __uuidof(ID3D12Heap), (void **)&h2));
     D3D12_RESOURCE_DESC whole = bd;
-    whole.Width = hd2.SizeInBytes; // a buffer over the whole heap, as Unreal places one
+    whole.Width = hd2.SizeInBytes;
     ID3D12Resource *w = nullptr;
     HR(g.dev->CreatePlacedResource(h2, 0, &whole, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void **)&w));
     if (!w || w->GetGPUVirtualAddress() % 65536) misaligned++;

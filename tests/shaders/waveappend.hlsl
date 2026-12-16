@@ -1,9 +1,5 @@
-// M4 wave-aggregated append (Unreal 5 Nanite's streaming requests, NaniteStreaming.ush +
-// WaveInterlockedAddScalar_): the first active lane adds the wave's count to a counter, the others
-// take WaveReadLaneFirst(result) + WavePrefixCountBits(true). Every record must get its own slot.
-// Called from divergent, looping control flow as in Nanite's hierarchy traversal.
 struct Request { uint a, b, c; };
-RWStructuredBuffer<Request> o : register(u0); // o[0].a is the counter, records from o[1]
+RWStructuredBuffer<Request> o : register(u0);
 
 cbuffer P : register(b0) { uint frame; uint max_records; };
 
@@ -29,7 +25,7 @@ void append(uint tid, uint k) {
 [numthreads(64, 1, 1)]
 void cs_main(uint tid : SV_DispatchThreadID) {
   uint h = hash32(tid + frame * 0x9e3779b9u);
-  uint n = h % 4;                 // 0..3 records per thread, in a loop of varying length
+  uint n = h % 4;
   for (uint k = 0; k < n; k++) {
     if ((hash32(h + k) & 7u) == 0u) continue;
     append(tid, k);

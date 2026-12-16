@@ -1,13 +1,6 @@
-// d3d12mtl — SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// MTLPixelFormat raw values, usable on the PE side without Metal headers. The backend
-// static_asserts every value against <Metal/MTLPixelFormat.h> (backend.mm), so a wrong number
-// fails the build instead of producing a wrong texture.
 #pragma once
 #include <cstdint>
 
-// Every MTLPixelFormat the front end uses: X(name, value) with `name` the MTLPixelFormat suffix.
-// backend.mm static_asserts each value against the SDK's enum.
 #define D3DMTL_PIXEL_FORMATS(X) \
   X(A8Unorm, 1) \
   X(R8Unorm, 10) \
@@ -83,9 +76,8 @@ constexpr uint32_t Invalid = 0;
 #define D3DMTL_FMT_CONST(name, value) constexpr uint32_t name = value;
 D3DMTL_PIXEL_FORMATS(D3DMTL_FMT_CONST)
 #undef D3DMTL_FMT_CONST
-} // namespace d3d12mtl::mtlfmt
+}
 
-// MTLVertexFormat raw values (asserted in backend.mm).
 namespace d3d12mtl::mtlvtx {
 constexpr uint32_t Invalid = 0, UChar4 = 3, UChar2Normalized = 7, UChar4Normalized = 9, UShort2Normalized = 19,
                    UShort4Normalized = 21, Short2Normalized = 22, Short4Normalized = 24, Half2 = 25, Half4 = 27,
@@ -95,10 +87,9 @@ constexpr uint32_t Invalid = 0, UChar4 = 3, UChar2Normalized = 7, UChar4Normaliz
                    Char2Normalized = 10, Char4Normalized = 12, UShort2 = 13, UShort4 = 15, Short2 = 16, Short4 = 18,
                    UChar = 45, Char = 46, UCharNormalized = 47, CharNormalized = 48, UShort = 49, Short = 50,
                    UShortNormalized = 51, ShortNormalized = 52;
-} // namespace d3d12mtl::mtlvtx
+}
 
-// MTLTextureType raw values (asserted in backend.mm).
 namespace d3d12mtl::mtltex {
 constexpr uint32_t Type1D = 0, Type1DArray = 1, Type2D = 2, Type2DArray = 3, Type2DMultisample = 4, TypeCube = 5,
                    TypeCubeArray = 6, Type3D = 7, Type2DMultisampleArray = 8;
-} // namespace d3d12mtl::mtltex
+}

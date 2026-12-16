@@ -1,13 +1,3 @@
-// M4 port-factory upgrade verification suite (MTL_DEBUG_LAYER=1):
-//  1. MTLTextureViewPool: sub-mip SRV/UAV, format-reinterpreted sRGB RTV (real object),
-//     typed Buffer<uint>/RWBuffer<float4>, and GPU-safe deferred slot recycling.
-//  2. MTL4CounterHeap pool: 12 simultaneous queues issuing GPU timestamp queries +
-//     queue teardown & slice reuse (guards Apple AGX's ~31-32 per-process hardware ceiling).
-//  3. Portable PsoManifest (.p2m) + Mach-O LC_UUID + cold-device parallel prewarm:
-//     record compute+graphics PSOs, delete .mtlar (simulate OS update), restart and verify
-//     prewarm rebuilds .mtlar automatically with 0 new D3D12 PSO calls.
-//  4. GPU 1-frame NaN/Inf/HDR-spike pass scanner (nan_scan_2d) + fp16 overflow probe.
-//  5. MetalFX v2 zero-copy subrect offsets (macOS 27.0+) + Apple9 M3 bridge.
 #include "test_common.hpp"
 #include "d3d12mtl_abi.h"
 #include "d3d12mtl_metalfx.h"
@@ -73,7 +63,6 @@ static float half_to_float(uint16_t h) {
   return (float)v;
 }
 
-// ---- Sub-mode: --manifest-phase1 (compile compute + graphics PSOs into temp cache) ----
 static int run_manifest_phase1() {
   Gpu g;
   HR(g.init());
@@ -120,7 +109,6 @@ static int run_manifest_phase1() {
   return 0;
 }
 
-// ---- Sub-mode: --manifest-phase2 (cold device only -> triggers sync PsoManifest prewarm) ----
 static int run_manifest_phase2() {
   Gpu g;
   HR(g.init());
@@ -128,7 +116,6 @@ static int run_manifest_phase2() {
   return 0;
 }
 
-// ---- Sub-mode: --nan-scan (render NaN, +Inf, and 1000.0f spike into RGBA16F RT) ----
 static int run_nan_scan_child() {
   Gpu g;
   HR(g.init());
@@ -185,11 +172,10 @@ static int run_nan_scan_child() {
   rt->Release();
   pso->Release();
   rs->Release();
-  g.release(); // flushes nan_scan_present(true) -> nan_scan1.txt
+  g.release();
   return 0;
 }
 
-// ---- Suite 1: MTLTextureViewPool (SRV + UAV + sRGB RTV + typed buffers + recycling) ----
 static int test_view_pool(Gpu &g) {
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
   D3D12_RESOURCE_DESC td = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 32, 32, 1, 2,
@@ -204,7 +190,6 @@ static int test_view_pool(Gpu &g) {
   HR(g.dev->CreateDescriptorHeap(&hd, __uuidof(ID3D12DescriptorHeap), (void **)&heap));
   const UINT inc = g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
 
-  // Create sub-mip UAV (mip 1 -> 16x16) and sub-mip SRV (mip 1) on the typeless texture (pooled views).
   D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {};
   ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
   ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -221,7 +206,6 @@ static int test_view_pool(Gpu &g) {
   D3D12_CPU_DESCRIPTOR_HANDLE h_srv = {h_uav.ptr + inc};
   g.dev->CreateShaderResourceView(tex, &sd, h_srv);
 
-  // Also create an sRGB RTV on mip 0 of the SAME resource (must obtain a real id<MTLTexture> object view!).
   D3D12_DESCRIPTOR_HEAP_DESC rhd = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1};
   ID3D12DescriptorHeap *rtvh = nullptr;
   HR(g.dev->CreateDescriptorHeap(&rhd, __uuidof(ID3D12DescriptorHeap), (void **)&rtvh));
@@ -232,7 +216,6 @@ static int test_view_pool(Gpu &g) {
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rtvh);
   g.dev->CreateRenderTargetView(tex, &rtvd, rtv);
 
-  // Typed buffer SRV (Buffer<uint>) + UAV (RWBuffer<float4>) via pool.
   ID3D12Resource *tbuf_src = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 64 * 4, D3D12_RESOURCE_STATE_GENERIC_READ);
   ID3D12Resource *tbuf_dst = make_buffer(g.dev, D3D12_HEAP_TYPE_DEFAULT, 64 * 16, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
                                          D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
@@ -259,7 +242,6 @@ static int test_view_pool(Gpu &g) {
   D3D12_CPU_DESCRIPTOR_HANDLE h_bdst = {h_uav.ptr + 3 * inc};
   g.dev->CreateUnorderedAccessView(tbuf_dst, nullptr, &bud, h_bdst);
 
-  // Build compute PSOs (uavtex + formats) and graphics PSO (fullscreen sRGB).
   D3D12_DESCRIPTOR_RANGE r_uav0 = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
   D3D12_ROOT_PARAMETER rp_uav = {};
   rp_uav.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -303,7 +285,6 @@ static int test_view_pool(Gpu &g) {
   ID3D12PipelineState *pso_fs = nullptr;
   HR(g.dev->CreateGraphicsPipelineState(&gd, __uuidof(ID3D12PipelineState), (void **)&pso_fs));
 
-  // Readback for mip 1 of tex (16x16 RGBA8).
   D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp1 = {};
   UINT64 rb1_sz = 0;
   g.dev->GetCopyableFootprints(&td, 1, 1, 0, &fp1, nullptr, nullptr, &rb1_sz);
@@ -313,20 +294,17 @@ static int test_view_pool(Gpu &g) {
   ID3D12DescriptorHeap *heaps[1] = {heap};
   g.list->SetDescriptorHeaps(1, heaps);
 
-  // Dispatch uavtex into mip 1 UAV (pooled texture view).
   g.list->SetComputeRootSignature(rs_uav);
   g.list->SetPipelineState(pso_uav);
   g.list->SetComputeRootDescriptorTable(0, gpu_start(heap));
   g.list->Dispatch(2, 2, 1);
 
-  // Dispatch formats on typed buffers (pooled buffer views).
   g.list->SetComputeRootSignature(rs_fmt);
   g.list->SetPipelineState(pso_fmt);
   D3D12_GPU_DESCRIPTOR_HANDLE g_fmt = {gpu_start(heap).ptr + 2 * inc};
   g.list->SetComputeRootDescriptorTable(0, g_fmt);
   g.list->Dispatch(1, 1, 1);
 
-  // Draw fullscreen into sRGB RTV mip 0 (real object texture view).
   D3D12_RESOURCE_BARRIER b0 = transition(tex, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_RENDER_TARGET);
   g.list->ResourceBarrier(1, &b0);
   g.list->OMSetRenderTargets(1, &rtv, FALSE, nullptr);
@@ -341,7 +319,6 @@ static int test_view_pool(Gpu &g) {
   g.list->SetGraphicsRoot32BitConstants(0, 4, linear_c, 0);
   g.list->DrawInstanced(3, 1, 0, 0);
 
-  // Copy mip 1 and typed buffer dst to readback.
   D3D12_RESOURCE_BARRIER b1[2] = {
       transition(tex, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE),
       transition(tbuf_dst, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -376,7 +353,6 @@ static int test_view_pool(Gpu &g) {
   tbuf_rb->Unmap(0, nullptr);
   CHECK(bad_tbuf == 0, "view pool: typed Buffer<uint>/RWBuffer<float4> exact match (bad=%d)", bad_tbuf);
 
-  // Churn 72 temporary textures with sub-mip views across 3 submits to exercise deferred pool-slot recycling.
   for (int round = 0; round < 3; round++) {
     for (int k = 0; k < 24; k++) {
       ID3D12Resource *tmp = nullptr;
@@ -406,7 +382,6 @@ static int test_view_pool(Gpu &g) {
   return 0;
 }
 
-// ---- Suite 2: MTL4CounterHeap Pool across 12 simultaneous queues + teardown & reuse ----
 static int test_counter_heap_pool(Gpu &g) {
   auto run_batch = [&](int nq, const char *label) -> int {
     std::vector<ID3D12CommandQueue *> qs(nq, nullptr);
@@ -462,7 +437,6 @@ static int test_counter_heap_pool(Gpu &g) {
   return 0;
 }
 
-// ---- Suite 3: PsoManifest (.p2m) + LC_UUID + Cold-Device Parallel Prewarm ----
 static void test_pso_manifest_prewarm(const char *exe) {
   std::string tmp = "/tmp/d3d12mtl_manifest_test_" + std::to_string((long)getpid());
   rm_rf_dir(tmp);
@@ -488,7 +462,6 @@ static void test_pso_manifest_prewarm(const char *exe) {
     CHECK(magic == 0x4d503344u && ver == 1u, "manifest header magic=D3PM ver=1 (got %#x v%u)", magic, ver);
   }
 
-  // Delete ONLY .mtlar (simulates macOS update invalidating host binary archive).
   remove_files_with_ext(arch_dir, ".mtlar");
   CHECK(find_file_with_ext(arch_dir, "pso_", ".mtlar").empty(), "deleted .mtlar before cold prewarm");
 
@@ -502,7 +475,6 @@ static void test_pso_manifest_prewarm(const char *exe) {
   rm_rf_dir(tmp);
 }
 
-// ---- Suite 4: GPU 1-Frame NaN/Inf/HDR-Spike Scanner + fp16 Overflow Probe ----
 static void test_gpu_nan_scanner(const char *exe) {
   std::string tmp = "/tmp/d3d12mtl_nanscan_test_" + std::to_string((long)getpid());
   rm_rf_dir(tmp);
@@ -532,7 +504,6 @@ static void test_gpu_nan_scanner(const char *exe) {
   rm_rf_dir(tmp);
 }
 
-// ---- Suite 5: MetalFX v2 Zero-Copy Subrect Offsets + Apple9 M3 Bridge ----
 static int test_metalfx_offsets(Gpu &g) {
   const UINT CW = 80, CH = 80, OW = 160, OH = 160;
   D3D12_HEAP_PROPERTIES def = {D3D12_HEAP_TYPE_DEFAULT};
@@ -627,8 +598,8 @@ static int test_metalfx_offsets(Gpu &g) {
     for (int i = 0; i < 4; i++) out4[i] = half_to_float(q[i]);
   };
   float inside[4], corner[4];
-  sample(80, 80, inside);   // center of [16..144, 16..144]
-  sample(4, 4, corner);     // outside offset subrect [0..15, 0..15]
+  sample(80, 80, inside);
+  sample(4, 4, corner);
   rb->Unmap(0, nullptr);
 
   const bool inside_ok = fabsf(inside[0] - 0.25f) < 0.08f && fabsf(inside[1] - 0.50f) < 0.08f &&

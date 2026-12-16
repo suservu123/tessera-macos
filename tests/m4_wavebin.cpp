@@ -1,5 +1,3 @@
-// M4 wave-loop binning, as Unreal 5.4's Nanite counts pixels per shading bin (tests/shaders/wavebin.hlsl).
-// With wrong counts the material dispatches get no groups: Nanite surfaces stay unshaded (black).
 #include "test_common.hpp"
 #include "wavebin_cs66.h"
 
@@ -32,7 +30,7 @@ int main() {
   HR(in->Map(0, nullptr, (void **)&p));
   for (UINT i = 0; i < n; i++) {
     x = x * 1664525u + 1013904223u;
-    // runs of the same bin (as on screen), some empty pixels, a few bins covering most pixels
+
     uint32_t r = (x >> 8) % 100, b = r < 10 ? 0xffffu : r < 60 ? 3 : r < 80 ? 17 : (x >> 20) % nbins;
     if (i >= 4 && (x >> 4) % 4 == 0) b = p[i - 4];
     p[i] = b;

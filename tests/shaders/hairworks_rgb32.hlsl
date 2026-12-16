@@ -1,4 +1,3 @@
-// M4 HairWorks test part 1: DXGI_FORMAT_R32G32B32_{FLOAT,UINT} typed buffer SRV/UAV + R32G32B32A32_FLOAT + coalesced multi-load + 1-comp branchless.
 Buffer<float3> src_f3 : register(t0);
 Buffer<float4> src_f4 : register(t1);
 Buffer<uint3> src_u3 : register(t2);

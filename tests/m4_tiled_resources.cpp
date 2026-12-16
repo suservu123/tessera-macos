@@ -1,6 +1,3 @@
-// M4 Tiled / Reserved Resources Tier 4 test (Metal 4 placement sparse 64 KiB tiles):
-//  1. Buffer: CreateReservedResource, UpdateTileMappings (map, alias remap, unmap), CopyTileMappings.
-//  2. 2D Texture: CreateReservedResource, GetResourceTiling, UpdateTileMappings, upload & readback.
 #include "test_common.hpp"
 
 int main() {
@@ -12,7 +9,6 @@ int main() {
   CHECK(opt.TiledResourcesTier >= D3D12_TILED_RESOURCES_TIER_4, "TiledResourcesTier = %d (want >= 4)",
         (int)opt.TiledResourcesTier);
 
-  // 256 KiB DEFAULT heap = 4 tiles of 64 KiB
   const UINT64 kTile = 65536;
   D3D12_HEAP_DESC hd = {};
   hd.SizeInBytes = 4 * kTile;
@@ -22,7 +18,6 @@ int main() {
   ID3D12Heap *heap = nullptr;
   HR(g.dev->CreateHeap(&hd, __uuidof(ID3D12Heap), (void **)&heap));
 
-  // ---- 1. Reserved buffer (2 tiles = 128 KiB) ----
   D3D12_RESOURCE_DESC bd = {};
   bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
   bd.Width = 2 * kTile;
@@ -35,7 +30,6 @@ int main() {
   HR(g.dev->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void **)&bufA));
   HR(g.dev->CreateReservedResource(&bd, D3D12_RESOURCE_STATE_COMMON, nullptr, __uuidof(ID3D12Resource), (void **)&bufB));
 
-  // Map bufA tile 0 -> heap tile 0, tile 1 -> heap tile 1
   D3D12_TILED_RESOURCE_COORDINATE coord0 = {0, 0, 0, 0};
   D3D12_TILE_REGION_SIZE reg2 = {2, FALSE, 0, 0, 0};
   D3D12_TILE_RANGE_FLAGS rflags = D3D12_TILE_RANGE_FLAG_NONE;
@@ -63,7 +57,6 @@ int main() {
         "Reserved buffer mapped tiles readback: t0=%#x t1=%#x", r[0], r[kTile / 4]);
   rb->Unmap(0, nullptr);
 
-  // Unmap tile 0, then remap tile 0 -> heap tile 1 (aliasing tile 1!)
   D3D12_TILE_REGION_SIZE reg1 = {1, FALSE, 0, 0, 0};
   D3D12_TILE_RANGE_FLAGS null_flag = D3D12_TILE_RANGE_FLAG_NULL;
   UINT range_cnt1 = 1, heap_off1 = 1;
@@ -77,7 +70,6 @@ int main() {
   CHECK(r[0] == 0x22220000u && r[100] == 0x22220064u, "Remapped tile 0 aliases heap tile 1: got %#x", r[0]);
   rb->Unmap(0, nullptr);
 
-  // CopyTileMappings from bufA -> bufB (both tiles now map heap tile 1)
   g.queue->CopyTileMappings(bufB, &coord0, bufA, &coord0, &reg2, D3D12_TILE_MAPPING_FLAG_NONE);
   g.begin();
   g.list->CopyBufferRegion(rb, 0, bufB, 0, 2 * kTile);
@@ -87,7 +79,6 @@ int main() {
         r[kTile / 4]);
   rb->Unmap(0, nullptr);
 
-  // ---- 2. Reserved 2D texture (256x256 RGBA8_UNORM = 4 tiles of 128x128) ----
   const UINT W = 256, H = 256;
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
@@ -111,7 +102,6 @@ int main() {
         "GetResourceTiling 256x256 RGBA8: tiles=%u shape=%ux%ux%u sub=%ux%u", num_tiles, shape.WidthInTexels,
         shape.HeightInTexels, shape.DepthInTexels, sub.WidthInTiles, sub.HeightInTiles);
 
-  // Map all 4 texture tiles to heap tiles 0..3
   D3D12_TILED_RESOURCE_COORDINATE tcoord = {0, 0, 0, 0};
   D3D12_TILE_REGION_SIZE treg = {4, TRUE, 2, 2, 1};
   UINT hstart = 0, hcnt = 4;

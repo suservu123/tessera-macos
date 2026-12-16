@@ -6,3 +6,5 @@ EXPORTS
     CreateDXGIFactory2 @11
     DXGIDeclareAdapterRemovalSupport @16
     DXGIGetDebugInterface1 @17
+    d3d12mtl_dxgi_monitor_is_fullscreen
+    d3d12mtl_dxgi_set_fullscreen_owner

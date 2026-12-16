@@ -1,6 +1,3 @@
-// M4 64-bit atomic max from a pixel shader, as Nanite's hardware rasteriser writes its visibility
-// buffer: 64 instances of a triangle covering a 16x8 viewport, each pixel of each instance does
-// InterlockedMax with (depth << 32 | instance + 1); depths tie often, so the larger id must win.
 RWTexture2D<uint64_t> V : register(u0);
 
 uint hash(uint x) {

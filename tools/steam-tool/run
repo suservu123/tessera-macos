@@ -150,6 +150,8 @@ for a in "$@"; do
     case $a in
         -dxm-dlss) D3D12METAL_DLSS=1 ;;
         -dxm-no-dlss) D3D12METAL_DLSS=0 ;;
+        -dxm-fsr-hook) D3D12METAL_FSR_HOOK=fsr ;;
+        -dxm-no-fsr-hook) D3D12METAL_FSR_HOOK=off ;;
         -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
@@ -705,42 +707,45 @@ for p in sys.argv[1:]:
             ml_exe=${game_exe:-${1:-}}
             [ -n "$ml_exe" ] && export WINEMAC_MOUSELOOK=$(basename "$ml_exe")
         fi
-        # DLSS -> MetalFX for every game that ships nvngx_dlss.dll (default on; -dxm-dlss forces it,
-        # -dxm-no-dlss / D3D12METAL_DLSS=0 turns it off). Games built with the DLSS SDK load an NGX
-        # core (nvngx.dll) from their own folder and offer DLSS on an NVIDIA GPU only. Ours (src/ngx_metalfx) answers DLSS
-        # Super Resolution with MetalFX's temporal scaler (then DXM-SR) and DLSS Frame Generation with ANR; the GPU is
-        # reported as NVIDIA (0x10DE) and our dxgi.dll lets the game's signature check accept our core (signer read from
-        # the game's own nvngx_dlss.dll). Native AMD FSR and Intel XeSS DLLs are left untouched.
+        # Auto-detect DLSS SR + DLSS FG vs AMD FSR 3.1 (tools/hook_upscaler_fg.sh):
+        # - Both DLSS SR and DLSS FG present -> hook DLSS (nvngx.dll + nvapi64.dll -> MetalFX/DXM-SR + DXM-FG).
+        # - Missing DLSS SR OR missing DLSS FG (1 of 2 or both) and game ships AMD FSR 3.1 ->
+        #   automatically hook FSR (amd_fidelityfx*_dx12.dll -> MetalFX/DXM-SR + DXM-FG) instead of DLSS.
+        # - Override via -dxm-fsr-hook (force FSR), -dxm-no-fsr-hook (disable FSR hook), or -dxm-no-dlss.
         dlss_active=0
+        DXM_HOOK_BACKEND=""
+        DXM_HOOK_REASON=""
         if [ "$mode" = dx12 ]; then
             game_dir=$exe_dir
             [ -n "${game_exe:-}" ] && game_dir=$(dirname "$game_exe")
             ngx="$game_dir/nvngx.dll"
             ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
             dlss_want=${D3D12METAL_DLSS:-1}
+            fsr_hook_mode=${D3D12METAL_FSR_HOOK:-auto}
+            [ "$dlss_want" = 0 ] && [ "$fsr_hook_mode" = auto ] && fsr_hook_mode=fsr
+
+            fsr_script=""
+            for _cand in "$SCRIPT_DIR/../hook_upscaler_fg.sh" "$SCRIPT_DIR/hook_upscaler_fg.sh" "$HOME/dx12-metal/tools/hook_upscaler_fg.sh"; do
+                [ -x "$_cand" ] && { fsr_script="$_cand"; break; }
+            done
+
+            DXM_USE_DLSS=1
+            DXM_USE_FSR=0
+            DXM_DLSS_SIGNED_DLL=""
+            if [ -n "$fsr_script" ]; then
+                _hook_env=$("$fsr_script" "$exe_dir" --env --mode "$fsr_hook_mode" --runtime "$R/runtime-d3d12mtl" --game-bin-dir "$game_dir" 2>/dev/null || true)
+                [ -n "$_hook_env" ] && eval "$_hook_env"
+            fi
+
             signed=""
-            dlss_sig="v1:$(stat -f '%m:%z' "${game_exe:-${1:-}}" 2>/dev/null || echo "")"
-            dlss_cache="$data/.dlss_path_cache"
-            if [ "$dlss_want" = 1 ] && [ -f "$ours" ]; then
-                if [ "$dlss_sig" != "v1:" ] && [ -f "$dlss_cache" ] && [ "$(sed -n '1p' "$dlss_cache")" = "$dlss_sig" ]; then
-                    cached_dlss=$(sed -n '2p' "$dlss_cache")
-                    if [ "$cached_dlss" = "NONE" ]; then
-                        signed=""
-                    elif [ -f "$cached_dlss" ]; then
-                        signed="$cached_dlss"
-                    else
-                        cached_dlss=""
-                    fi
-                else
-                    cached_dlss=""
-                fi
-                if [ -z "${cached_dlss:-}" ]; then
+            if [ "$dlss_want" = 1 ] && [ "${DXM_USE_DLSS:-0}" = 1 ] && [ "${DXM_USE_FSR:-0}" != 1 ] && [ -f "$ours" ]; then
+                signed="${DXM_DLSS_SIGNED_DLL:-}"
+                if [ -z "$signed" ]; then
                     if [ "$game_dir" = "$exe_dir" ]; then
                         signed=$(find "$exe_dir" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
                     else
                         signed=$(find "$game_dir" "$exe_dir" -maxdepth 9 -iname nvngx_dlss.dll 2>/dev/null | head -1)
                     fi
-                    [ "$dlss_sig" != "v1:" ] && printf '%s\n%s\n' "$dlss_sig" "${signed:-NONE}" > "$dlss_cache"
                 fi
             fi
             if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
@@ -770,16 +775,14 @@ for p in sys.argv[1:]:
                 rm -f "$nvapi"
             fi
         fi
-        # ANR neural frame generation runtime (used by DLSS Frame Generation and -dxm-fg).
+        # ANR neural frame generation runtime (used by DLSS/FSR Frame Generation and -dxm-fg).
         if [ "$mode" = dx12 ] && [ -f "$R/anr_runtime_v20/manifest.json" ]; then
             export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
         fi
-        # Restore any original AMD FSR or Intel XeSS DLL backups left by older installs.
+        # Restore any original Intel XeSS DLL backup left by older installs (FSR backups are managed by hook_upscaler_fg.sh).
         if [ "$mode" = dx12 ] && [ -n "${game_exe:-}" ]; then
-            for name in amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll amd_fidelityfx_dx12.dll libxess.dll; do
-                orig="$(dirname "$game_exe")/$name.orig"
-                [ -f "$orig" ] && mv -f "$orig" "${orig%.orig}"
-            done
+            orig="$(dirname "$game_exe")/libxess.dll.orig"
+            [ -f "$orig" ] && mv -f "$orig" "${orig%.orig}"
         fi
         # HDR through AMD's AGS (src/ags_metal): games that ask AGS 5.0.x for HDR displays instead of DXGI (Elden Ring)
         # get ours, which reports the EDR screen as HDR10 and passes agsSetDisplayMode to the swap chain. Other AGS
@@ -955,6 +958,7 @@ with open(sys.argv[1], "rb") as f:
           [ -n "${grim_auto_x64:-}" ] && echo "grimdawn: auto /x64 (pass -dxm-no-x64 to stay 32-bit)${grim_opt_tuned:+, options.txt tuned (maxResourceThreads/tripleBuffer)}";
           [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (PE imports mscoree.dll: $mscoree_hit)";
           [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
+          [ -n "${DXM_HOOK_BACKEND:-}" ] && echo "upscaler-fg: backend=$DXM_HOOK_BACKEND (${DXM_HOOK_REASON:-auto})";
           [ -n "${D3D12MTL_GPU_NAME:-}${hw_cpu_name:-}" ] && echo "hw: gpu=\"${D3D12MTL_GPU_NAME:-default}\" vendor=${D3D12MTL_VENDOR_ID:-0x106B} cpu=\"${hw_cpu_name:-default}\" (${hw_cpu_threads:-?}T @ ${hw_cpu_mhz:-?}MHz)"; } >> "$R/logs/steam-tool.log" 2>/dev/null
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} emu=$resolved_emu($want_emu_dll) dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \

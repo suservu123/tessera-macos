@@ -1,14 +1,3 @@
-// M3 compatibility test: the API surface real engines use on start-up and every frame.
-//  - newer interfaces: ID3D12Device9, ID3D12GraphicsCommandList6 (from CreateCommandList1),
-//    ID3D12Resource2::GetDesc1, ID3D12Fence1
-//  - CheckFeatureSupport: root signature 1.1, OPTIONS1 wave ops, OPTIONS5..21
-//  - a DXC-compiled root signature (RTS0 container) used in a pipeline state stream
-//  - a PSO without pRootSignature that takes the one compiled into its shaders
-//  - placed resources (CreateHeap + CreatePlacedResource), GetResourceAllocationInfo
-//  - BeginRenderPass with a CLEAR beginning access
-//  - Windows: SetEventOnCompletion with a Win32 event; DXGI EnumOutputs with display modes
-// Left half drawn by the stream PSO (tint A), right half by the embedded-root-signature PSO
-// (tint B); every pixel checked.
 #include "test_common.hpp"
 #include "compat_ps.h"
 #include "compat_rs.h"
@@ -21,7 +10,6 @@
 #include <vector>
 #include <initializer_list>
 
-// A pipeline state stream as d3dx12 builds it: alignas(void*) {type; inner}.
 template <D3D12_PIPELINE_STATE_SUBOBJECT_TYPE Type, class T> struct alignas(void *) Sub {
   D3D12_PIPELINE_STATE_SUBOBJECT_TYPE type = Type;
   T inner;
@@ -38,7 +26,6 @@ int main() {
   dev0->Release();
   CHECK(dev != nullptr, "ID3D12Device9");
 
-  // Features
   D3D12_FEATURE_DATA_ROOT_SIGNATURE rsf = {D3D_ROOT_SIGNATURE_VERSION_1_1};
   HR(dev->CheckFeatureSupport(D3D12_FEATURE_ROOT_SIGNATURE, &rsf, sizeof(rsf)));
   D3D12_FEATURE_DATA_D3D12_OPTIONS1 o1 = {};
@@ -54,7 +41,6 @@ int main() {
         rsf.HighestVersion == D3D_ROOT_SIGNATURE_VERSION_1_1, o1.WaveOps, o1.WaveLaneCountMin, sm.HighestShaderModel,
         o5.RaytracingTier);
 
-  // Queue, allocator, list via CreateCommandList1 (starts closed), fence
   D3D12_COMMAND_QUEUE_DESC qd = {D3D12_COMMAND_LIST_TYPE_DIRECT};
   ID3D12CommandQueue *queue = nullptr;
   HR(dev->CreateCommandQueue(&qd, __uuidof(ID3D12CommandQueue), (void **)&queue));
@@ -67,7 +53,6 @@ int main() {
   HR(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, __uuidof(ID3D12Fence1), (void **)&fence));
   CHECK(list && fence, "ID3D12GraphicsCommandList6 from CreateCommandList1, ID3D12Fence1");
 
-  // Root signature from a DXC-compiled RTS0 blob, used in a pipeline state stream
   ID3D12RootSignature *rs = nullptr;
   HR(dev->CreateRootSignature(0, compat_rs, compat_rs_len, __uuidof(ID3D12RootSignature), (void **)&rs));
   CHECK(rs != nullptr, "CreateRootSignature from a DXC-compiled RTS0 container (%u bytes)", compat_rs_len);
@@ -101,7 +86,6 @@ int main() {
   HR(dev->CreatePipelineState(&sd, __uuidof(ID3D12PipelineState), (void **)&pso_stream));
   CHECK(pso_stream != nullptr, "CreatePipelineState from a pipeline state stream (%zu bytes)", sizeof(stream));
 
-  // PSO without pRootSignature: the root signature compiled into the shaders
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {};
   pd.VS = {compat_vs, compat_vs_len};
   pd.PS = {compat_ps, compat_ps_len};
@@ -116,7 +100,6 @@ int main() {
   HR(dev->CreateGraphicsPipelineState(&pd, __uuidof(ID3D12PipelineState), (void **)&pso_embedded));
   CHECK(pso_embedded != nullptr, "PSO with the root signature embedded in its shaders");
 
-  // Placed resources: render target in a DEFAULT heap, readback buffer in a READBACK heap
   D3D12_RESOURCE_DESC td = {};
   td.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
   td.Width = W;
@@ -170,7 +153,6 @@ int main() {
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rtv_heap);
   dev->CreateRenderTargetView(rt, nullptr, rtv);
 
-  // Record: render pass with a clear, two draws, copy out
   HR(alloc->Reset());
   HR(list->Reset(alloc, nullptr));
   D3D12_RENDER_PASS_RENDER_TARGET_DESC rp = {};
@@ -231,7 +213,6 @@ int main() {
         l[0], l[1], l[2], r[0], r[1], r[2], bad);
   readback->Unmap(0, nullptr);
 
-  // WriteBufferImmediate (Cyberpunk 2077's GPU crash markers), the same address twice: last wins
   {
     D3D12_HEAP_PROPERTIES hp = {D3D12_HEAP_TYPE_READBACK};
     D3D12_RESOURCE_DESC wd = bd;
@@ -254,7 +235,7 @@ int main() {
     HR(marks->Map(0, nullptr, (void **)&m));
     CHECK(m[1] == 0xcafef00du && m[3] == 0xdeadbeefu, "WriteBufferImmediate: %08x %08x", m[1], m[3]);
     marks->Unmap(0, nullptr);
-    // Markers around a copy (written inside the copy's open compute encoder) and the copy itself
+
     {
       D3D12_HEAP_PROPERTIES up = {D3D12_HEAP_TYPE_UPLOAD};
       ID3D12Resource *src = nullptr;
@@ -278,8 +259,7 @@ int main() {
       CHECK(m[5] == 0xa1u && m[6] == 0xb2u && m[7] == 0xb3u && m[32] == 0x100 && m[47] == 0x10f,
             "WriteBufferImmediate around a copy: %x %x %x, copy %x %x", m[5], m[6], m[7], m[32], m[47]);
       marks->Unmap(0, nullptr);
-      // Crash-report markers (MARKER_IN/OUT) in a list with nothing else wait for a later compute encoder,
-      // here in the next submit (a copy): both writes land, in order (the same address: the later wins).
+
       HR(alloc->Reset());
       HR(list->Reset(alloc, nullptr));
       const D3D12_WRITEBUFFERIMMEDIATE_MODE in[2] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN, D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_IN};
@@ -287,7 +267,7 @@ int main() {
       l2->WriteBufferImmediate(2, c1, in);
       HR(list->Close());
       queue->ExecuteCommandLists(1, lists);
-      HR(alloc->Reset()); // the GPU may still use it: only after the fence below in real code; here nothing was encoded
+      HR(alloc->Reset());
       HR(list->Reset(alloc, nullptr));
       const D3D12_WRITEBUFFERIMMEDIATE_MODE out[1] = {D3D12_WRITEBUFFERIMMEDIATE_MODE_MARKER_OUT};
       D3D12_WRITEBUFFERIMMEDIATE_PARAMETER c2[1] = {{va + 36, 0xc3u}};
@@ -307,7 +287,6 @@ int main() {
     marks->Release();
   }
 
-  // Pipeline library: store, load by name, serialize, reload (empty), foreign blob refused
   {
     ID3D12Device1 *d1 = nullptr;
     HR(dev->QueryInterface(__uuidof(ID3D12Device1), (void **)&d1));

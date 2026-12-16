@@ -1,9 +1,3 @@
-// M4 Nanite's virtual shadow map hardware rasteriser, in miniature (shaders/vsmraster.hlsl): an
-// attachment-less 16384x16384 pass whose pixel shader does a 32-bit InterlockedMax into slice 1 of a
-// RWTexture2DArray<uint>. Drawn directly and through ExecuteIndirect, both with StartInstance 5
-// (SV_InstanceID must still start at 0). The pixel shader alpha-tests a mipmapped mask with implicit
-// derivatives after lanes of a quad returned (bounds), as UE's masked materials do in Nanite's
-// VSM rasteriser. With Nanite on, E33's shadows were wrong in such passes.
 #include "test_common.hpp"
 #include "vsmraster_ps66.h"
 #include "vsmraster_vs.h"
@@ -58,7 +52,6 @@ int main() {
   g.dev->CreateUnorderedAccessView(tex, nullptr, &ud, cpu_start(heap));
   g.dev->CreateUnorderedAccessView(tex, nullptr, &ud, cpu_start(cheap));
 
-  // the mask: 64x64 RGBA8, 7 mips; mip 0 alpha (x + y) & 1, the others 0.5
   const UINT MIPS = 7;
   D3D12_RESOURCE_DESC md = {D3D12_RESOURCE_DIMENSION_TEXTURE2D, 0, 64, 64, 1, MIPS, DXGI_FORMAT_R8G8B8A8_UNORM, {1, 0},
                             D3D12_TEXTURE_LAYOUT_UNKNOWN, D3D12_RESOURCE_FLAG_NONE};
@@ -80,7 +73,7 @@ int main() {
   D3D12_CPU_DESCRIPTOR_HANDLE srvh = cpu_start(heap);
   srvh.ptr += g.dev->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
   g.dev->CreateShaderResourceView(mask, nullptr, srvh);
-  // the views: 2 float4s of a 4 KB buffer of 1.0s
+
   ID3D12Resource *views = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 4096, D3D12_RESOURCE_STATE_GENERIC_READ);
   float *vf = nullptr;
   HR(views->Map(0, nullptr, (void **)&vf));
@@ -120,14 +113,12 @@ int main() {
   a[0] = {6, N, 0, 5};
   args->Unmap(0, nullptr);
 
-  // expected: slice 1, page i (8x8 pages of 8x8 texels) holds depth_i where the mask's mip 0 is 1;
-  // instance 5 only its right half, instance 6 nothing
   uint32_t want[SLICES][H][W] = {};
   for (UINT i = 0; i < N; i++) {
     if (i == 6) continue;
     for (UINT y = 0; y < 8; y++)
       for (UINT x = (i == 5 ? 4 : 0); x < 8; x++) {
-        // the vertex shader's depth, linear in screen space, at the pixel centre
+
         float d = (float)(0.05 + 0.03 * i + 2e-5 * (x + 0.5 - 4) + 1e-5 * (y + 0.5 - 4));
         uint32_t u;
         memcpy(&u, &d, 4);
@@ -180,7 +171,7 @@ int main() {
           float gf, wf;
           memcpy(&gf, &got, 4);
           memcpy(&wf, &want[s][y][x], 4);
-          // a shadow map's depth: off by more than a few ulps, it shadows its own surface
+
           const uint32_t ulps = got > want[s][y][x] ? got - want[s][y][x] : want[s][y][x] - got;
           if (want[s][y][x]) max_ulps = ulps > max_ulps ? ulps : max_ulps;
           bool ok = want[s][y][x] ? ulps <= 64 : got == 0;

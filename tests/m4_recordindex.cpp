@@ -1,7 +1,3 @@
-// M4 per-record root constants for a run of indirect dispatches, as Unreal 5.4's Nanite shades its
-// material bins (tests/shaders/recordindex.hlsl): before each ExecuteIndirect the pipeline and a root
-// constant in register space 3 change. Every record must see its own constant: with a wrong one the
-// bins' dispatches shade nothing (Nanite surfaces black).
 #include "test_common.hpp"
 #include "recordindex_cs66.h"
 

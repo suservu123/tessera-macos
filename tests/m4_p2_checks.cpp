@@ -1,9 +1,3 @@
-// M4 Mullion P2 verification test (runs under MTL_DEBUG_LAYER=1):
-//  1. MUL-09 (FB23291220): R16_UINT DrawIndexedInstanced with ODD StartIndexLocation (1 and 3)
-//     must align indexBuffer VA to 4 bytes via indirect indexStart=1 and render exact pixels.
-//  2. MUL-12: Real D3D12_QUERY_TYPE_TIMESTAMP via MTL4CounterHeap resolves hardware GPU
-//     nanosecond timestamps (ts0 > 0, ts1 >= ts0, untouched slot ts2 == 0).
-//  3. MUL-07: Lazy Zero-on-Read skips eager zero_queue when freshly created RT is immediately cleared.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"
@@ -15,7 +9,6 @@ int main() {
   Gpu g;
   HR(g.init());
 
-  // Root signature: 4 root constants at b0
   D3D12_ROOT_PARAMETER param = {};
   param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   param.Constants = {0, 0, 4};
@@ -60,8 +53,6 @@ int main() {
   D3D12_CPU_DESCRIPTOR_HANDLE rtv = cpu_start(rheap);
   g.dev->CreateRenderTargetView(rt, nullptr, rtv);
 
-  // MUL-09 index buffer: index 0 is dummy (99), indices [1,2,3] = {0,1,2} (ODD StartIndexLocation=1),
-  // indices [3,4,5] = {2,0,1} (ODD StartIndexLocation=3).
   ID3D12Resource *ib = make_buffer(g.dev, D3D12_HEAP_TYPE_UPLOAD, 64, D3D12_RESOURCE_STATE_GENERIC_READ);
   uint16_t *ip = nullptr;
   HR(ib->Map(0, nullptr, (void **)&ip));
@@ -71,19 +62,14 @@ int main() {
 
   D3D12_INDEX_BUFFER_VIEW ibv = {ib->GetGPUVirtualAddress(), 16, DXGI_FORMAT_R16_UINT};
 
-  // MUL-12 timestamp query heap (4 slots: write 0 before draw, write 1 after draw, leave 2 unwritten)
   D3D12_QUERY_HEAP_DESC qhd = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 4, 0};
   ID3D12QueryHeap *qheap = nullptr;
   HR(g.dev->CreateQueryHeap(&qhd, __uuidof(ID3D12QueryHeap), (void **)&qheap));
   ID3D12Resource *ts_rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, 64, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Readback for rendered pixels
   const UINT row_pitch = 256;
   ID3D12Resource *px_rb = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, row_pitch * H, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  // Record: immediately clear fresh RT (tests MUL-07 Lazy Zero-on-Read), timestamp 0,
-  // draw left half with odd StartIndexLocation=1 (green), draw right half with odd StartIndexLocation=3 (blue),
-  // timestamp 1, resolve timestamps 0..3, copy RT to readback.
   g.begin();
   const float clr[4] = {0.0f, 0.0f, 0.0f, 1.0f};
   g.list->ClearRenderTargetView(rtv, clr, 0, nullptr);
@@ -97,14 +83,12 @@ int main() {
   g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
   g.list->IASetIndexBuffer(&ibv);
 
-  // Left half: odd StartIndexLocation = 1, tint = (0.0, 1.0, 0.0, 1.0)
   D3D12_RECT sc_l = {0, 0, (LONG)(W / 2), (LONG)H};
   g.list->RSSetScissorRects(1, &sc_l);
   const float green[4] = {0.0f, 1.0f, 0.0f, 1.0f};
   g.list->SetGraphicsRoot32BitConstants(0, 4, green, 0);
   g.list->DrawIndexedInstanced(3, 1, 1, 0, 0);
 
-  // Right half: odd StartIndexLocation = 3, tint = (0.0, 0.0, 1.0, 1.0)
   D3D12_RECT sc_r = {(LONG)(W / 2), 0, (LONG)W, (LONG)H};
   g.list->RSSetScissorRects(1, &sc_r);
   const float blue[4] = {0.0f, 0.0f, 1.0f, 1.0f};
@@ -130,7 +114,6 @@ int main() {
 
   g.submit_and_wait();
 
-  // Verify MUL-09 + MUL-07 pixel output
   uint8_t *px = nullptr;
   HR(px_rb->Map(0, nullptr, (void **)&px));
   const uint8_t *pl = px + (H / 2) * row_pitch + (W / 4) * 4;
@@ -143,7 +126,6 @@ int main() {
         pr[0], pr[1], pr[2], pr[3]);
   px_rb->Unmap(0, nullptr);
 
-  // Verify MUL-12 hardware GPU timestamps
   UINT64 freq = 0;
   HR(g.queue->GetTimestampFrequency(&freq));
   uint64_t *ts = nullptr;

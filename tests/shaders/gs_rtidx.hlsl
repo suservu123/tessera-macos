@@ -1,6 +1,3 @@
-// Pass-through triangle GS test (UE4 WriteToSliceMainVS + WriteToSliceMainGS pattern):
-// VS computes slice index into TEXCOORD1; GS has zero resources and only promotes TEXCOORD1
-// to SV_RenderTargetArrayIndex. Collapsed directly into VS on Apple Silicon.
 cbuffer C : register(b0) { float4 slice_color[2]; };
 
 struct VSIn {

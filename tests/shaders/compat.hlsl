@@ -1,4 +1,3 @@
-// M3 compatibility test shaders: the M1 triangle with its root signature compiled in.
 #define RS "RootConstants(num32BitConstants=4, b0)"
 
 cbuffer Tint : register(b0) { float4 tint; };

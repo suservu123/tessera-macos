@@ -1,5 +1,3 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// MUL-11: Lock-free per-thread ARM64 flight recorder (cntvct_el0, ~2 ns/event, 0 locks on hot path).
 #pragma once
 
 #include <atomic>
@@ -121,4 +119,4 @@ inline void tessera_flight_dump(FILE *out) {
   }
 }
 
-} // namespace d3d12mtl
+}

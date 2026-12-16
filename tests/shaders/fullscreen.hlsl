@@ -1,5 +1,3 @@
-// A full-screen triangle from SV_VertexID that covers the whole target, coloured by a
-// root constant.
 cbuffer C : register(b0) { float4 col; };
 float4 vs_main(uint id : SV_VertexID) : SV_Position {
   float2 uv = float2((id << 1) & 2, id & 2);

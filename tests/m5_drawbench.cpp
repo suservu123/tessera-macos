@@ -1,9 +1,3 @@
-// Draw-cost benchmark (not part of `make test`): GPU time of many tiny draws through the layer.
-//  a) N DrawInstanced(3) with SetGraphicsRoot32BitConstants before each (a typical UE direct draw)
-//  b) N ExecuteIndirect calls of one {constants, DRAW} command each (UE's GPU-culled mesh draws)
-// Each draw covers one pixel (1x1 viewport), so the time is per-draw overhead, not shading.
-// GPU time: run with D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=0.01 and read the "profile: submit" lines;
-// wall time per submit is printed too.
 #include "test_common.hpp"
 #include "triangle_ps.h"
 #include "triangle_vs.h"

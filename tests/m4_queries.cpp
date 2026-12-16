@@ -1,9 +1,3 @@
-// M4 queries (ResolveQueryData):
-//  - occlusion queries are measured (Metal visibility results): a quad hidden behind an occluder counts 0, a visible
-//    one its pixels (binary: 1); the first query begins in a pass that already drew (the pass is split for it);
-//    a second submit counts again from 0 (the resolve zeroes the accumulated counts);
-//    D3D12MTL_OCCLUSION_FAKE=1: every occlusion query reads 2^24 (binary 1);
-//  - timestamps increase, resolved straight into a readback buffer (D3D12MTL_FILL_CPU) and through a GPU buffer.
 #include "test_common.hpp"
 #include "occlusion_ps.h"
 #include "occlusion_vs.h"
@@ -81,7 +75,7 @@ int main() {
     g.list->SetGraphicsRootSignature(root);
     g.list->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
     g.list->SetGraphicsRoot32BitConstant(0, 0, 0);
-    g.list->DrawInstanced(6, 1, 0, 0); // the occluder: the pass opens before any query
+    g.list->DrawInstanced(6, 1, 0, 0);
   };
   auto query_on = [&](ID3D12QueryHeap *h, D3D12_QUERY_TYPE t, UINT i, UINT quad) {
     g.list->BeginQuery(h, t, i);
@@ -94,12 +88,12 @@ int main() {
   g.begin();
   g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 0);
   setup();
-  query(D3D12_QUERY_TYPE_OCCLUSION, 0, 1);        // hidden
+  query(D3D12_QUERY_TYPE_OCCLUSION, 0, 1);
   g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);        // visible
+  query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
   g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 2);
-  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2); // visible
-  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1); // hidden
+  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2);
+  query(D3D12_QUERY_TYPE_BINARY_OCCLUSION, 3, 1);
   g.list->EndQuery(ts, D3D12_QUERY_TYPE_TIMESTAMP, 3);
   g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, rb, 0);
   g.list->ResolveQueryData(occ, D3D12_QUERY_TYPE_BINARY_OCCLUSION, 2, 2, rb, 16);
@@ -110,7 +104,6 @@ int main() {
   g.list->CopyBufferRegion(rb, 64, gpu, 0, 64);
   g.submit_and_wait();
 
-  // Second submit: the same visible query again, resolved through a GPU buffer.
   g.begin();
   setup();
   query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
@@ -122,8 +115,6 @@ int main() {
   g.list->CopyBufferRegion(rb, 128, gpu, 0, 8);
   g.submit_and_wait();
 
-  // Third submit: resolves inside the open pass (they wait for the pass to end), the slot begun again after
-  // its resolve, draws after them in the same pass. Each resolve reads only its own query.
   g.begin();
   setup();
   query(D3D12_QUERY_TYPE_OCCLUSION, 1, 2);
@@ -136,24 +127,22 @@ int main() {
   g.list->DrawInstanced(6, 1, 0, 0);
   g.submit_and_wait();
 
-  // Fourth submit: 65,536-slot occlusion heap (UE4 / Stellar Blade ring buffer) across 128 KB chunk
-  // boundaries and Apple Silicon's 256 KB (32,768-slot) hardware visibilityResultBuffer offset wrap.
   g.begin();
   setup();
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 0, 2);     // visible (chunk 0)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 1, 1);     // hidden  (chunk 0)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 1); // hidden  (chunk 0 tail)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16383, 2); // visible (chunk 0 tail)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16384, 2); // visible (chunk 1 head)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16385, 1); // hidden  (chunk 1 head)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2); // visible (right before 256 KB)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32768, 2); // visible (at 256 KB HW wrap)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2); // visible (Stellar Blade failing idx)
-  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57562, 1); // hidden  (chunk 3)
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 0, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 1, 1);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 1);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16383, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16384, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 16385, 1);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 32768, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2);
+  query_on(big, D3D12_QUERY_TYPE_OCCLUSION, 57562, 1);
   g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 0, 2, rb, 256);
-  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 4, rb, 272); // spans chunk 0 -> 1
-  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2, rb, 304); // spans chunk 1 -> 2
-  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2, rb, 320); // chunk 3 (> 256 KB)
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 16382, 4, rb, 272);
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 32767, 2, rb, 304);
+  g.list->ResolveQueryData(big, D3D12_QUERY_TYPE_OCCLUSION, 57561, 2, rb, 320);
   g.submit_and_wait();
 
   uint64_t *v = nullptr;
@@ -172,7 +161,7 @@ int main() {
     CHECK(v[20] == pixels && v[21] == pixels && v[22] == 0, "resolves in an open pass: visible %llu, again %llu, hidden %llu",
           (unsigned long long)v[20], (unsigned long long)v[21], (unsigned long long)v[22]);
   const uint64_t exp_vis = fake ? full : pixels, exp_hid = fake ? full : 0;
-  // Indices in v (bytes 256..336 -> v[32..41]): [0, 1, 16382, 16383, 16384, 16385, 32767, 32768, 57561, 57562]
+
   CHECK(v[32] == exp_vis && v[33] == exp_hid &&
         v[34] == exp_hid && v[35] == exp_vis && v[36] == exp_vis && v[37] == exp_hid &&
         v[38] == exp_vis && v[39] == exp_vis && v[40] == exp_vis && v[41] == exp_hid,

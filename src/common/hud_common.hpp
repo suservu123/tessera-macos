@@ -1,6 +1,3 @@
-// Shared Metal Performance HUD service & unprivileged Apple Silicon power/GPU telemetry.
-// Objective-C++ ARC header shared by D3D12 (src/backend/hud.mm) and D3D11/Vulkan/DX9 (src/post/post_metal4.mm).
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #pragma once
 
 #import <Foundation/Foundation.h>
@@ -24,10 +21,10 @@
 namespace tessera_hud {
 
 struct HudLine {
-  const char *key;    // stable logical identifier while the line is shown
-  std::string name;   // left column
-  std::string value;  // right column
-  uint32_t value_color = UINT32_MAX; // 0xAABBGGRR; ~0 = HUD default
+  const char *key;
+  std::string name;
+  std::string value;
+  uint32_t value_color = UINT32_MAX;
 };
 
 constexpr uint32_t kHudGreen = 0xFF59C734u;
@@ -114,10 +111,6 @@ struct Low1Tracker {
   }
 };
 
-// Unprivileged Apple Silicon CPU/GPU clock (MHz), GPU active residency (%), & power (Watts):
-//  - DVFS frequency tables from IOKit `AppleARMIODevice` -> `pmgr` (`voltage-states1/5-sram`, `voltage-states9`)
-//  - Live P-core / E-core / GPU residency + CPU/GPU Energy from `/usr/lib/libIOReport.dylib`
-//  - Fallback CPU/GPU Watts from `AppleSMC` (`PCPC`/`PHPC`/`PG0C`/`PG0R`)
 struct PowerTelemetry {
   struct SMCKeyData_vers_t { char major; char minor; char build; char reserved[1]; uint16_t release; };
   struct SMCKeyData_pLimitData_t { uint16_t version; uint16_t length; uint32_t cpuPLimit; uint32_t gpuPLimit; uint32_t memPLimit; };
@@ -176,7 +169,7 @@ struct PowerTelemetry {
     SMCKeyData_t in = {}, res = {};
     in.key = key;
     in.keyInfo.dataSize = 4;
-    in.data8 = 5; // kSMCReadKey
+    in.data8 = 5;
     size_t out_sz = sizeof(res);
     if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &res, &out_sz) != KERN_SUCCESS || res.result != 0)
       return false;
@@ -190,7 +183,7 @@ struct PowerTelemetry {
       uint32_t k = smc_fourcc(candidates[i]);
       SMCKeyData_t in = {}, res = {};
       in.key = k;
-      in.data8 = 9; // kSMCReadKeyInfo
+      in.data8 = 9;
       size_t out_sz = sizeof(res);
       if (IOConnectCallStructMethod(conn, 2, &in, sizeof(in), &res, &out_sz) == KERN_SUCCESS && res.result == 0 &&
           res.keyInfo.dataSize == 4 && res.keyInfo.dataType == smc_fourcc("flt ")) {
@@ -430,8 +423,6 @@ struct HudService {
     return true;
   }
 
-  // Shows `lines` in exact order: from the first differing key onward, old rows are removed
-  // and new rows are inserted with fresh generation-suffixed IDs so conditional rows appear/hide cleanly.
   void set_lines(const std::vector<HudLine> &lines) {
     if (!service || !keys) return;
     @autoreleasepool {
@@ -490,4 +481,4 @@ inline HudService &shared_hud_service() {
   return *s;
 }
 
-} // namespace tessera_hud
+}

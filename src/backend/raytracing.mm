@@ -1,5 +1,3 @@
-// d3d12mtl Metal 4 backend — DXR 1.1 acceleration structure descriptors and lifecycle.
-// SPDX-License-Identifier: LGPL-2.1-or-later
 #include "backend.hpp"
 
 #include <algorithm>
@@ -19,25 +17,25 @@ namespace {
 
 MTLAccelerationStructureUsage as_usage(uint32_t f) {
   MTLAccelerationStructureUsage u = MTLAccelerationStructureUsageNone;
-  if (f & 1u) u |= MTLAccelerationStructureUsageRefit;                 // ALLOW_UPDATE
-  if (f & 4u) u |= MTLAccelerationStructureUsagePreferFastIntersection; // PREFER_FAST_TRACE
-  if (f & 8u) u |= MTLAccelerationStructureUsagePreferFastBuild;        // PREFER_FAST_BUILD
-  if (f & 16u) u |= MTLAccelerationStructureUsageMinimizeMemory;        // MINIMIZE_MEMORY
+  if (f & 1u) u |= MTLAccelerationStructureUsageRefit;
+  if (f & 4u) u |= MTLAccelerationStructureUsagePreferFastIntersection;
+  if (f & 8u) u |= MTLAccelerationStructureUsagePreferFastBuild;
+  if (f & 16u) u |= MTLAccelerationStructureUsageMinimizeMemory;
   return u;
 }
 
 MTLAttributeFormat rt_vertex_format(uint32_t dxgi) {
   switch (dxgi) {
-  case 16: return MTLAttributeFormatFloat2;              // R32G32_FLOAT
-  case 10: return MTLAttributeFormatHalf4;               // R16G16B16A16_FLOAT
-  case 34: return MTLAttributeFormatHalf2;               // R16G16_FLOAT
-  case 13: return MTLAttributeFormatShort4Normalized;    // R16G16B16A16_SNORM
-  case 37: return MTLAttributeFormatShort2Normalized;    // R16G16_SNORM
-  default: return MTLAttributeFormatFloat3;              // R32G32B32_FLOAT
+  case 16: return MTLAttributeFormatFloat2;
+  case 10: return MTLAttributeFormatHalf4;
+  case 34: return MTLAttributeFormatHalf2;
+  case 13: return MTLAttributeFormatShort4Normalized;
+  case 37: return MTLAttributeFormatShort2Normalized;
+  default: return MTLAttributeFormatFloat3;
   }
 }
 
-} // namespace
+}
 
 id<MTLAccelerationStructure> as_find(Device *d, uint64_t va) {
   std::lock_guard<std::mutex> g(d->as_lock);
@@ -45,7 +43,6 @@ id<MTLAccelerationStructure> as_find(Device *d, uint64_t va) {
   return it == d->as_by_va.end() ? nil : it->second;
 }
 
-// An acceleration structure the GPU may still read: freed once every queue is past the work submitted so far.
 void as_bury(Device *d, id<MTLAccelerationStructure> as) {
   std::lock_guard<std::mutex> g(d->grave_lock);
   Device::Grave gr{retain(as), {}};
@@ -53,7 +50,6 @@ void as_bury(Device *d, id<MTLAccelerationStructure> as) {
   d->graves.push_back(std::move(gr));
 }
 
-// `for_prebuild`: sizes are asked with no real buffers; Metal wants non-zero addresses then.
 MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t build_flags, uint32_t count,
                                                         const d3dmtl_rt_geom_desc *geoms, uint64_t inst_va, bool for_prebuild) {
   const uint64_t dummy = for_prebuild ? 4096ull : 0ull;
@@ -80,7 +76,7 @@ MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t buil
       td.vertexStride = vstride;
       if (g.vertex_count) td.vertexBuffer = MTL4BufferRangeMake(g.vertex_va ? g.vertex_va : dummy, g.vertex_count * vstride);
       if (g.index_count && g.index_format) {
-        const bool u16 = g.index_format == 57; // DXGI_FORMAT_R16_UINT
+        const bool u16 = g.index_format == 57;
         td.indexType = u16 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
         td.indexBuffer = MTL4BufferRangeMake(g.index_va ? g.index_va : dummy, (uint64_t)g.index_count * (u16 ? 2 : 4));
         td.triangleCount = g.index_count / 3;
@@ -89,13 +85,14 @@ MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t buil
       }
       if (g.transform_va) {
         td.transformationMatrixBuffer = MTL4BufferRangeMake(g.transform_va, 48);
-        td.transformationMatrixLayout = MTLMatrixLayoutRowMajor; // D3D12's 3x4 row-major
+        td.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
       }
       [arr addObject:td];
     } else {
       MTL4AccelerationStructureBoundingBoxGeometryDescriptor *bd = [MTL4AccelerationStructureBoundingBoxGeometryDescriptor new];
       bd.opaque = (g.flags & 1u) != 0;
       bd.allowDuplicateIntersectionFunctionInvocation = (g.flags & 2u) == 0;
+      bd.intersectionFunctionTableOffset = 1;
       const uint64_t stride = g.aabb_stride ? g.aabb_stride : 24;
       bd.boundingBoxStride = stride;
       bd.boundingBoxCount = g.aabb_count;
@@ -107,7 +104,6 @@ MTL4AccelerationStructureDescriptor *make_as_descriptor(bool tlas, uint32_t buil
   return d;
 }
 
-// Metal 3 acceleration structure descriptors for Apple7/Apple8 GPUs (M1/M2), where Metal 4 RT descriptors are not supported.
 MTLAccelerationStructureDescriptor *make_m3_as_descriptor(Device *d, bool tlas, uint32_t build_flags, uint32_t count,
                                                           const d3dmtl_rt_geom_desc *geoms, uint64_t inst_va,
                                                           id<MTLBuffer> count_buf, uint64_t count_off, bool for_prebuild) {
@@ -164,6 +160,7 @@ MTLAccelerationStructureDescriptor *make_m3_as_descriptor(Device *d, bool tlas, 
       MTLAccelerationStructureBoundingBoxGeometryDescriptor *bd = [MTLAccelerationStructureBoundingBoxGeometryDescriptor descriptor];
       bd.opaque = (g.flags & 1u) != 0;
       bd.allowDuplicateIntersectionFunctionInvocation = (g.flags & 2u) == 0;
+      bd.intersectionFunctionTableOffset = 1;
       bd.boundingBoxStride = g.aabb_stride ? g.aabb_stride : 24;
       bd.boundingBoxCount = g.aabb_count;
       if (!for_prebuild && g.aabb_count) {
@@ -186,7 +183,7 @@ uint32_t rt_prebuild_info(d3dmtl_rt_prebuild_info *a) {
   a->result_bytes = a->scratch_bytes = a->update_scratch_bytes = 0;
   if (!d->mtl.supportsRaytracing) return D3DMTL_E_FAIL;
   const auto *geoms = a->geoms ? reinterpret_cast<const d3dmtl_rt_geom_desc *>((uintptr_t)a->geoms) : nullptr;
-  if (!a->count) { a->result_bytes = 256; return D3DMTL_OK; }
+  if (!a->count) { a->result_bytes = 256; a->scratch_bytes = 256; a->update_scratch_bytes = 256; return D3DMTL_OK; }
   MTLAccelerationStructureDescriptor *desc = d->has_mtl4_rt
       ? (MTLAccelerationStructureDescriptor *)make_as_descriptor(a->is_tlas, a->build_flags, a->count, geoms, 0, true)
       : make_m3_as_descriptor(d, a->is_tlas, a->build_flags, a->count, geoms, 0, nil, 0, true);
@@ -198,4 +195,4 @@ uint32_t rt_prebuild_info(d3dmtl_rt_prebuild_info *a) {
   return D3DMTL_OK;
 }
 
-} // namespace d3d12mtl::backend
+}

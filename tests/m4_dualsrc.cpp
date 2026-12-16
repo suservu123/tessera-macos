@@ -1,14 +1,3 @@
-// M4 dual-source blending:
-// 1. Pixel shader writing only SV_Target0 (Cyberpunk 2077's mirror glass, dst * SRC1_COLOR):
-//    D3D12 hardware keeps the destination, so missing source 1 reads as 1. Target 0.5 grey,
-//    shader (0.25, 0.25, 0.25, 0.5): rgb 0.25 + 0.5 * 1 = 0.75, alpha 0.5 + 0.5 * (1 - 0.5) = 0.75.
-// 2. Pixel shader writing SV_Target0 (0.25, 0.80, 0.75, 0.20) and SV_Target1 (0.00, 0.50, 1.00, 0.40)
-//    (Cyberpunk 2077's wetness/decal masks) with SRC1_COLOR / INV_SRC1_COLOR and ONE / INV_SRC1_ALPHA,
-//    plus NumRenderTargets = 2 with RTVFormats[1] = DXGI_FORMAT_UNKNOWN:
-//    R = 0.25*0.0 + 0.5*1.0 = 0.50 (128)
-//    G = 0.80*0.5 + 0.5*0.5 = 0.65 (166)
-//    B = 0.75*1.0 + 0.5*0.0 = 0.75 (191)
-//    A = 0.20*1.0 + 0.5*0.6 = 0.50 (128)
 #include "test_common.hpp"
 #include "dualsrc_ps.h"
 #include "dualsrc_ps1.h"
@@ -48,7 +37,7 @@ int main() {
 
   D3D12_GRAPHICS_PIPELINE_STATE_DESC pd2 = pd;
   pd2.PS = {dualsrc_ps1, dualsrc_ps1_len};
-  pd2.NumRenderTargets = 2; // trailing DXGI_FORMAT_UNKNOWN slot must still qualify as single-target dual-source
+  pd2.NumRenderTargets = 2;
   pd2.RTVFormats[1] = DXGI_FORMAT_UNKNOWN;
   auto &bt2 = pd2.BlendState.RenderTarget[0];
   bt2.SrcBlend = D3D12_BLEND_SRC1_COLOR;

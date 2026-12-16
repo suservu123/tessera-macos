@@ -1,8 +1,3 @@
-// SPDX-License-Identifier: LGPL-2.1-or-later
-// Native Metal 4 unit test for built-in DXM-FG Next v5.3 (src/backend/dxm_fg_next.mm).
-// Verifies all 11 compute kernels under MTL_DEBUG_LAYER=1 across BGRA8Unorm (2x & 3x),
-// RGB10A2Unorm (2x, odd dimensions), RGBA16Float (3x), UE5 fast 220px reversed-Z pan,
-// DRS render-res direct motion sampling (mvW/mvH), and GPU scene-cut / camera-teleport guard.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 
@@ -36,14 +31,10 @@ static float f16_to_f32(uint16_t bits) {
 
 struct SceneSample {
   float r, g, b;
-  float depth; // reversed-Z: near = 0.80, far = 0.10
-  float mvx, mvy; // backward flow (pos0 - pos1) in pixels per 1.0 frame
+  float depth;
+  float mvx, mvy;
 };
 
-// Deterministic multi-depth parallax scene with smooth background, sharp moving foreground card,
-// and an optional static HUD badge at (14..42, 14..30).
-// When ue5_fast_orbit is true, uses UE5 infinite reversed-Z (near=0.1m: character at 2m -> 0.05,
-// background at 30m -> 0.00333) with a 220 px/frame background pan around a centered character.
 static SceneSample eval_scene(float x, float y, float t, bool with_hud, uint32_t w, uint32_t h,
                               bool ue5_fast_orbit = false) {
   const float bg_vx = ue5_fast_orbit ? -220.0f : 4.0f;
@@ -53,17 +44,15 @@ static SceneSample eval_scene(float x, float y, float t, bool with_hud, uint32_t
   const float bg_z  = ue5_fast_orbit ? (0.1f / 30.0f) : 0.10f;
   const float fg_z  = ue5_fast_orbit ? (0.1f / 2.0f)  : 0.80f;
 
-  // Static HUD badge (constant color & depth across frames, zero visual motion)
   if (with_hud && x >= 14.0f && x < 42.0f && y >= 14.0f && y < 30.0f) {
     bool border = (x < 16.0f || x >= 40.0f || y < 16.0f || y >= 28.0f);
     float r = border ? 0.95f : 0.18f;
     float g = border ? 0.82f : 0.65f;
     float b = border ? 0.15f : 0.92f;
-    // Deliberately keep background MV under the HUD to test depth-guarded static HUD identity lock.
+
     return {r, g, b, bg_z, -bg_vx, -bg_vy};
   }
 
-  // Foreground rectangle / centered 3rd-person character
   const float cx = (float)w * (ue5_fast_orbit ? 0.50f : 0.52f) + fg_vx * t;
   const float cy = (float)h * 0.48f + fg_vy * t;
   const float rx = ue5_fast_orbit ? 44.0f : (float)w * 0.16f;
@@ -78,7 +67,6 @@ static SceneSample eval_scene(float x, float y, float t, bool with_hud, uint32_t
     return {r, g, b, fg_z, -fg_vx, -fg_vy};
   }
 
-  // Smooth textured background
   float bx = (x - bg_vx * t) / (float)w;
   float by = (y - bg_vy * t) / (float)h;
   float w1 = 0.5f + 0.5f * std::sin((bx * 4.0f + by * 2.0f) * 3.14159265f);
@@ -128,7 +116,7 @@ static void upload_frame(id<MTLTexture> colorTex, id<MTLTexture> depthTex, id<MT
     }
     [colorTex replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0 withBytes:cbuf.data() bytesPerRow:w * 4];
   } else {
-    // MTLPixelFormatRGBA16Float
+
     std::vector<uint16_t> cbuf((size_t)w * h * 4);
     for (uint32_t y = 0; y < h; ++y) {
       for (uint32_t x = 0; x < w; ++x) {
@@ -192,7 +180,6 @@ static Metrics read_and_eval(id<MTLTexture> tex, MTLPixelFormat fmt, uint32_t w,
   double hud_sum = 0.0;
   uint64_t hud_cnt = 0;
 
-  // Exclude an 8px border around the frame edge to avoid out-of-frame disocclusion bias.
   for (uint32_t y = 0; y < h; ++y) {
     for (uint32_t x = 0; x < w; ++x) {
       size_t i = (size_t)y * w + x;
@@ -286,7 +273,7 @@ static bool run_suite(id<MTLDevice> dev, id<MTL4Compiler> compiler, id<MTL4Comma
   double worstHudMae = 0.0;
 
   for (unsigned step = 0; step < frames_to_run; ++step) {
-    const bool isPrime = (step == 0 || step == 3); // test reset_history mid-stream at step 3
+    const bool isPrime = (step == 0 || step == 3);
     const float t = (float)step;
     upload_frame(inColor, inDepth, inMotion, fmt, w, h, t, with_hud, ue5_fast_orbit);
 
@@ -316,8 +303,8 @@ static bool run_suite(id<MTLDevice> dev, id<MTL4Compiler> compiler, id<MTL4Comma
 
     id<MTL4CommandBuffer> cb = [dev newCommandBuffer];
     [cb beginCommandBufferWithAllocator:alloc];
-    ok = rt.encode_frame(cb, inMotion, 1.0f, 1.0f, /*depthRev=*/true,
-                         /*hudLock=*/with_hud, /*hudThresh=*/0.004f,
+    ok = rt.encode_frame(cb, inMotion, 1.0f, 1.0f,  true,
+                          with_hud,  0.004f,
                          isPrime ? nullptr : phases,
                          isPrime ? nullptr : privOut,
                          isPrime ? 0u : phaseCount,
@@ -355,7 +342,6 @@ static bool run_suite(id<MTLDevice> dev, id<MTL4Compiler> compiler, id<MTL4Comma
     }
   }
 
-  // Cleanup & residency leak verification
   [res removeAllocation:inColor];
   [res removeAllocation:inDepth];
   [res removeAllocation:inMotion];
@@ -453,7 +439,6 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
   const double ph[1] = {0.5};
   id<MTLTexture> outs[1] = {privOut};
 
-  // Test A: DRS direct render-res motion (160x100 -> 256x160)
   for (int step = 0; step < 2; ++step) {
     uploadDrs((float)step);
     if (step == 0) rt.reset_history();
@@ -485,7 +470,6 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
     printf("PASS [DRS_DirectMotion_HalfMV] %ux%u (mv %ux%u) 2x: PSNR=%.2f dB\n", W, H, MVW, MVH, mDrs.psnr);
   }
 
-  // Test B: GPU scene-cut / camera-teleport guard (abrupt solid dark -> bright cut snaps cleanly to c1 at alpha=0.5)
   std::vector<uint8_t> dark((size_t)W * H * 4, 0), bright((size_t)W * H * 4, 240);
   for (size_t i = 0; i < (size_t)W * H; ++i) { dark[i * 4 + 3] = 255; bright[i * 4 + 3] = 255; }
   std::vector<float> flatD((size_t)W * H, 0.5f);
@@ -531,9 +515,8 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
     printf("PASS [GPU_SceneCut_Guard] %ux%u: snapped cleanly (maxDiff=%d LSB)\n", W, H, maxDiff);
   }
 
-  // Test C: Bidirectional Laplacian Detail Restore + Coherent Real-Frame Blend A/B & GPU 32x32 Menu Detector
   {
-    // A/B on moving parallax scene: detailRestore=false vs detailRestore=true
+
     double psnrBase = 0.0, psnrDetail = 0.0;
     for (int mode = 0; mode < 2; ++mode) {
       for (int step = 0; step < 2; ++step) {
@@ -613,7 +596,7 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
     };
 
     d3d12mtl::FgMenuHysteresis hyst;
-    // 1) Normal gameplay HUD (~16% corner minimap/health) -> stays active
+
     fillUi(0.40f, 0.40f);
     uint32_t tHud = runMenu(0);
     hyst.update(tHud);
@@ -621,7 +604,7 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
       fprintf(stderr, "FAIL [GPU_MenuDetect_HUD]: tiles=%u paused=%d\n", tHud, (int)hyst.paused);
       okAll = false;
     }
-    // 2) Fullscreen Map / Pause Menu (100% UI) -> pauses FG (> 921/1024)
+
     fillUi(1.0f, 1.0f);
     uint32_t tFull = runMenu(1);
     hyst.update(tFull);
@@ -629,7 +612,7 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
       fprintf(stderr, "FAIL [GPU_MenuDetect_FullMenu]: tiles=%u paused=%d\n", tFull, (int)hyst.paused);
       okAll = false;
     }
-    // 3) Hysteresis band (~85% UI) -> stays paused (no flicker!)
+
     fillUi(1.0f, 0.85f);
     uint32_t tMid = runMenu(2);
     hyst.update(tMid);
@@ -637,7 +620,7 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
       fprintf(stderr, "FAIL [GPU_MenuDetect_HysteresisHold]: tiles=%u paused=%d\n", tMid, (int)hyst.paused);
       okAll = false;
     }
-    // 4) Close Menu back to gameplay HUD (~16%) -> resumes FG (<= 819/1024)
+
     fillUi(0.40f, 0.40f);
     uint32_t tClose = runMenu(3);
     hyst.update(tClose);
@@ -665,7 +648,7 @@ static bool run_drs_and_scenecut_tests(id<MTLDevice> dev, id<MTL4Compiler> compi
   return okAll;
 }
 
-} // namespace
+}
 
 int main() {
   @autoreleasepool {

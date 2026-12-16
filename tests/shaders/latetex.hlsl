@@ -1,6 +1,3 @@
-// M4 late passes forced past a barrier that orders vertex work (D3D12MTL_LATE_FORCE): a slow pixel shader writes a
-// full-screen triangle's positions into a 4x1 render target; the next render pass's vertex shader reads them from it
-// as a texture and draws green.
 cbuffer C : register(b0) { uint iterations; };
 Texture2D<float4> pos_tex : register(t0);
 

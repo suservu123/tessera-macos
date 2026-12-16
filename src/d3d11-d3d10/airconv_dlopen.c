@@ -1,8 +1,3 @@
-/*
- * SM50 (airconv) forwarder: lets d3d11-d3d10's winemetal.so reuse the shader converter compiled into
- * Protium's original winemetal.so without requiring an LLVM 15 build.
- * The original library must sit next to this one as winemetal.so.protium (or be named by TESSERA_D3D11_AIRCONV_PATH).
- */
 #include <dlfcn.h>
 #include <limits.h>
 #include <pthread.h>

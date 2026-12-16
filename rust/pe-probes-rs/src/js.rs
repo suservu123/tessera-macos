@@ -1,5 +1,3 @@
-//! JS values that JSON cannot express, and the JSON transport of the bindings.
-
 #![forbid(unsafe_code)]
 
 const MARKER_KEYS: [&str; 11] = [
@@ -77,7 +75,7 @@ fn is_json_marker_key_token(key_token: &str) -> bool {
 struct JsonMarkerEscaper<'a> {
     bytes: &'a [u8],
     pos: usize,
-    /// Output offsets of the objects to wrap under `$object`, spliced in at the end.
+
     wraps: Vec<usize>,
 }
 
@@ -228,7 +226,6 @@ fn escape_json_markers(text: &str) -> String {
     wrapped
 }
 
-/// Reads a structured argument sent by `index.cjs`.
 pub fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     if text == "{\"$undefined\":true}" {
         if let Ok(value) = serde_json::from_str::<T>(text) {
@@ -244,7 +241,6 @@ pub fn from_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String
     Ok(value)
 }
 
-/// Reads a typed structured argument sent by `index.cjs`, unwrapping `$object` marker escapes.
 pub fn from_plain_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, String> {
     if text == "{\"$undefined\":true}" {
         return serde_json::from_str::<T>("null").map_err(|e| format!("TypeError: {e}"));
@@ -256,12 +252,10 @@ pub fn from_plain_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T, 
     serde_json::from_value(value).map_err(|e| format!("TypeError: {e}"))
 }
 
-/// Writes a structured result for `index.cjs`.
 pub fn to_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     serde_json::to_string(value).map_err(|e| e.to_string())
 }
 
-/// Writes a typed structured result for `index.cjs`, escaping marker-shaped objects under `$object`.
 pub fn to_plain_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
     if !text.contains("\"$") && !text.contains("\\u0024") {
@@ -270,20 +264,16 @@ pub fn to_plain_json<T: serde::Serialize>(value: &T) -> Result<String, String> {
     Ok(escape_json_markers(&text))
 }
 
-/// JS `undefined` inside a structured value: `{ a: undefined }` is not `{ a: null }`.
 pub fn undefined() -> serde_json::Value {
     serde_json::json!({ "$undefined": true })
 }
 
-/// Whether a structured value received from JS was `undefined`.
 pub fn is_undefined(value: &serde_json::Value) -> bool {
     value.as_object().is_some_and(|o| {
         o.len() == 1 && o.get("$undefined") == Some(&serde_json::Value::Bool(true))
     })
 }
 
-/// A JS string from UTF-16 code units: a plain string when well-formed, else a marker that
-/// `index.cjs` turns into the exact JS string, lone surrogates included.
 pub fn utf16_string(units: &[u16]) -> serde_json::Value {
     match String::from_utf16(units) {
         Ok(s) => serde_json::Value::String(s),
@@ -291,7 +281,6 @@ pub fn utf16_string(units: &[u16]) -> serde_json::Value {
     }
 }
 
-/// The UTF-16 code units of a string received from JS, plain or marked.
 pub fn string_units(value: &serde_json::Value) -> Option<Vec<u16>> {
     match value {
         serde_json::Value::String(s) => Some(s.encode_utf16().collect()),
@@ -305,8 +294,6 @@ pub fn string_units(value: &serde_json::Value) -> Option<Vec<u16>> {
     }
 }
 
-/// A JS number inside a structured value. JSON has no NaN, Infinity or -0: those cross as
-/// `{"$num": "NaN"}` and friends, which `index.cjs` turns back into numbers.
 pub fn number(n: f64) -> serde_json::Value {
     if n.is_nan() {
         serde_json::json!({ "$num": "NaN" })
@@ -359,7 +346,6 @@ impl<'de> serde::Deserialize<'de> for RegExp {
     }
 }
 
-/// A number received from JS inside a structured value, plain or marked.
 pub fn as_number(value: &serde_json::Value) -> Option<f64> {
     match value {
         serde_json::Value::Number(n) => n.as_f64(),
@@ -373,10 +359,7 @@ pub fn as_number(value: &serde_json::Value) -> Option<f64> {
         _ => None,
     }
 }
-/// JS `Array.prototype.sort(compare)`, as V8 runs it: V8's TimSort, step for step, with a
-/// comparator result of NaN read as 0. With a consistent comparator any stable sort agrees with JS;
-/// with one that returns NaN or contradicts itself, this gives the order V8 gives, and never
-/// panics.
+
 pub fn sort<T>(items: &mut [T], mut compare: impl FnMut(&T, &T) -> f64) {
     let n = items.len();
     if n < 2 {
@@ -872,10 +855,7 @@ impl TimSort<'_> {
         }
     }
 }
-/// JS `Number.prototype.toString()` (what `${n}` and `String(n)` print): `1e+21`, `5e-324`,
-/// `0` for `-0`, `NaN`, `Infinity`, and the shortest digits that read back as the same number
-/// (the closest of them on a tie, as V8 picks). The digits come from serde_json's printer, several
-/// times faster than `format!`.
+
 #[allow(dead_code)]
 pub fn number_to_string(x: f64) -> String {
     if x.is_nan() {
@@ -932,8 +912,6 @@ pub fn number_to_string(x: f64) -> String {
     out
 }
 
-/// JS `Math.round`: the nearest integer, halves toward positive infinity (`-2.5` gives `-2`,
-/// where Rust's `round` gives `-3`), and `-0` for negatives that round to zero.
 #[allow(dead_code)]
 pub fn math_round(x: f64) -> f64 {
     if !x.is_finite() || x == x.trunc() {

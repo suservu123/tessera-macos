@@ -1,7 +1,3 @@
-// Unreal 5.4's Nanite ShadingBinBuildCS pattern (count pass): each lane holds 4 pixels' shading bins; a
-// wave loop picks the first lane's bin (WaveReadLaneFirst), the lanes holding it count their pixels
-// (WaveActiveSum of countbits) and the first lane adds the sum to that bin's counter. Lanes leave
-// the loop body (not the loop) when their mask is empty.
 ByteAddressBuffer Bins : register(t0);
 RWByteAddressBuffer Counts : register(u0);
 

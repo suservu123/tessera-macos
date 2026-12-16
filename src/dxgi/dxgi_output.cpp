@@ -3,7 +3,9 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 namespace d3d12mtl {
@@ -21,6 +23,27 @@ uint32_t edr_headroom_x100() {
 }
 
 namespace {
+
+struct MonitorGammaState {
+  int owner_count = 0;
+  bool gamma_init = false;
+  DXGI_GAMMA_CONTROL gamma = {};
+};
+
+std::mutex g_gamma_lock;
+std::unordered_map<HMONITOR, MonitorGammaState> g_gamma_states;
+
+void init_gamma_default(MonitorGammaState &st) {
+  if (st.gamma_init) return;
+  memset(&st.gamma, 0, sizeof(st.gamma));
+  st.gamma.Scale = {1.0f, 1.0f, 1.0f};
+  st.gamma.Offset = {0.0f, 0.0f, 0.0f};
+  for (UINT i = 0; i < 1025; i++) {
+    float v = (float)i / 1024.0f;
+    st.gamma.GammaCurve[i] = {v, v, v};
+  }
+  st.gamma_init = true;
+}
 
 class Output final
     : public ComObject<DxgiObjectBase<Stub_IDXGIOutput6<IDXGIOutput6>>, IDXGIOutput6, IDXGIOutput5, IDXGIOutput4,
@@ -208,12 +231,63 @@ public:
     return S_OK;
   }
 
-  HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *, WINBOOL) override { return S_OK; }
-  void STDMETHODCALLTYPE ReleaseOwnership() override {}
   HRESULT STDMETHODCALLTYPE GetGammaControlCapabilities(DXGI_GAMMA_CONTROL_CAPABILITIES *caps) override {
-    if (!caps) return E_INVALIDARG;
+    if (!caps) return DXGI_ERROR_INVALID_CALL;
+    {
+      std::lock_guard<std::mutex> g(g_gamma_lock);
+      const auto &st = g_gamma_states[monitor_];
+      if (st.owner_count <= 0 && owner_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+    }
     memset(caps, 0, sizeof(*caps));
+    caps->ScaleAndOffsetSupported = FALSE;
+    caps->MaxConvertedValue = 1.0f;
+    caps->MinConvertedValue = 0.0f;
+    caps->NumGammaControlPoints = 1025;
+    for (UINT i = 0; i < 1025; i++) caps->ControlPointPositions[i] = (float)i / 1024.0f;
     return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetGammaControl(DXGI_GAMMA_CONTROL *gamma) override {
+    if (!gamma) return DXGI_ERROR_INVALID_CALL;
+    std::lock_guard<std::mutex> g(g_gamma_lock);
+    auto &st = g_gamma_states[monitor_];
+    if (st.owner_count <= 0 && owner_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+    init_gamma_default(st);
+    *gamma = st.gamma;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE SetGammaControl(const DXGI_GAMMA_CONTROL *gamma) override {
+    if (!gamma) return DXGI_ERROR_INVALID_CALL;
+    if (!std::isfinite(gamma->Scale.Red) || !std::isfinite(gamma->Scale.Green) || !std::isfinite(gamma->Scale.Blue) ||
+        !std::isfinite(gamma->Offset.Red) || !std::isfinite(gamma->Offset.Green) || !std::isfinite(gamma->Offset.Blue))
+      return DXGI_ERROR_INVALID_CALL;
+    for (UINT i = 0; i < 1025; i++) {
+      if (!std::isfinite(gamma->GammaCurve[i].Red) || !std::isfinite(gamma->GammaCurve[i].Green) ||
+          !std::isfinite(gamma->GammaCurve[i].Blue))
+        return DXGI_ERROR_INVALID_CALL;
+    }
+    std::lock_guard<std::mutex> g(g_gamma_lock);
+    auto &st = g_gamma_states[monitor_];
+    if (st.owner_count <= 0 && owner_ == nullptr) return DXGI_ERROR_INVALID_CALL;
+    st.gamma = *gamma;
+    st.gamma_init = true;
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE TakeOwnership(IUnknown *device, WINBOOL) override {
+    if (!device) return DXGI_ERROR_INVALID_CALL;
+    if (!owner_) {
+      owner_ = device;
+      std::lock_guard<std::mutex> g(g_gamma_lock);
+      g_gamma_states[monitor_].owner_count++;
+    }
+    return S_OK;
+  }
+  void STDMETHODCALLTYPE ReleaseOwnership() override {
+    if (owner_) {
+      owner_ = nullptr;
+      std::lock_guard<std::mutex> g(g_gamma_lock);
+      auto it = g_gamma_states.find(monitor_);
+      if (it != g_gamma_states.end() && it->second.owner_count > 0) it->second.owner_count--;
+    }
   }
   WINBOOL STDMETHODCALLTYPE SupportsOverlays() override { return FALSE; }
   HRESULT STDMETHODCALLTYPE CheckHardwareCompositionSupport(UINT *flags) override {
@@ -227,9 +301,10 @@ public:
 private:
   HMONITOR monitor_;
   MONITORINFOEXW info_ = {};
+  IUnknown *owner_ = nullptr;
 };
 
-} // namespace
+}
 
 BOOL CALLBACK collect_monitor(HMONITOR m, HDC, LPRECT, LPARAM out) {
   auto *list = reinterpret_cast<std::vector<HMONITOR> *>(out);
@@ -246,4 +321,23 @@ IDXGIOutput *create_dxgi_output(HMONITOR monitor, IDXGIAdapter *parent) {
   return o;
 }
 
-} // namespace d3d12mtl
+void dxgi_output_set_fullscreen_owner(HMONITOR monitor, bool owned) {
+  if (!monitor) return;
+  std::lock_guard<std::mutex> g(g_gamma_lock);
+  auto &st = g_gamma_states[monitor];
+  if (owned) st.owner_count++;
+  else if (st.owner_count > 0) st.owner_count--;
+}
+
+}
+
+extern "C" BOOL WINAPI d3d12mtl_dxgi_monitor_is_fullscreen(HMONITOR monitor) {
+  if (!monitor) return FALSE;
+  std::lock_guard<std::mutex> g(d3d12mtl::g_gamma_lock);
+  auto it = d3d12mtl::g_gamma_states.find(monitor);
+  return (it != d3d12mtl::g_gamma_states.end() && it->second.owner_count > 0) ? TRUE : FALSE;
+}
+
+extern "C" void WINAPI d3d12mtl_dxgi_set_fullscreen_owner(HMONITOR monitor, BOOL owned) {
+  d3d12mtl::dxgi_output_set_fullscreen_owner(monitor, owned != FALSE);
+}

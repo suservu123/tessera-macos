@@ -1,6 +1,3 @@
-// M4 native 16-bit shader ops (D3D12MTL_NATIVE16; OPTIONS4 Native16BitShaderOpsSupported): a
-// shader model 6.2 compute shader with half and uint16_t math gives the exact results the CPU
-// computes, and the device reports the capability.
 #include "test_common.hpp"
 #include "native16_cs16.h"
 
