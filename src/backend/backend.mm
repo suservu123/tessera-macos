@@ -1,4 +1,5 @@
 #include "backend.hpp"
+#include "diag_capture.hpp"
 #include "ps_rootconst_spec.hpp"
 #include "memory_keeper.hpp"
 #include "pso_batch_promote.hpp"
@@ -338,7 +339,7 @@ static bool pass_profile_precise() {
 }
 thread_local std::vector<uint32_t> t_ts_pending;
 bool pass_profile_on(Queue *) {
-  return live_value("D3D12MTL_PASS_PROFILE", 0) != 0;
+  return diag_is_recording() || live_value("D3D12MTL_PASS_PROFILE", 0) != 0;
 }
 
 bool flush_queue_deferred_locked(Queue *q, bool force_all);

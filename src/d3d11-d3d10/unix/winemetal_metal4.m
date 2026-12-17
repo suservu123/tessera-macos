@@ -22,6 +22,7 @@
 #include "m4_queue_guard.h"
 #include "m4_residency_batch.h"
 #include "m4_timestamp.h"
+#include "m4_diag.h"
 #include "tessera_post.h"
 #include "../../common/metal4_safety.h"
 
@@ -2028,6 +2029,49 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
     }
   }
 
+  id<MTLBuffer> diag_buf = nil;
+  MTLPixelFormat diag_fmt = MTLPixelFormatInvalid;
+  uint32_t diag_w = 0, diag_h = 0, diag_bpr = 0;
+  char diag_shot_path[1200] = {0};
+  if (__builtin_expect(final && presents_n > 0 && m4_diag_enabled(), 0)) {
+    id<MTLDrawable> dr = presents_buf[0].drawable;
+    if ([dr conformsToProtocol:@protocol(CAMetalDrawable)]) {
+      id<MTLTexture> dtex = ((id<CAMetalDrawable>)dr).texture;
+      if (dtex && dtex.width > 0 && dtex.height > 0) {
+        M4DiagCounters dc = {
+          atomic_load_explicit(&g_stat_cb_res_commits, memory_order_relaxed),
+          atomic_load_explicit(&g_stat_global_res_commits, memory_order_relaxed),
+          atomic_load_explicit(&g_stat_cb_res_allocs, memory_order_relaxed),
+          atomic_load_explicit(&g_stat_client_res_skips, memory_order_relaxed),
+          atomic_load_explicit(&g_stat_barriers, memory_order_relaxed),
+        };
+        m4_diag_on_present(queue->device, (uint32_t)dtex.width, (uint32_t)dtex.height, &dc,
+                           diag_shot_path, sizeof(diag_shot_path));
+        if (diag_shot_path[0]) {
+          uint32_t bpp = (dtex.pixelFormat == MTLPixelFormatRGBA16Float) ? 8u : 4u;
+          diag_w = (uint32_t)dtex.width;
+          diag_h = (uint32_t)dtex.height;
+          diag_fmt = dtex.pixelFormat;
+          diag_bpr = (diag_w * bpp + 255u) & ~255u;
+          diag_buf = [queue->device newBufferWithLength:(NSUInteger)diag_bpr * diag_h options:MTLResourceStorageModeShared];
+          if (diag_buf) {
+            cb_use_res(self, diag_buf);
+            cb_use_res(self, dtex);
+            id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+            [ce barrierAfterQueueStages:MTLStageFragment | MTLStageDispatch | MTLStageBlit
+                            beforeStages:MTLStageBlit
+                       visibilityOptions:MTL4VisibilityOptionDevice];
+            [ce copyFromTexture:dtex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                     sourceSize:MTLSizeMake(diag_w, diag_h, 1) toBuffer:diag_buf destinationOffset:0
+            destinationBytesPerRow:diag_bpr destinationBytesPerImage:(NSUInteger)diag_bpr * diag_h];
+            [ce endEncoding];
+          }
+        }
+        m4_diag_draw_osd(queue->device, cb, dtex);
+      }
+    }
+  }
+
   static const char *shot_dir = NULL;
   static int shot_dir_inited = 0;
   static _Atomic uint64_t shot_seq = 0;
@@ -2250,6 +2294,21 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
       [done_slot release];
     }
 
+    if (diag_buf) {
+      id<MTLBuffer> db = diag_buf;
+      dispatch_group_t dg = group;
+      dispatch_retain(dg);
+      NSString *dp = [[NSString stringWithUTF8String:diag_shot_path] retain];
+      MTLPixelFormat df = diag_fmt;
+      uint32_t dw = diag_w, dh = diag_h, dbpr = diag_bpr;
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        dispatch_group_wait(dg, DISPATCH_TIME_FOREVER);
+        m4_diag_write_png_from_buf([dp UTF8String], db, df, dw, dh, dbpr);
+        [dp release];
+        [db release];
+        dispatch_release(dg);
+      });
+    }
     if (shot_buf) {
       dispatch_group_wait(group, DISPATCH_TIME_FOREVER);
       uint64_t seq = atomic_fetch_add_explicit(&shot_seq, 1, memory_order_relaxed) + 1;

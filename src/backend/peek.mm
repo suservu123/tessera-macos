@@ -1,5 +1,6 @@
 #import <Metal/Metal.h>
 #include "backend.hpp"
+#include "diag_capture.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -30,6 +31,10 @@ std::vector<PeekEntry> &peek_entries = *new std::vector<PeekEntry>;
 uint64_t peek_bytes = 0;
 uint32_t peek_seq = 0;
 std::string &peek_filter = *new std::string;
+std::string &peek_override_dir = *new std::string;
+std::string &peek_override_tag = *new std::string;
+bool peek_override_png = false;
+std::string &nan_override_dir = *new std::string;
 
 uint64_t peek_budget() {
   static const uint64_t mb = getenv("D3D12MTL_PEEK_MB") ? strtoull(getenv("D3D12MTL_PEEK_MB"), nullptr, 10) : 1536;
@@ -124,10 +129,33 @@ void peek_push(Queue *q, uint64_t done_at, id<MTLBuffer> buf, MTLPixelFormat fmt
   peek_entries.push_back({q, done_at, peek_seq++, buf, fmt, w, h, bpr, full_w, full_h, std::move(names)});
 }
 
+void peek_arm_dir(const std::string &dir, const std::string &tag, bool write_png) {
+  std::lock_guard<std::mutex> g(peek_lock);
+  peek_override_dir = dir;
+  peek_override_tag = tag;
+  peek_override_png = write_png;
+  peek_filter.clear();
+  peek_seq = 0;
+  peek_active = true;
+}
+
 void peek_present() {
   nan_scan_present(false);
-  const char *dir = peek_dir();
-  if (!dir) return;
+  const char *env_dir = peek_dir();
+  std::string cur_dir;
+  std::string cur_tag;
+  bool cur_png = false;
+  {
+    std::lock_guard<std::mutex> g(peek_lock);
+    if (!peek_override_dir.empty()) {
+      cur_dir = peek_override_dir;
+      cur_tag = peek_override_tag;
+      cur_png = peek_override_png;
+    } else if (env_dir && *env_dir) {
+      cur_dir = env_dir;
+    }
+  }
+  if (cur_dir.empty()) return;
 
   static bool finishing = false;
   static int tries = 0;
@@ -142,13 +170,26 @@ void peek_present() {
     if (!ready && ++tries < 120) return;
     finishing = false;
     std::vector<PeekEntry> list;
-    { std::lock_guard<std::mutex> g(peek_lock); list.swap(peek_entries); peek_bytes = 0; }
+    {
+      std::lock_guard<std::mutex> g(peek_lock);
+      list.swap(peek_entries);
+      peek_bytes = 0;
+      if (!peek_override_dir.empty()) {
+        cur_dir = peek_override_dir;
+        cur_tag = peek_override_tag;
+        cur_png = peek_override_png;
+        peek_override_dir.clear();
+        peek_override_tag.clear();
+        peek_override_png = false;
+      }
+    }
 
     static int frames = 0;
     const int frame = ++frames;
-    std::thread([list = std::move(list), dir, frame]() mutable {
+    std::thread([list = std::move(list), dir = cur_dir, tag = cur_tag, use_png = cur_png, frame]() mutable {
       @autoreleasepool {
-        std::string logpath = std::string(dir) + "/peek" + std::to_string(frame) + ".txt";
+        std::string logpath = tag.empty() ? (dir + "/peek" + std::to_string(frame) + ".txt")
+                                          : (dir + "/passes_" + tag + ".txt");
         FILE *log = fopen(logpath.c_str(), "w");
         for (PeekEntry &e : list) {
           if (e.done_at > __atomic_load_n(&e.q->submits, __ATOMIC_RELAXED) ||
@@ -185,29 +226,50 @@ void peek_present() {
                     (unsigned long)e.fmt, e.full_w, e.full_h, e.w, e.h, (unsigned long long)nan, (unsigned long long)inf,
                     n ? sum[0] / n : 0, n ? sum[1] / n : 0, n ? sum[2] / n : 0, n ? sum[3] / n : 0, mx, e.names.c_str());
           static const uint32_t min_w = getenv("D3D12MTL_PEEK_MINW") ? (uint32_t)atoi(getenv("D3D12MTL_PEEK_MINW")) : 640;
-          if (e.full_w >= min_w && ch >= 1) {
-            std::string path = std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
-            if (FILE *f = fopen(path.c_str(), "wb")) {
-              const uint32_t k = e.full_w < 640 ? 1 : 4, tw = e.w / k, th = e.h / k;
-              fprintf(f, "P6\n%u %u\n255\n", tw, th);
+          const uint32_t eff_min_w = use_png ? 256u : min_w;
+          if (e.full_w >= eff_min_w && ch >= 1) {
+            const uint32_t k = e.full_w < 640 ? 1 : 4, tw = std::max<uint32_t>(1, e.w / k), th = std::max<uint32_t>(1, e.h / k);
+            if (use_png) {
+              char fn[64];
+              snprintf(fn, sizeof(fn), "/pass_%03u.png", e.seq);
+              std::vector<uint8_t> rgba((size_t)tw * th * 4u);
               for (uint32_t y = 0; y < th; y++)
                 for (uint32_t x = 0; x < tw; x++) {
                   float o[4] = {0, 0, 0, 0};
                   peek_texel(e.fmt, base + (size_t)(y * k) * e.bpr + (size_t)(x * k) * bpp, o);
-                  uint8_t px[3];
+                  uint8_t *px = rgba.data() + ((size_t)y * tw + x) * 4u;
+                  px[3] = 255;
                   for (int i = 0; i < 3; i++) {
                     float v = ch == 1 ? o[0] : o[i];
                     if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
                     v = v < 0 ? 0 : v / (1 + v) * 2;
                     px[i] = (uint8_t)std::min(255.0f, v * 255);
                   }
-                  fwrite(px, 1, 3, f);
                 }
-              fclose(f);
+              diag_write_png_rgba8(dir + fn, rgba.data(), tw, th, tw * 4u);
+            } else {
+              std::string path = dir + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + ".ppm";
+              if (FILE *f = fopen(path.c_str(), "wb")) {
+                fprintf(f, "P6\n%u %u\n255\n", tw, th);
+                for (uint32_t y = 0; y < th; y++)
+                  for (uint32_t x = 0; x < tw; x++) {
+                    float o[4] = {0, 0, 0, 0};
+                    peek_texel(e.fmt, base + (size_t)(y * k) * e.bpr + (size_t)(x * k) * bpp, o);
+                    uint8_t px[3];
+                    for (int i = 0; i < 3; i++) {
+                      float v = ch == 1 ? o[0] : o[i];
+                      if (std::isnan(v)) { px[0] = 255; px[1] = 0; px[2] = 255; break; }
+                      v = v < 0 ? 0 : v / (1 + v) * 2;
+                      px[i] = (uint8_t)std::min(255.0f, v * 255);
+                    }
+                    fwrite(px, 1, 3, f);
+                  }
+                fclose(f);
+              }
             }
 
-            if (e.fmt == MTLPixelFormatR32Float)
-              if (FILE *f = fopen((std::string(dir) + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + "_" +
+            if (!use_png && e.fmt == MTLPixelFormatR32Float)
+              if (FILE *f = fopen((dir + "/f" + std::to_string(frame) + "_" + std::to_string(e.seq) + "_" +
                                    std::to_string(e.w) + "x" + std::to_string(e.h) + "_" + std::to_string(e.bpr) + ".f32").c_str(), "wb")) {
                 fwrite(base, 1, (size_t)e.bpr * e.h, f);
                 fclose(f);
@@ -220,19 +282,21 @@ void peek_present() {
       }
     }).detach();
   }
-  std::string trig = std::string(dir) + "/trigger";
-  if (access(trig.c_str(), F_OK) == 0) {
-    peek_filter.clear();
-    if (FILE *f = fopen(trig.c_str(), "r")) {
-      char buf[512] = {0};
-      size_t n = fread(buf, 1, sizeof(buf) - 1, f);
-      fclose(f);
-      while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = 0;
-      peek_filter = buf;
+  if (env_dir && *env_dir) {
+    std::string trig = std::string(env_dir) + "/trigger";
+    if (access(trig.c_str(), F_OK) == 0) {
+      peek_filter.clear();
+      if (FILE *f = fopen(trig.c_str(), "r")) {
+        char buf[512] = {0};
+        size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+        fclose(f);
+        while (n && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = 0;
+        peek_filter = buf;
+      }
+      unlink(trig.c_str());
+      peek_seq = 0;
+      peek_active = true;
     }
-    unlink(trig.c_str());
-    peek_seq = 0;
-    peek_active = true;
   }
 }
 
@@ -544,12 +608,22 @@ bool nan_scan_encode(Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> tex,
   return true;
 }
 
+void nan_scan_arm_dir(const std::string &dir) {
+  std::lock_guard<std::mutex> g(nan_lock);
+  nan_override_dir = dir;
+  nan_seq = 0;
+  nan_slot_cursor = 0;
+  nan_scan_active.store(true, std::memory_order_release);
+}
+
 void nan_scan_present(bool sync_flush) {
-  const char *dir = peek_dir();
+  const char *env_dir = peek_dir();
+  std::string cur_dir;
   std::vector<NanEntry> list;
   int frame = 0;
   {
     std::lock_guard<std::mutex> g(nan_lock);
+    cur_dir = !nan_override_dir.empty() ? nan_override_dir : (env_dir && *env_dir ? std::string(env_dir) : std::string());
     if (sync_flush) {
       if (nan_entries.empty()) return;
       nan_scan_active.store(false, std::memory_order_release);
@@ -557,6 +631,7 @@ void nan_scan_present(bool sync_flush) {
       list.swap(nan_entries);
       nan_slot_cursor = 0;
       frame = ++nan_report_frame;
+      nan_override_dir.clear();
     } else {
       if (nan_scan_active.exchange(false, std::memory_order_acq_rel)) {
         nan_finishing = true;
@@ -571,6 +646,7 @@ void nan_scan_present(bool sync_flush) {
           list.swap(nan_entries);
           nan_slot_cursor = 0;
           frame = ++nan_report_frame;
+          nan_override_dir.clear();
         }
       }
 
@@ -581,8 +657,8 @@ void nan_scan_present(bool sync_flush) {
           nan_seq = 0;
           nan_slot_cursor = 0;
           nan_scan_active.store(true, std::memory_order_release);
-        } else if (dir && *dir) {
-          std::string trig = std::string(dir) + "/nan_trigger";
+        } else if (env_dir && *env_dir) {
+          std::string trig = std::string(env_dir) + "/nan_trigger";
           if (access(trig.c_str(), F_OK) == 0) {
             unlink(trig.c_str());
             nan_seq = 0;
@@ -595,10 +671,10 @@ void nan_scan_present(bool sync_flush) {
   }
   if (!list.empty()) {
     if (sync_flush) {
-      nan_report_entries(std::move(list), dir, frame);
+      nan_report_entries(std::move(list), cur_dir.empty() ? nullptr : cur_dir.c_str(), frame);
     } else {
-      std::thread([list = std::move(list), dir, frame]() mutable {
-        nan_report_entries(std::move(list), dir, frame);
+      std::thread([list = std::move(list), dir = cur_dir, frame]() mutable {
+        nan_report_entries(std::move(list), dir.empty() ? nullptr : dir.c_str(), frame);
       }).detach();
     }
   }

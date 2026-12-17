@@ -73,6 +73,8 @@ verb=${1:-}; shift || true
 #   -dxm-fast-x87 / -dxm-no-fast-x87     FEX 64-bit hardware x87 float mode for 32-bit/DX8/DX9 games (default auto)
 #   -dxm-cache-max-gb=<N>                auto-trim shader/PSO caches to <N> GB after exit (default 4)
 #   -dxm-audio-quality / -dxm-no-bt-hfp / -dxm-audio-downmix / -dxm-net-qos  Wine audio & socket QoS controls
+#   -dxm-diag[=full]                     toggleable scene diagnostic capture via Option+D / F10 (saves to ~/Desktop/tessera-diag)
+#   -dxm-diag-dir=<path>                 override diagnostic capture output directory
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -287,6 +289,10 @@ for a in "$@"; do
         -dxm-cpu-name=*) D3D12METAL_CPU_NAME=${a#-dxm-cpu-name=} ;;
         -dxm-cpu-mhz=*) D3D12METAL_CPU_MHZ=${a#-dxm-cpu-mhz=} ;;
         -dxm-no-hw-id) D3D12METAL_HW_ID=0 ;;
+        -dxm-diag) export D3D12MTL_DIAG=1 TESSERA_DIAG=1 ;;
+        -dxm-diag=full) export D3D12MTL_DIAG=full TESSERA_DIAG=1 ;;
+        -dxm-diag=*) export D3D12MTL_DIAG=${a#*=} TESSERA_DIAG=1 ;;
+        -dxm-diag-dir=*) export D3D12MTL_DIAG_DIR=${a#*=} TESSERA_DIAG_DIR=${a#*=} D3D12MTL_DIAG=${D3D12MTL_DIAG:-1} TESSERA_DIAG=${TESSERA_DIAG:-1} ;;
         -dxm-log) D3D12METAL_LOG=1 ;;
         -dxm-no-log) D3D12METAL_LOG=0; unset D3D12MTL_LOG ;;
         -dxm-profile) export D3D12MTL_PROFILE=1; D3D12METAL_LOG=1 ;;
@@ -315,7 +321,7 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_FORCE_*|FEX_*|CROSSARCH_*|XTAJIT_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_DIAG*|TESSERA_FORCE_*|FEX_*|CROSSARCH_*|XTAJIT_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*, CROSSARCH_*, XTAJIT_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
@@ -887,6 +893,11 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
             [ "${D3D12METAL_DXMSYNC:-1}" = 1 ] && export WINEDXMSYNC=1
         fi
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
+        export TESSERA_DIAG_APPID="$appid"
+        if [ -n "${D3D12MTL_DIAG:-}" ] || [ -n "${TESSERA_DIAG:-}" ]; then
+            export D3D12MTL_DIAG_DIR="${D3D12MTL_DIAG_DIR:-$HOME/Desktop/tessera-diag}"
+            export TESSERA_DIAG_DIR="${TESSERA_DIAG_DIR:-$D3D12MTL_DIAG_DIR}"
+        fi
         if [ "${D3D12METAL_LOG:-0}" = 1 ]; then
             export D3D12MTL_LOG=1
         else

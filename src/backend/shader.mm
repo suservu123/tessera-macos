@@ -1,6 +1,7 @@
 #include <atomic>
 
 #include "backend.hpp"
+#include "diag_capture.hpp"
 #include "ps_rootconst_spec.hpp"
 #include "pso_format_variants.hpp"
 #include "sample_mask_fs.hpp"
@@ -2767,7 +2768,9 @@ void finish_graphics(Device *d, d3dmtl_graphics_pso_create *a, Pipeline *P, NSSt
   }
   else a->error[0] = 0;
 
-  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+  std::string ddir = getenv("D3D12MTL_DUMP_DIR") ? std::string(getenv("D3D12MTL_DUMP_DIR")) : diag_shader_dump_dir();
+  if (!ddir.empty()) {
+    const char *dir = ddir.c_str();
     if (psName && dump_match(P->name.c_str())) {
       auto dump = [&](const char *stage, uint64_t ptr, uint64_t size) {
         std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + psName.UTF8String + "." + stage + ".dxil";
@@ -5620,7 +5623,9 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
     for (uint64_t i = 0; i < a->cs_size; i++) h = (h ^ ((const uint8_t *)(uintptr_t)a->cs)[i]) * 1099511628211ull;
     P->probe = strtoull(want + 2, nullptr, 16) == h;
   }
-  if (const char *dir = getenv("D3D12MTL_DUMP_DIR")) {
+  std::string cddir = getenv("D3D12MTL_DUMP_DIR") ? std::string(getenv("D3D12MTL_DUMP_DIR")) : diag_shader_dump_dir();
+  if (!cddir.empty()) {
+    const char *dir = cddir.c_str();
     if (dump_match(name.UTF8String)) {
       std::string path = std::string(dir) + "/" + std::to_string(P->id) + "_" + name.UTF8String + ".cs.dxil";
       if (FILE *f = fopen(path.c_str(), "wb")) { fwrite((const void *)(uintptr_t)a->cs, 1, a->cs_size, f); fclose(f); }

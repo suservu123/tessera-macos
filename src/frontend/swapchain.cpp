@@ -152,6 +152,19 @@ public:
                           ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0));
     const bool hk_edge = hk_down && !hotkey_down_;
     hotkey_down_ = hk_down;
+    static const bool diag_hk_on = [] {
+      const char *e = getenv_any("D3D12MTL_DIAG");
+      if (!e || !*e) e = getenv_any("TESSERA_DIAG");
+      return e && e[0] != '\0' && e[0] != '0';
+    }();
+    bool diag_edge = false;
+    if (diag_hk_on) {
+      const bool dk_down = ((GetAsyncKeyState(VK_F10) & 0x8000) != 0) ||
+                           (((GetAsyncKeyState(VK_MENU) & 0x8000) != 0) && ((GetAsyncKeyState('D') & 0x8000) != 0) &&
+                            ((GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0));
+      diag_edge = dk_down && !diag_hotkey_down_;
+      diag_hotkey_down_ = dk_down;
+    }
 
     if (const int g = g_output_color_space.load(std::memory_order_relaxed); g >= 0 && g != applied_output_cs_) {
       const auto cs = (DXGI_COLOR_SPACE_TYPE)g;
@@ -265,7 +278,7 @@ public:
     a.queue = active_q->handle();
     a.texture = buffers_[index_]->handle();
     a.sync_interval = sync_interval;
-    uint32_t pflags = hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0;
+    uint32_t pflags = (hk_edge ? D3DMTL_PRESENT_FG_CYCLE : 0) | (diag_edge ? D3DMTL_PRESENT_DIAG_TOGGLE : 0);
     const int rlat = g_reflex_latency.load(std::memory_order_relaxed);
     const int eff_lat = rlat >= 0 ? rlat : (latency_explicit_ ? (int)max_latency_ : -1);
     if (eff_lat >= 0) {
@@ -717,6 +730,7 @@ private:
   DXGI_MATRIX_3X2_F matrix_ = {1.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f};
   LONGLONG comp_next_qpc_ = 0;
   bool hotkey_down_ = false;
+  bool diag_hotkey_down_ = false;
   bool hwnd_acquired_ = false;
   DXGI_COLOR_SPACE_TYPE color_space_ = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
 };

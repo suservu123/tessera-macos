@@ -4,6 +4,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include "present_internal.hpp"
+#include "diag_capture.hpp"
 #include "vblank_sync.hpp"
 #include "../common/flight_recorder.h"
 #include <mach/mach.h>
@@ -192,6 +193,10 @@ NSString *const kPresentSource = @
 "  case 'X': return G56(R_(1,0,0,0,1), R_(0,1,0,1,0), R_(0,0,1,0,0), R_(0,1,0,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1));\n"
 "  case 'O': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
 "  case 'D': return G56(R_(1,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,1,1,1,0));\n"
+"  case 'I': return G56(R_(1,1,1,1,1), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(1,1,1,1,1));\n"
+"  case 'C': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(1,0,0,0,0), R_(1,0,0,0,0), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
+"  case 'S': return G56(R_(0,1,1,1,1), R_(1,0,0,0,0), R_(0,1,1,1,0), R_(0,0,0,0,1), R_(0,0,0,0,1), R_(1,1,1,1,0));\n"
+"  case 'V': return G56(R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,0,1,0), R_(0,0,1,0,0));\n"
 "  case 'U': return G56(R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(1,0,0,0,1), R_(0,1,1,1,0));\n"
 "  case '1': return G56(R_(0,0,1,0,0), R_(0,1,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,0,1,0,0), R_(0,1,1,1,0));\n"
 "  case '2': return G56(R_(0,1,1,1,0), R_(1,0,0,0,1), R_(0,0,0,1,0), R_(0,0,1,0,0), R_(0,1,0,0,0), R_(1,1,1,1,1));\n"
@@ -208,17 +213,21 @@ NSString *const kPresentSource = @
 "  float dist = length(max(q, 0.0)) + min(max(q.x, q.y), 0.0) - 5.0;\n"
 "  if (dist > 0.5) discard_fragment();\n"
 "  float edge = clamp(0.5 - dist, 0.0, 1.0);\n"
-"  float3 accent = P.mode >= 1 ? float3(0.18, 0.92, 0.52) : float3(1.0, 0.55, 0.20);\n"
+"  float3 accent = P.mode == 100 ? float3(0.98, 0.22, 0.24)\n"
+"                : P.mode == 101 ? float3(0.18, 0.92, 0.52)\n"
+"                : P.mode >= 1 ? float3(0.18, 0.92, 0.52) : float3(1.0, 0.55, 0.20);\n"
 "  float3 col = p.x < 6.0 ? accent : float3(0.06, 0.08, 0.11);\n"
 "  float a = (p.x < 6.0 ? 0.95 : 0.86) * edge;\n"
 "  int gx = int((p.x - 14.0) * 0.5), gy = int((p.y - 7.0) * 0.5);\n"
 "  if (gx >= 0 && gy >= 0 && gy < 6) {\n"
 "    int ci = gx / 6, cc = gx % 6;\n"
 "    if (cc < 5 && ci < 14) {\n"
-"      const constant char *s = P.mode == 0 ? \"FG: OFF       \"\n"
-"                             : P.mode < 0  ? \"FG: AUTO      \"\n"
-"                             : P.pad0 != 0 ? (P.mode >= 4 ? \"FG: DXM 4X    \" : P.mode == 3 ? \"FG: DXM 3X    \" : \"FG: DXM 2X    \")\n"
-"                                           : (P.mode >= 4 ? \"FG: ANR 4X    \" : P.mode == 3 ? \"FG: ANR 3X    \" : \"FG: ANR 2X    \");\n"
+"      const constant char *s = P.mode == 100 ? \"DIAG: REC     \"\n"
+"                             : P.mode == 101 ? \"DIAG: SAVED   \"\n"
+"                             : P.mode == 0   ? \"FG: OFF       \"\n"
+"                             : P.mode < 0    ? \"FG: AUTO      \"\n"
+"                             : P.pad0 != 0   ? (P.mode >= 4 ? \"FG: DXM 4X    \" : P.mode == 3 ? \"FG: DXM 3X    \" : \"FG: DXM 2X    \")\n"
+"                                             : (P.mode >= 4 ? \"FG: ANR 4X    \" : P.mode == 3 ? \"FG: ANR 3X    \" : \"FG: ANR 2X    \");\n"
 "      uint g = glyph56(uint(uchar(s[ci])));\n"
 "      if ((g >> uint((5 - gy) * 5 + (4 - cc))) & 1u) { col = float3(0.97, 0.99, 1.0); a = 0.98 * edge; }\n"
 "    }\n"
@@ -981,14 +990,17 @@ uint32_t swapchain_resize(d3dmtl_swapchain_resize *a) {
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h) {
   int mode = 0;
   float alpha = 0;
-  if (!fg_osd_state(&mode, &alpha) || alpha <= 0.01f || dst_w < 200 || dst_h < 80) return;
+  const bool show_fg = fg_osd_state(&mode, &alpha) && alpha > 0.01f;
+  float diag_pulse = 0;
+  const int diag_st = diag_osd_state(&diag_pulse);
+  if ((!show_fg && !diag_st) || dst_w < 200 || dst_h < 80) return;
 
   struct OsdCache {
     const void *dev;
     MTLPixelFormat fmt;
     id<MTLRenderPipelineState> pso;
     id<MTLBuffer> buf;
-    id<MTL4ArgumentTable> args[10];
+    id<MTL4ArgumentTable> args[12];
   };
   static std::mutex &lock = *new std::mutex;
   static auto &cache = *new std::vector<OsdCache>;
@@ -1022,19 +1034,23 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     rpd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
     id<MTLRenderPipelineState> pso = [d->compiler newRenderPipelineStateWithDescriptor:rpd compilerTaskOptions:nil error:&err];
     if (!pso) return;
-    id<MTLBuffer> buf = [d->mtl newBufferWithLength:10 * 16 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> buf = [d->mtl newBufferWithLength:12 * 16 options:MTLResourceStorageModeShared];
     if (!buf) return;
     const int modes[5] = {2, 3, 4, 0, -1};
     for (int i = 0; i < 10; i++) {
       int32_t cell[4] = {modes[i % 5], i >= 5 ? 1 : 0, 0, 0};
       memcpy((uint8_t *)buf.contents + i * 16, cell, 16);
     }
+    int32_t dcell0[4] = {100, 0, 0, 0};
+    int32_t dcell1[4] = {101, 0, 0, 0};
+    memcpy((uint8_t *)buf.contents + 10 * 16, dcell0, 16);
+    memcpy((uint8_t *)buf.contents + 11 * 16, dcell1, 16);
     d->add(buf);
     d->commit_residency();
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = 1;
     item = {dev_key, dst_fmt, pso, buf, {}};
-    for (int i = 0; i < 10; i++) {
+    for (int i = 0; i < 12; i++) {
       item.args[i] = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
       if (!item.args[i]) return;
       [item.args[i] setAddress:buf.gpuAddress + (uint64_t)(i * 16) atIndex:0];
@@ -1044,15 +1060,23 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
     cache.push_back(item);
   }
 
-  const char *eng = getenv("D3D12MTL_FG_ENGINE");
-  const bool is_dxm = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
-  const int base_idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
-  const int idx = base_idx + (is_dxm ? 5 : 0);
   const double scale = dst_w >= 2400 ? 2.0 : 1.0;
   [enc setRenderPipelineState:item.pso];
-  [enc setArgumentTable:item.args[idx] atStages:MTLRenderStageFragment];
-  [enc setViewport:(MTLViewport){24.0 * scale, 24.0 * scale, 288.0 * scale, 44.0 * scale, 0, 1}];
-  [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  if (show_fg) {
+    const char *eng = getenv("D3D12MTL_FG_ENGINE");
+    const bool is_dxm = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
+    const int base_idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
+    const int idx = base_idx + (is_dxm ? 5 : 0);
+    [enc setArgumentTable:item.args[idx] atStages:MTLRenderStageFragment];
+    [enc setViewport:(MTLViewport){24.0 * scale, 24.0 * scale, 288.0 * scale, 44.0 * scale, 0, 1}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  }
+  if (diag_st) {
+    const double y0 = show_fg ? 76.0 : 24.0;
+    [enc setArgumentTable:item.args[diag_st == 1 ? 10 : 11] atStages:MTLRenderStageFragment];
+    [enc setViewport:(MTLViewport){24.0 * scale, y0 * scale, 288.0 * scale, 44.0 * scale, 0, 1}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+  }
 }
 
 void blit_to_drawable(SwapChain *S, id<MTL4CommandBuffer> cb, id<MTLTexture> tex, id<CAMetalDrawable> drawable) {
@@ -1231,9 +1255,10 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   }
 
   capture_tick(S);
+  diag_on_present_begin(S, q, src, a->flags);
   peek_present();
   flush_batched_cbs(q);
-  if (fg_try_present(S, q, src)) { *generated = true; return D3DMTL_OK; }
+  if (fg_try_present(S, q, src)) { diag_capture_if_pending(S, q, src); *generated = true; return D3DMTL_OK; }
 
   fg_queue_idle(S);
 
@@ -1359,6 +1384,27 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
       [ce endEncoding];
     }
   }
+  std::string diag_shot_path;
+  id<MTLBuffer> diag_shot = nil;
+  uint32_t diag_shot_bpr = 0;
+  if (diag_wants_frame_capture(&diag_shot_path)) {
+    const uint32_t bpp = bytes_per_pixel(shown.pixelFormat);
+    if (bpp) {
+      diag_shot_bpr = ((uint32_t)shown.width * bpp + 255u) & ~255u;
+      diag_shot = [S->device->mtl newBufferWithLength:(NSUInteger)diag_shot_bpr * shown.height options:MTLResourceStorageModeShared];
+      if (diag_shot) {
+        S->device->add(diag_shot);
+        S->device->commit_residency();
+        if (id<MTLResidencySet> rs = S->device->residency) [cb useResidencySet:rs];
+        id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [ce copyFromTexture:shown sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(shown.width, shown.height, 1) toBuffer:diag_shot destinationOffset:0
+        destinationBytesPerRow:diag_shot_bpr destinationBytesPerImage:(NSUInteger)diag_shot_bpr * shown.height];
+        [ce endEncoding];
+      }
+    }
+  }
   if (S->probe) {
     id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
     [ce barrierAfterQueueStages:MTLStageFragment beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
@@ -1416,6 +1462,11 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (own_pq) {
     S->probe_queue = nullptr;
     if (S->probe) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000];
+  }
+  if (diag_shot) {
+    diag_submit_frame_buffer(S->device, own_pq ? S->pq_ev : q->timeline, own_pq ? (uint64_t)S->pq_val : q->submits,
+                             diag_shot, shown.pixelFormat, (uint32_t)shown.width, (uint32_t)shown.height,
+                             diag_shot_bpr, S->hdr10_active, std::move(diag_shot_path));
   }
   if (shot) {
     if (own_pq) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:5000];

@@ -14,6 +14,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
+#include "m4_diag.h"
 #include "m4_event_listener.h"
 #include "tessera_post.h"
 
@@ -1767,7 +1768,7 @@ _MetalLayer_setProps(void *obj) {
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR")) ? NO : props->framebuffer_only;
+    layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR") || m4_diag_enabled()) ? NO : props->framebuffer_only;
     layer.contentsGravity = kCAGravityResize;
     if (layer.superlayer) {
       CGRect sb = layer.superlayer.bounds;
