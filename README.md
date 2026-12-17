@@ -49,6 +49,10 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
   <img src="docs/img/architecture.svg" alt="Tessera-macos System Architecture" width="780">
 </p>
 
+<p align="center">
+  <img src="docs/img/pipelines.svg" alt="Frame Execution, DXM-SR Next, ANR 2x/3x, and Shader Pipelines" width="780">
+</p>
+
 ---
 
 ## 2. Core Subsystems
