@@ -4086,3 +4086,23 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
 - Not done: reactive mask, pre-exposure (fixed 1), game test. Synthetic scene only.
 - Pass 2 of DXM-SR V4 was checked for speed-ups (FP32 vs FP16, literal weights, MLP cost): no gain on M1, left as is.
 
+## 2026-12-17: 007 First Light (`3768760`) Boot + Enhanced Barrier Optimization, Display Capture Safety & E33 BC-Cast `BIF0` Fix
+
+### 1. 007 First Light (`3768760`, Glacier Engine 2) — Boot Fixes & Optimization (`90efcb4`, `079114c`)
+- **Tested Hardware & In-Game Settings (`HKCU\Software\IO Interactive\007 First Light`):**
+  - **System:** MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3).
+  - **Display:** `1728×1117` Borderless Fullscreen (`Fullscreen=1`, `ExclusiveFullscreen=0`), **HDR10 PQ On** (`HDR=1`, `250 nits`), **VSync On** (`sync 1`, `60 Hz`).
+  - **Upscaling / FG:** **Native 100%** (`SuperSampling=1000`, `DLSSQuality=0` Off, `FSRResolution=0` Off, `DLSSFrameGen=0` Off, `FSRFrameGen=0` Off, `AntiAliasing=1`).
+  - **Graphics (`QualityProfile=0` / Default Low–Med):** `LevelOfDetail=0`, `TextureResolution=0`, `TextureFilter=2`, `ShadowQuality=1`, `ScreenspaceShadows=1`, `AtmosphericQuality=1`, `GlobalIlluminationQuality=0`, `ReflectionQuality=0`, `SSRQuality=0`, `MirrorQuality=2`, `TerrainQuality=0`, `SimulationQuality=0`, `RTPathTracingMode=0` (Off), `MotionBlur=1` (On).
+- **Fixes:**
+  - `src/frontend/dxbc_validate.cpp`: Allowed `D3D_REGISTER_COMPONENT_TYPE` `1..9` (SM 6.6 `float16_t` = `6`), eliminating `28,476 → 0` `CreateGraphicsPipelineState` rejections.
+  - `src/backend/shader.mm`: Added urgent priority queue `urgent_jobs_` + dedicated `QOS_CLASS_USER_INITIATED` `8 MB`-stack worker (`d3d12mtl.pso.urgent`) in `PsoPool` when `resolve_pso()` waits from `< 4 MB`-stack Wine threads, preventing Frame #1 from starving behind `~38,000` FIFO `PipelineCache.bin` PSOs.
+  - `src/frontend/cmdlist.cpp` + `src/backend/backend.mm`: Restricted `kVisibilityResourceAlias` in `CommandList::Barrier` to true aliasing/init barriers (`NO_ACCESS` / `DISCARD` / `LAYOUT_UNDEFINED`), kept Metal 4 compute encoders open across `MTL4VisibilityOptionResourceAlias` via intra-encoder barriers, and added `D3DMTL_CMD_SET_DEPTH_BOUNDS` / `D3DMTL_CMD_SET_VIEW_INSTANCE_MASK` (`op45`) / unchanged `SET_SHADING_RATE_IMAGE` / unbound `DISCARD` to `list_continues_pass()`.
+- **Verified Benchmark (M1 Pro, Native `1728×1117` HDR10 PQ, VSync 60 Hz, Upscaling/FG Off):**
+  - **Baseline (`90efcb4`):** **`49.9 fps`** (`20.0 ms` avg, `25.4 ms` worst; `182` encoders/f, `590` barriers/f, `23.9 ms/f` GPU, `3.6 ms/f` CPU submits, `cb_batch=0`).
+  - **Optimized (`079114c`):** **`56.7 fps`** (**`+13.6%` / `+6.8 fps`**), `17.6 ms` avg, `22.4 ms` worst, **`43.4`** encoders/f (**`-76.2%`**), **`215`** barriers/f (**`-63.5%`**), **`20.2 ms/f`** GPU (**`-15.5%`**), **`3.0 ms/f`** CPU submits (**`-16.7%`**), `cb_batch=1,314` (`1,462` CBs), `2.88 GB` Metal 4 / `6.08 GB` App RAM, `0` GPU errors, `0` STALLs.
+
+### 2. Fullscreen Display-Capture Default & Expedition 33 BC-Cast `BIF0` Page Fault Fix (`a672466`)
+- Defaulted `D3D12METAL_CAPTURE=0` in `tools/steam-tool/run` (`CaptureDisplaysForFullscreen=n`) so stalled fullscreen windows stay at `NSStatusWindowLevel + 1` rather than locking macOS behind `CGShieldingWindowLevel + 1` (`-dxm-capture` opts in).
+- Probed all 12 `BC1..BC7 → RG32Uint/RGBA32Uint` view pairs on M1 Pro (all 12/12 abort on `newTextureViewWithPixelFormat:` and silently corrupt `MTLTextureViewPool`), enabled `bc_cast_shadow` unconditionally for all matching BC→uncompressed views with per-resource `D3DMTL_BARRIER_BC_UAV` barrier tagging (`0` `BIF0` faults / `0` `gpuEvent-wine` on Expedition 33).
+
