@@ -160,7 +160,7 @@ bool
 m4_rgb32_m3_b2t(id<MTLBlitCommandEncoder> enc, id<MTLBuffer> src, uint64_t src_off,
                 uint64_t src_bpr, uint64_t src_bpi, MTLSize size, id<MTLTexture> dst,
                 uint32_t slice, uint32_t level, MTLOrigin origin) {
-  if (!src || src.storageMode != MTLResourceStorageModeShared || ![src contents])
+  if (!src || src.storageMode != MTLStorageModeShared || ![src contents])
     return false;
   uint32_t w = (uint32_t)size.width;
   uint32_t h = (uint32_t)(size.height ? size.height : 1);

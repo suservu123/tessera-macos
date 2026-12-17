@@ -75,6 +75,7 @@ verb=${1:-}; shift || true
 #   -dxm-audio-quality / -dxm-no-bt-hfp / -dxm-audio-downmix / -dxm-net-qos  Wine audio & socket QoS controls
 #   -dxm-diag[=full]                     toggleable scene diagnostic capture via Option+D / F10 (saves to ~/Desktop/tessera-diag)
 #   -dxm-diag-dir=<path>                 override diagnostic capture output directory
+#   -dxm-physx-fog[=0.2..2.0] / -dxm-no-physx-fog  Metal 4 depth-aware volumetric ground fog & interactive smoke wake (Option+F live toggle)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -293,6 +294,9 @@ for a in "$@"; do
         -dxm-diag=full) export D3D12MTL_DIAG=full TESSERA_DIAG=1 ;;
         -dxm-diag=*) export D3D12MTL_DIAG=${a#*=} TESSERA_DIAG=1 ;;
         -dxm-diag-dir=*) export D3D12MTL_DIAG_DIR=${a#*=} TESSERA_DIAG_DIR=${a#*=} D3D12MTL_DIAG=${D3D12MTL_DIAG:-1} TESSERA_DIAG=${TESSERA_DIAG:-1} ;;
+        -dxm-physx-fog) export TESSERA_PHYSX_FOG=1 ;;
+        -dxm-physx-fog=*) export TESSERA_PHYSX_FOG=1 TESSERA_PHYSX_FOG_STRENGTH=${a#*=} ;;
+        -dxm-no-physx-fog) export TESSERA_PHYSX_FOG=0 ;;
         -dxm-log) D3D12METAL_LOG=1 ;;
         -dxm-no-log) D3D12METAL_LOG=0; unset D3D12MTL_LOG ;;
         -dxm-profile) export D3D12MTL_PROFILE=1; D3D12METAL_LOG=1 ;;
@@ -528,33 +532,7 @@ BACEOF
         fi
         if [ "$appid" = 209000 ] || [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "batmanorigins.exe" ]; then
             export WINE_YIELD_COALESCE=${WINE_YIELD_COALESCE:-1}
-            for bao_pfx in "$data" "$R/compatdata/209000"; do
-                bao_xml="$bao_pfx/pfx/drive_c/users/steamuser/Documents/WB Games/Batman Arkham Origins/GFXSettings.BatmanArkhamOrigins.xml"
-                if [ -w "$bao_xml" ]; then
-                    "$PY" - "$bao_xml" <<'PYEOF' 2>/dev/null || true
-import pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-raw = p.read_bytes()
-enc = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else ('utf-16-le' if b'\x00' in raw[:64] else 'utf-8')
-s = raw.decode(enc, errors='replace')
-ns = re.sub(r'(<OPTION\s+Name="HardwarePhysX"[^>]*Value=")[^"]*(")', r'\g<1>OFF\2', s)
-if ns != s:
-    p.write_bytes(ns.encode(enc))
-PYEOF
-                fi
-            done
-            for bao_ini in "$gdir/../../BMGame/Config/BmEngine.ini" "$data/pfx/drive_c/users/steamuser/Documents/WB Games/Batman Arkham Origins/BmGame/Config/BmEngine.ini"; do
-                if [ -w "$bao_ini" ]; then
-                    "$PY" - "$bao_ini" <<'PYEOF' 2>/dev/null || true
-import pathlib, re, sys
-p = pathlib.Path(sys.argv[1])
-s = p.read_text(errors='replace')
-ns = re.sub(r'(?m)^(PhysXLevel|PhysXLevelToSetOnRestart|HardwarePhysx)=[1-9]\d*', r'\1=0', s)
-if ns != s:
-    p.write_text(ns)
-PYEOF
-                fi
-            done
+            export TESSERA_PHYSX_FOG=${TESSERA_PHYSX_FOG:-1}
         fi
         # Red Dead Redemption 2 (AppID 1174180): sync Settings/system.xml <API> tag with the active
         # mode (without touching user quality/resolution/DLSS presets), enable Wine yield coalescing

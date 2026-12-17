@@ -24,6 +24,7 @@
 #include "m4_timestamp.h"
 #include "m4_diag.h"
 #include "m4_rgb32_unpack.h"
+#include "m4_physx_fog.h"
 #include "tessera_post.h"
 #include "../../common/metal4_safety.h"
 
@@ -2151,6 +2152,15 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
     }
   }
 
+  if (__builtin_expect(final && presents_n > 0 && m4_physx_fog_enabled(), 0)) {
+    id<MTLDrawable> dr = presents_buf[0].drawable;
+    if ([dr conformsToProtocol:@protocol(CAMetalDrawable)]) {
+      id<MTLTexture> dtex = ((id<CAMetalDrawable>)dr).texture;
+      if (dtex && dtex.width > 0 && dtex.height > 0)
+        m4_physx_fog_apply(queue->device, cb, dtex, (M4PhysxFogUseResFn)cb_use_res, self);
+    }
+  }
+
   id<MTLBuffer> diag_buf = nil;
   MTLPixelFormat diag_fmt = MTLPixelFormatInvalid;
   uint32_t diag_w = 0, diag_h = 0, diag_bpr = 0;
@@ -2804,6 +2814,7 @@ d3d11_m4_cb_render_encoder(id obj, const struct WMTRenderPassInfo *info) {
     d.loadAction = (MTLLoadAction)info->depth.load_action;
     d.storeAction = (MTLStoreAction)info->depth.store_action;
     cb_use_res(cb, (id)info->depth.texture);
+    m4_physx_fog_track_depth((id<MTLTexture>)info->depth.texture, (MTLStoreAction)info->depth.store_action);
   }
   if (info->stencil.texture) {
     MTLRenderPassStencilAttachmentDescriptor *s = rpd.stencilAttachment;

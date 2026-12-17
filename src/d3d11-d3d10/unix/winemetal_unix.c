@@ -15,6 +15,7 @@
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
 #include "m4_rgb32_unpack.h"
+#include "m4_physx_fog.h"
 #include "m4_diag.h"
 #include "m4_event_listener.h"
 #include "tessera_post.h"
@@ -333,6 +334,8 @@ _MTLDevice_newTexture(void *obj) {
   }
   MTLTextureDescriptor *desc = [[MTLTextureDescriptor alloc] init];
   fill_texture_descriptor(desc, info);
+  if (m4_physx_fog_should_make_depth_readable(desc))
+    desc.usage |= MTLTextureUsageShaderRead;
   if (desc.pixelFormat == MTLPixelFormatInvalid) {
     [desc release];
     params->ret = 0;
@@ -1788,7 +1791,7 @@ _MetalLayer_setProps(void *obj) {
   execute_on_main(^{
     layer.device = (id<MTLDevice>)props->device;
     layer.opaque = props->opaque;
-    layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR") || m4_diag_enabled()) ? NO : props->framebuffer_only;
+    layer.framebufferOnly = (d3d11_m4_post_wanted() || getenv("TESSERA_D3D11_SHOT_DIR") || m4_diag_enabled() || m4_physx_fog_enabled()) ? NO : props->framebuffer_only;
     layer.contentsGravity = kCAGravityResize;
     if (layer.superlayer) {
       CGRect sb = layer.superlayer.bounds;
