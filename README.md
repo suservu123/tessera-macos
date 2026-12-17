@@ -79,7 +79,7 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 | Game | API | Settings & FPS | Status |
 |---|---|---|---|
 | **Clair Obscur: Expedition 33** | `DX12` | `1728×1117` Low — Native AA **`16.8 fps`** · DLSS/DXM-SR **`32–38 fps`** · FG **`57 (2x)` / `77–99 (3x)`** | **Playable** *(with DLSS)* |
-| **007 First Light** | `DX12` | `1728×1117` Low–Med (`QualityProfile=0`, RT Off), HDR10, VSync 60 — **`56.7 fps`** | **Playable** |
+| **007 First Light** | `DX12` | `1728×1117` Low, DLSS Ultra Performance — **`10 fps`** | **Unplayable (Boots)** |
 | **Lies of P** | `DX12` | `1728×1080` Native Best — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
 | **Cyberpunk 2077** | `DX12` | `1728×1117` Medium, DLSS Quality — **`30–40 fps`** · FG **`56+ (2x)` / `75+ (3x)`** | **Playable** |
 | **ELDEN RING** | `DX12` | `1728×1117` Native Best — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
