@@ -76,21 +76,25 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 > All results below were measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)**.
 > **Status criteria (on M1 Pro):** **Playable** = ~30+ FPS native or reaches 30+ FPS with DLSS/upscaling · **Unplayable (Boots)** = boots cleanly, but FPS is too low to play comfortably on M1 Pro.
 
-| Game | Settings & FPS | Status |
-|---|---|---|
-| **Clair Obscur: Expedition 33** (`D3D12`) | `1728×1117` Low — Native AA **`16.8 fps`** · DLSS/DXM-SR **`32–38 fps`** · FG **`57 (2x)` / `77–99 (3x)`** | **Playable** *(with DLSS)* |
-| **007 First Light** (`D3D12`) | `1728×1117` Borderless, Native 100%, HDR10, VSync 60, Low–Med (`QualityProfile=0`, RT Off) — **`56.7 fps`** | **Playable** |
-| **Lies of P** (`D3D12`) | `1728×1080` Native Best — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
-| **Cyberpunk 2077** (`D3D12`) | `1728×1117` DLSS Quality — **`30–40 fps`** · FG **`56+ (2x)` / `75+ (3x)`** | **Playable** |
-| **ELDEN RING** (`D3D12`) | `1728×1117` Native Best — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
-| **Stellar Blade** (`D3D12`) | `1728×1117` Native AA — **`23.6 fps`** (30+ fps with DLSS Quality/Balanced) | **Playable** *(with DLSS)* |
-| **Black Myth: Wukong** (`D3D12`) | `1728×1117` Low — Native **`18.3 fps`** (30+ fps with DLSS/SR + FG) | **Playable** *(with DLSS)* |
-| **The Witcher 3 Next-Gen** (`D3D12`) | `1728×1117` Ultra+ Native DLAA — **`16.8 fps`** HairWorks Off (`8.6 fps` HairWorks On; 30+ fps at Med/High + DLSS) | **Playable** *(HairWorks Off + DLSS)* |
-| **Red Dead Redemption 2** (`D3D12` / `Vulkan`) | `1728×1117` Med DX12 **`30 fps`** · `1280×720` Ultra Tex HDR10 DX12 **`39.3 fps`** (`23 fps` Vulkan) | **Playable** |
-| **Control Ultimate Edition** (`D3D12` / `D3D11`) | `1728×1117` — DX12 Native AA HDR **`40.5–46.0 fps`** · DX11 SDR **`50.7 fps`** | **Playable** |
-| **Devil May Cry 5** (`D3D11` / `D3D12`) | `1734×1129` `HIGHEST` + `16× AF` — DX11 **`88.8–103.1 fps`** · DX12 **`56.3–60.6 fps`** | **Playable** |
-| **Batman: Arkham Knight** (`D3D11`) | `1728×1117` Max + GameWorks Rain/Shafts — **`57.1 fps`** avg (`90.4` max) | **Playable** |
-| **Grim Dawn** (`D3D11` / `D3D9`) | High/Ultra — DX11 **`118.3 fps`** · DX9 **`120.0 fps`** locked | **Playable** |
+| Game | API | Settings & FPS | Status |
+|---|---|---|---|
+| **Clair Obscur: Expedition 33** | `DX12` | `1728×1117` Low — Native AA **`16.8 fps`** · DLSS/DXM-SR **`32–38 fps`** · FG **`57 (2x)` / `77–99 (3x)`** | **Playable** *(with DLSS)* |
+| **007 First Light** | `DX12` | `1728×1117` Low–Med (`QualityProfile=0`, RT Off), HDR10, VSync 60 — **`56.7 fps`** | **Playable** |
+| **Lies of P** | `DX12` | `1728×1080` Native Best — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
+| **Cyberpunk 2077** | `DX12` | `1728×1117` Medium, DLSS Quality — **`30–40 fps`** · FG **`56+ (2x)` / `75+ (3x)`** | **Playable** |
+| **ELDEN RING** | `DX12` | `1728×1117` Native Best — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
+| **Stellar Blade** | `DX12` | `1728×1117` Max — Native AA **`23.6 fps`** (30+ fps with DLSS Quality/Balanced) | **Playable** *(with DLSS)* |
+| **Black Myth: Wukong** | `DX12` | `1728×1117` Low — Native **`18.3 fps`** (30+ fps with DLSS/SR + FG) | **Playable** *(with DLSS)* |
+| **The Witcher 3 Next-Gen** | `DX12` | `1728×1117` Ultra+ Native DLAA — **`16.8 fps`** HairWorks Off (`8.6 fps` On; 30+ fps Med/High + DLSS) | **Playable** *(HairWorks Off + DLSS)* |
+| **Red Dead Redemption 2** | `DX12` | `1728×1117` Med **`30 fps`** · `1280×720` Ultra Tex HDR10 **`39.3 fps`** | **Playable** |
+| **Red Dead Redemption 2** | `Vulkan` | `1280×720` Ultra Tex SDR — **`22.7–23.0 fps`** | **Unplayable (Boots)** |
+| **Control Ultimate Edition** | `DX12` | `1728×1117` Native AA HDR — **`40.5–46.0 fps`** | **Playable** |
+| **Control Ultimate Edition** | `DX11` | `1728×1117` Native SDR — **`50.7 fps`** | **Playable** |
+| **Devil May Cry 5** | `DX11` | `1734×1129` `HIGHEST` + `16× AF` — **`88.8–103.1 fps`** | **Playable** |
+| **Devil May Cry 5** | `DX12` | `1734×1129` `HIGHEST` + `16× AF` — **`56.3–60.6 fps`** | **Playable** |
+| **Batman: Arkham Knight** | `DX11` | `1728×1117` Max + GameWorks Rain/Shafts — **`57.1 fps`** avg (`90.4` max) | **Playable** |
+| **Grim Dawn** | `DX11` | High/Ultra — **`118.3 fps`** | **Playable** |
+| **Grim Dawn** | `DX9` | High/Ultra — **`120.0 fps`** locked | **Playable** |
 
 ---
 
