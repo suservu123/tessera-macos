@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="docs/img/badges/license.svg" alt="License: LGPL-2.1+" height="22"></a>
 </p>
 
-[Architecture](#1-system-architecture) · [Core Subsystems](#2-core-subsystems) · [Benchmarks](#4-compatibility-and-benchmarks) · [Quick Start](#5-quick-start-and-build) · [Launch Flags](#6-controls-and-launch-flags) · [Layout & Tests](#7-repository-layout-and-tests)
+[Architecture](#1-system-architecture) · [Core Subsystems](#2-core-subsystems) · [Benchmarks](#3-compatibility-and-benchmarks) · [Quick Start](#4-quick-start-and-build) · [Launch Flags](#5-controls-and-launch-flags) · [Layout & Tests](#6-repository-layout-and-tests)
 
 🇻🇳 [Hướng dẫn tiếng Việt](docs/HUONG-DAN.md) · 📓 [Lab Notebook](docs/NOTES.md) · 🏛️ [Initial Architecture](ARCHITECTURE.md) · 🔌 [D3D11/D3D10 Layer](src/d3d11-d3d10/README.md) · 🩹 [Wine Patches](patches/README.md)
 
@@ -66,33 +66,9 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 
 ---
 
-## 3. Deep-Dive Pipelines
-
-<details>
-<summary><b>🔬 Click to expand Frame Execution, Shader Translation &amp; HDR10 EDR pipelines</b></summary>
-
-<p align="center">
-  <img src="docs/img/pipelines.svg" alt="Frame Execution, DXM-SR Next, ANR 2x/3x, and Shader Pipelines" width="780">
-</p>
-
-### Color Management & HDR10 → macOS Extended Linear EDR
-
-| Game Swapchain Input | Present Shader | `CAMetalLayer` Output | XDR Display Result |
-|---|---|---|---|
-| **8-bit SDR** (`RGBA8` / `BGRA8`) | `present_fs` (1:1) | `BGRA8Unorm` + `kCGColorSpaceSRGB` | Accurate sRGB SDR, pure `0-nit` blacks |
-| **10-bit SDR** (`RGB10A2`, `G22_P709`) | `present_fs` (1:1, no FP16 double-gamma) | `BGR10A2Unorm` + `kCGColorSpaceSRGB` | 10-bit SDR without washed-out gamma lift |
-| **10-bit HDR10** (`RGB10A2`, `ST.2084 PQ` + `BT.2020`) | `present_pq_edr_fs` (`PQ → nits/203`, `BT.2020 → 709`) | `RGBA16Float` + `ExtendedLinearSRGB` (EDR) | True `1000-nit` HDR10 highlights + `0-nit` mini-LED blacks |
-| **16-bit scRGB** (`RGBA16Float` Linear) | `present_fs` (Linear pass-through) | `RGBA16Float` + `ExtendedLinearSRGB` (EDR) | Native linear EDR output |
-
-</details>
-
----
-
-## 4. Compatibility and Benchmarks
+## 3. Compatibility and Benchmarks
 
 Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `1728×1117`, `0` GPU errors across all runs.
-
-### Tested Games (M1 Pro, `1728×1117`, `0` GPU errors)
 
 | Game | API / Engine | Measured FPS | Notes |
 |---|---|---|---|
@@ -110,122 +86,9 @@ Measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)** at `
 | **Batman: Arkham Knight** | D3D11 / UE 3 | **`57.1 fps`** avg (`90.4` max) Max + GameWorks Rain/Shafts | Warm cache, `0` GPU waits |
 | **Grim Dawn** | D3D11 / D3D9 | **`118.3 fps`** DX11 · locked **`120.0 fps`** DX9 (`mtld3d` M4) | `173k draws/s` on Metal 4 |
 
-<details>
-<summary><b>📋 Detailed per-game settings, optimizations &amp; notes (click to expand)</b></summary>
-
-### Game Notes: Expedition 33, Lies of P, ELDEN RING, Stellar Blade, Black Myth: Wukong, The Witcher 3, Control Ultimate Edition, Devil May Cry 5 (DX12), Red Dead Redemption 2 & 007 First Light
-
-- **Clair Obscur: Expedition 33 (`1903340`):**
-  - **Performance (M1 Pro, `1728×1117` Native AA, Spring Meadows cave):** Improved **`+22.8%`** from **`13.68 fps` (`73.26 ms` GPU)** to **`16.80 fps` (`59.69 ms` GPU, `-13.57 ms/frame`, `5.89 GB` Metal 4 VRAM)** with 100% pixel-exact visual parity (`0` GPU errors, `0` implausible across 3,501 Nanite scans) by extending pass-through Geometry Shader → native Vertex Shader collapse to **SM 6.x** (`kDxilAutoBindingSpaceTag == 5`, collapsing all `11` `WriteToSliceMainVS` Volumetric Fog / Light Grid PSOs directly onto native `SV_RenderTargetArrayIndex` vertex shaders), keeping `late_pass_` open across mid-pass non-target barriers (`D3D12MTL_KEEP_LATE_PASS=1`, cutting UAV-draw barrier pass splits `-44%` and `~2` render passes/frame), and expanding `hoist_ei_dispatches` look-ahead.
-  - **Bottleneck & Bug Fixes (Wine CPU/RPC & Heavy-GPU Utilization):**
-    1. **`DXM-LL` / `OpenBatch` heavy-GPU pipeline bubbles (`pacing.mm`, `backend.mm`):** When heavily GPU-bound (`> 20 ms/f`, `< 50 fps`), `DXM-LL`'s `MAX_FRAME_LATENCY=1` cap, held `OpenBatch` submits (`CB_BATCH=16`), and `EARLY_KICK` splits created GPU idle bubbles while engine RHI threads waited on fences (limiting GPU utilization to `~78–93%`). Fixed with `pacing_heavy_gpu()` hysteresis (`> 20 ms` EMA on / `< 17 ms` EMA off): automatically raises in-flight frames `1 → 2` for CPU/GPU overlap, commits immediately (`cb_batch_limit = 1`), and pauses `EARLY_KICK` (`D3D12MTL_LL_EARLY_KICK=2` to force).
-    2. **`ntdll` `WINE_THREAD_INFO_CACHE` global invalidation thrashing & priority RPC storm (`0027`, `0028`):** Single-handle `NtSetInformationThread` writes previously incremented global generation counters and thrashed the 64-slot cache across 100+ UE5 threads; fixed by expanding `thcache` `64 → 512`, scoping invalidation per-handle, hashing `ThreadNameInformation`, and coalescing non-realtime priority oscillations client-side (`2 ms` via `mach_approximate_time()`).
-    3. **1000 Hz idle DualSense `winebus` report storm (`0029`):** Resting DualSense Edge USB polling flooded `winedevice.exe` (`~217k` `wineserver` RPCs / `~1.8M` syscalls / `~6.8 s` CPU per 30 s); fixed by dropping byte-identical idle reports above `30 Hz` and capping pure analog micro-changes at `250 Hz` (`0 ms` latency for buttons/dpad/touchpad).
-    4. **UE5 streaming pool & `MTLTextureViewPool` (`ue_config.sh`, `resources.mm`):** Removed stale low `r.Nanite.Streaming.StreamingPoolSize=256` / `r.Streaming.PoolSize=1500` caps (`r.Streaming.PoolSize=2500`, `r.Shadow.Virtual.MaxPhysicalPages=2048` on 16 GB Macs) to preserve Epic texture/Nanite detail, and added `MTLTextureViewPool` (`D3D12MTL_VIEW_POOL=1`).
-    5. **`Resource::views_` `O(N)` long-session FPS collapse fix (`src/frontend/frontend.hpp`, `src/frontend/objects.cpp`), lossless `RT_REMAP` / `OpenBatch` & default `D3D12MTL_A64_SW_XCHG` (`backend.mm`, `dxil_patch.cpp`, `shader.mm`):** UE5 allocates `~225` unique typed buffer views/frame on persistent ring buffers (`~658k–663k` views after 3 min), causing the previous `std::vector<View>` linear scan in `Resource::typed_view()` / `view_id()` / `view_handle()` to starve the GPU and collapse FPS monotonically from **`29.1 → 11.0 fps`** (`gpu idle 0.8 → 53.4 ms/f`, GPU busy `98% → 40%`). Adding `O(1)` hash indices (`views_map_` / `views_obj_map_`) completely eliminated the degradation — keeping FPS rock-solid flat at **`27.0 fps`** past `658k` views (**`2.45×`** recovery at 3 min, `gpu idle 53.4 → 0.6 ms/f`, `~98.4%` GPU busy, `0` GPU errors). Combined with lossless `OpenBatch` Nanite unblocking (`m4_nanite_batch`) and Metal 4 `setColorAttachmentMap:` pass merging (`D3D12MTL_RT_REMAP=1`, `rt_remapped=40–114`/2 s, `m4_rt_remap`), backend `CPU in submits` drops **`-24.5%`** (`9.0 → 6.7–6.8 ms/f`, `+2.0%` lossless FPS `26.50 → 27.04 fps`); single-branch compute Nanite atomic64 (`D3D12MTL_A64_SW_XCHG=1`, default on; `=0` for `A64_V2`; `1.14×–1.47×` in `nanite_sw_bench`) further trims frame time to **`27.18 fps`** (`36.78 ms`, peak `27.5 fps` / `36.3 ms`, `0` GPU errors, identical visuals).
-  - **Scaling & Known Native Epic Ceiling:** Reaches `95–99%` GPU busy whenever CPU stays ahead (Spring Meadows Native AA, menu/upscaled views). In extreme Native Epic UE5.4 scenes (`20–22 fps`, `~128k–137k` `ExecuteIndirect`/2 s, `~2,900` submits/s, `~10.2–11.6 ms/f` CPU submits), UE5's per-frame RHI fence/submit churn can still cap GPU busy around `~79–87%`; pair with in-game **DLSS / `DXM-SR Next` Quality–Ultra Perf** (`32–38 fps` base) and **`ANR 2x / 3x` FG** (`~57` / `77–99 fps`).
-- **Lies of P (`1627720`):**
-  - **Performance (M1 Pro, `1728×1080` Native, all `sg.*Quality=3`, DLSS/FSR/MetalFX Off, Hotel Krat Lobby):** Improved **`+85.8%`** from **`17.92 fps` (`55.8 ms` avg, `62.43 ms/f` pass profile, `206` HUD passes)** to **`33.3 fps` (`30.1 ms` avg uncapped, `30.84 ms/f` pass profile, `113–117` HUD passes)** — locking cleanly to **`30.0 fps` (`33.33 ms`, `sd 0.00 ms`, `min_dur 27.97 ms`)** under default adaptive hardware frame pacing (`mode 1`), with 100% pixel-identical visuals (`0` Metal GPU errors, `0.02–0.03 s` clean exit).
-  - **Key Optimizations:** **(1)** Layered 3D/2DArray `clear_rtv` (`D3D12MTL_LAYERED_CLEAR=1`, `206 → 129` passes, `+9.0%`); **(2)** fixed the emulated GS `gsInstanceCount` `N²` dispatch bug (eliminating 79× fog and 16–64× translucency overdraw, `→ 22.5 fps`); **(3)** extended SM5 `dxbc2dxil` pass-through GS→VS collapse (`→ 23.5 fps`); **(4)** enabled cross-list UAV render-pass continuations (`D3D12MTL_RENDER_LIST_UAV=1`), `queue_wait` met/self-wait fast path, and `PsoPool::shutdown()` via `std::atexit` (`→ 25.6 fps`); and **(5)** collapsed UE4's 6-face cubemap point-shadow Geometry Shaders (`OnePassPointShadowProjection`, all `355/355` shaders including `TEXCOORD6→7` `pos_copies` and existing `SV_InstanceID` `udiv 6` remapping) into native `6×` instanced Metal 4 Vertex Shaders (`D3D12MTL_GS_CUBEMAP_COLLAPSE=1`, `-9.43 ms/f`, `25.6 → 33.3 fps`). Runs at `100–105%` GPU busy (`4.5 ms/f` CPU submits); scales smoothly higher with in-game DLSS/`DXM-SR` or Frame Generation.
-- **ELDEN RING (`1245620`):**
-  - **Runtime & Performance (M1 Pro, `1728×1117`, Native AA, Limgrave outdoor):** Runs out of the box with `0` GPU errors and 100% clean visuals. Native performance improved **`+25%`** from **`26.8 fps`** (`35.7 ms` GPU, `263` HUD passes, `16.7 ms/f` CPU submits) to **`33.5–33.8 fps`** (`30.7 ms` GPU, `219` HUD passes, `5.2 ms/f` CPU submits) via cross-submit `OpenBatch` command-buffer merging, multi-plane `D32_FLOAT_S8X24_UINT` symmetric barrier pass merging (fusing all `18` G-Buffer passes into `1` on-chip TBDR pass, cutting attachment stores `-33%` and 8K shadow atlas loads `8× → 2×/f`), and allocator pooling.
-  - **Frame Pacing & Optional Tuning:** Adaptive hardware frame pacing (`D3D12MTL_FRAME_PACE=1`, on by default) eliminates `<33.3 ms` burst / `>41.7 ms` spike pairs (`sd 1.75 ms` in-game, `sd 0.00 ms` at `60 fps` menu). Use `-dxm-fg` for **`56.8 fps (2x)` / `79.6+ fps (3x)`** or `-dxm-upscale` for lower internal resolution (`D3D12MTL_RO_NOBOUNDS=1` fragment-only and `D3D12MTL_NO_SAMPLE_NAN0=1` are now enabled by default, adding `+0.5 fps` → `33.9–34.4 fps`; pass `=0` to opt out). Play offline or pass `-dxm-linux` for Linux Easy Anti-Cheat.
-- **Stellar Blade (`3489700`):**
-  - **Runtime & Stability (macOS ARM64):** Boots cleanly out of the box — `-dxm-malloc-compact` (auto-enabled) sets `MallocSpaceEfficient=1` so macOS ARM64 XZone Malloc does not collide with Denuvo's fixed `0x140000000` image base (`STATUS_CONFLICTING_ADDRESSES / 0xc0000018`). Splitting large occlusion `ID3D12QueryHeap`s into `128 KB` Metal visibility chunks eliminates distant-scenery pop-in/flickering while keeping real hardware occlusion queries active.
-  - **Performance & Optional Tuning (M1 Pro, `1728×1117` Native AA, Eidos 7 Beach):** Improved **`+69–73%`** from **`13.4–13.7 fps` (`73.3 ms`) → `23.1–23.6 fps` (`42.4–43.3 ms`)** with 100% visual parity (`11.6 ms` GPU at title screen) by collapsing UE4 pass-through triangle Geometry Shaders (`WriteToSliceMainVS`) directly into native Metal 4 vertex shaders (`-24.1 ms/frame`, `26.2×` faster on `InjectMainPS`), unblocking cross-list render-pass continuations (`199 → 176` passes), removing `10.3/f` hoisted `ExecuteIndirect` pre-passes, and unlocking Compute→Render `frag_only` barrier overlap (`0 → 945/2s`). Enabling in-game **DLSS/MetalFX Quality or Balanced** and/or **Frame Generation (`ANR 2x`)** scales cleanly on top of this native baseline (`D3D12MTL_NO_SAMPLE_NAN0=1` is now on by default, saving an extra `0.6–1.0 ms/frame`).
-- **Black Myth: Wukong (`2358720`):**
-  - **Runtime & Stability (macOS ARM64):** Boots and enters gameplay cleanly out of the box via: **(1)** Wine patch `0024-ntdll-arm64-stack-guard-and-slide.patch` (trims XNU's `56 MB` `PROT_NONE` Stack Guard down to `64 KB` and retries 4K-page `POSIX_SPAWN_SETEXEC` ASLR slide so the `707.8 MB` fixed-base `b1-Win64-Shipping.exe` at `0x140000000..0x16c3d0000` never hits `0xc0000018`); **(2)** seek-only PE import scan in `mods_hw.sh` keeping `mscoree.dll` enabled for USharp/.NET (`0xc0000135` fix); **(3)** Denuvo-safe UE5 detection + `r.RDG.TransientAllocator=0` in `ue_config.sh`; **(4)** `8 MB` demand-paged `PsoPool` worker stacks (preventing LLVM/MSC stack overflows on `~50 KB` SM 6.6 shaders) and `PsoArchiveState` plain-compiler split (immune to Apple `gpuarchiver` LMDB caps across `65,237` PSOs).
-  - **Performance & Memory (M1 Pro, `1728×1117` Native Low, No FG, Keeper's Shrine):** Warm-cache steady FPS improved to **`17.7–18.3 fps`** (`1% Low` `15 → 16 fps`, `67.3 → 64.2 ms`), 50 s mean frame time cut **`-34.8%`** (`129.32 → 84.30 ms`), `HWRasterizePS` **`-30%`** (`1.34 → 0.94 ms`), `VSMProjection` **`-18%`** (`1.25 → 1.03 ms`), `ReflectionEnvironmentSkyLighting` **`-15%`** (`1.12 → 0.95 ms`), `CPU in submits` **`-53.6%`** (`10.92 → 5.07 ms/f`), `throttle waits` `39.9 → 0.0 ms`, and pre-GC `App Memory` `17.67 → 16.70 GB` (`-970 MB`) with `0` GPU errors and 100% clean visuals. Dedicated `d3d12mtl.pso_jobs` malloc zone + in-flight DXIL `SharedShaderBlob` interning eliminated **`41,579` duplicate shader copies (`>51.5%`)** across the `33,117`-PSO startup burst and cut idle allocators to **`131 MB`** (`14` allocators, `128 MB` pool cap on `<=16 GB` Macs).
-- **The Witcher 3: Wild Hunt — Next-Gen (`292030`):**
-  - **NVIDIA HairWorks Support (and Why We Recommend Keeping It Off):** Tessera-macos fully implements the three D3D12 features required by `GfSDK_HairWorks` — combined `VS + HS + DS + GS + PS` tessellation+GS Metal 4 Mesh Pipelines, `DXGI_FORMAT_R32G32B32_{FLOAT,UINT,SINT}` typed buffer views (`3× R32` with hoisted `getDimensions` and coalesced multi-loads), and `VS`/`GS` Stream Output with 64-bit `BufferFilledSizeLocation` writeback — so Geralt's HairWorks hair renders cleanly with `0` GPU errors and `0` missing strands. **However, we strongly recommend keeping NVIDIA HairWorks OFF even though you can enable it:** Apple Silicon has no fixed-function hardware tessellator or geometry shader, so emulating HairWorks's 64× tessellation + GS ribbon expansion and 4,700-line overdrawn hair pixel shaders adds **`~54 ms/frame`** on M1 Pro (nearly halving FPS from **`16.8 fps` (`58.4 ms`) → `8.6 fps` (`113.3 ms`)** at `1728×1117` Ultra+ Native DLAA).
-  - **Recommended Settings & DX11 Note:** For smooth performance on M1 Pro, leave **NVIDIA HairWorks Off**, switch **DLSS** from Native DLAA to **Quality or Balanced** (accelerating both the `~17.2 ms` Ultra+ SSR/post compute chain and `~6.0 ms` GTAO pass), and lower **GTAO/SSR** if targeting higher FPS. Note that Steam's Next-Gen Patch 5.0 installation only ships the DirectX 12 executable (`bin/x64_dx12/witcher3.exe`; there is no DX11 binary).
-- **Control Ultimate Edition (`870780`) — Direct3D 12:**
-  - **Runtime & Launcher Fixes (`tools/steam-tool/run`):** Added `d3d_rmdwin10_f.dll` (`d3d_*.dll`) to `detect-api` so Control auto-detects as `dx12`, auto-bypasses the `.NET` `Control.exe` chooser directly into `Control_DX12.exe` (or `Control_DX11.exe` with `-dxm-api=dx11`; pass `-dxm-control-launcher` to keep the chooser) while setting `WINEMAC_MOUSELOOK=Control_DX12.exe`, and auto-exports `FEX_DISKCACHEANONCACHING=0` for AppID `870780` / `CoherentGTJS.dll` (fixing the FEX `DiskCache::Store` JIT crash).
-  - **Performance (M1 Pro, `1728×1117`, FBC Lobby 3D, MetalFX Native AA + HDR scRGB):** Preserving deferred RTV/DSV clears across heap-disjoint `D3DMTL_CMD_COPY_BUFFER` (`copy_buf_aliases_clear()` in `backend.mm`, eliminating `331–396 → 0` forced `copy_buf` clear flushes and cutting `qbar_all` `64.7–68.8 → 45.6–55.6/f`) plus lowering `pacing_heavy_gpu()` hysteresis to `< 50 fps` (`0.020/0.017 s` in `pacing.mm`, cutting Present Wait `5.6–7.4 → 0.0 ms/f` at `limit 2`) lifted live gameplay from **`35.3–36.8 fps`** (`27.1–28.3 ms`, 1% Low `12 fps`, `89–93%` GPU, `2.6–3.9 ms` GPU idle) to **`40.5–46.0 fps`** (`21.8–24.7 ms`, **1% Low `34 fps`**, **`99–100%` GPU busy**, `0.4–0.9 ms` GPU idle, `0` GPU errors, 100% clean visuals).
-- **Devil May Cry 5 (`601150`) — Direct3D 12 (`-dxm-api=dx12`):**
-  - **Dark-Gray Screen & Pacer Fixes (`pipeline.cpp`, `cmdlist.cpp`, `reflex_pacer.hpp`, `pacing.mm`):** RE Engine compiles all `425` compute PSOs (including `fastCopy`) with a 4-parameter uber root signature, then binds a reordered 2-parameter specialized root signature (`[0] UAV, [1] SRV`) at `SetComputeRootSignature`, which previously shifted every dynamic buffer copy by 1 slot into the wrong buffer. Implemented generic cached `RootSignature::remap_to` compatibility remapping (zero backend calls during recording, verified by `m4_rootsig_remap`), fixed `DXGI_FORMAT_A8_UNORM` UAV clear alpha channel selection, and fixed a project-wide `ReflexPacer` (`DXM-LL`) timer-oversleep runaway bug where macOS `mach_wait_until` coalescing ratcheted sleep to `49.4 ms` (`17.6 → 119.1 fps` menus).
-  - **Metal 4 Performance Optimizations (`backend.mm`, `cmdlist.cpp`, `m4_dmc5_opts`):** Cross-list `hoist_ei_prepass()` (`D3D12MTL_EI_HOIST_XLIST=1`, lifting cross-list render-pass continuation **`0% → 100%`** `116/116`, eliminating `op23=114` splits, and merging 4 G-Buffer passes `4.47 → 4.09 ms`), smart pending clear retention across unrelated `Dispatch`/`ClearUAV`/`CopyTex` (`D3DMTL_BARRIER_CLEARED_TEX` / `D3D12MTL_SMART_CLEAR_FLUSH=1`, cutting standalone `clear RTV` `6.0 → 4.0/f` and raising load-action clears `279 → 684`/2 s), flat 1D `ei_prepare_batch_flat` dispatch, and targeted `execute_indirect` argument-table cache invalidation lifted live 3D Prologue Qliphoth (`1728×1117`, `HIGHEST`, `RenderingMethod=Normal`, `16× AF`) to **`56.3–60.6 fps`** (`16.5–17.7 ms`, worst frame `33.5 → 25.5 ms`, encoders `83.0 → 77.8/f`, `0` visual artifacts).
-  - **Why DX12 Uses More Memory & Gets Lower FPS — Note: Use DX11 (Recommended):** Keep the **default DX11 Metal 4 auto-route** (`88.8–103.1 fps`, `9.61–11.12 ms/f`, `2.27 GB` graphics / `6.40 GB` RAM) rather than `-dxm-api=dx12` for identical `HIGHEST` + `16× AF` visuals at **~1.6× higher FPS and ~2 GB lower RAM**:
-    1. **Higher RAM/VRAM (`+~2 GB`: `4.20 GB` Metal / `8.27 GB` App):** In DX12, RE Engine pre-allocates large fixed `ID3D12Heap` pools (`~3,026` resident allocations including a 32-slice `2048×2048` shadow atlas) and compiles `>70,000` PSOs (`43,454` shader tasks on Prologue load).
-    2. **Lower FPS (`56.3–60.6` vs `88.8–103.1 fps`):** RE Engine's 2019 DX12 path issues `~467` GPU-counted `ExecuteIndirect` calls (`~4,400` indirect draws/f) and `~622` compute dispatches/f, splits work across `~78` encoders / `~110` barriers / `~79` TBDR attachment stores per frame (G-Buffer alone `4.09 ms`), emulates displacement tessellation via Object+Mesh shaders (`1.27 ms/f`), and carries heavier bindless MSC (`libmetalirconverter`) shader/register overhead than `d3d11-d3d10`'s direct DXBC → DXMT → AIR path. Pass `-dxm-api=dx12` (auto-sets `TargetPlatform=DirectX12` in `dmc5config.ini`) only if you specifically want to test DX12.
-- **Red Dead Redemption 2 (`1174180`) — Direct3D 12 (Default) & Vulkan (`-dxm-api=vulkan`):**
-  - **Direct3D 12 Story Mode Crash & Magenta Slide Fixes (`device.cpp`, `objects.cpp`, `cmdlist.cpp`, `resources.mm`, `m4_uma_texture`):** RAGE Engine uses D3D12 UMA custom CPU-visible textures, `Resource::Map` / `WriteToSubresource` / `ReadFromSubresource`, and `CommandList::ClearState` during Story Mode streaming and loading slides; previously those stubs caused a `0xc0000005` (`memset(NULL)`) crash on Story load and magenta loading slides. Implemented full `GetCustomHeapProperties`, `D3DMTL_STORAGE_SHARED` for CPU-visible textures, direct/blit `D3DMTL_CALL_TEXTURE_{WRITE,READ}_SUBRESOURCE`, staging texture `Map`/`Unmap`, and `CommandList::ClearState` (verified by `m4_uma_texture` under `MTL_DEBUG_LAYER=1` and Wine x86-64).
-  - **Vulkan macOS 27.3 AGX Compiler Crash Fix (`src/vulkan/vk_layer.mm`):** KosmicKrisp speculatively compiles graphics pipelines with `supportIndirectCommandBuffers = Enabled` expecting `nil + NSError` to fall back to non-ICB; on macOS 27.3 `AGXG13XFamilyCompiler` calls `exit(1)` (`AGX: second-level indirections not handled in EI uniform ABI`). `VK_LAYER_TESSERA_metal4` now installs an ObjC guard (`TESSERA_VK_NO_ICB=1`, default on) that cleanly returns `nil + NSError` so KosmicKrisp takes its native non-ICB fallback with `0` crashes.
-  - **Shared & API Performance Optimizations (`pacing.mm`, `vk_layer.mm`, `post_metal4.mm`, `winemetal_unix.c`, `tools/steam-tool/run`):**
-    1. **Eliminated `pacing.mm` `pace_ema` VBlank ratchet trap (DX12):** RDR2 calls `NvAPI_D3D_SetSleepMode(Off)` (`ll_mode = 0`), which previously fed CoreAnimation's own `presentAfterMinimumDuration` hold back into `pace_ema` and locked even a `1.15 ms` menu at `40.0 fps` (`min_dur 17.85 ms`) and `28.8 ms` 3D scenes at `17.2–23.2 fps` (`48–62%` GPU). Tracking unheld work time (`pace_work_ema = dt - present_hold_s`) and skipping speculative holds when `sync_interval == 0` jumped Main Menu `40.0 → 61.1 fps` (`hold 0.00 ms`) and live 3D **`17.2–23.2 → 36.4–37.8 fps` (`+84%`, `100%` GPU busy, `gpu idle 0.2 ms/f`)**.
-    2. **Zero-copy pass-through Vulkan HUD (`vk_layer.mm`):** Removed `TESSERA_VK_HUD` from forcing virtual Metal 4 swapchain readbacks and ticked `tessera_post_hud_tick_simple()` directly on pass-through `vkQueuePresentKHR`, cutting Vulkan `present` time **`42.3–50.7 ms → 0.20–0.27 ms` (`-99.5%`)** and lifting Vulkan 3D **`15.7–16.3 → 22.7–23.0 fps` (`+43%`, `100%` GPU)**.
-    3. **Background launcher helper throttling & fast boot (`post_metal4.mm`, `winemetal_unix.c`, `vk_layer.mm`, `tools/steam-tool/run`):** Added shared `tessera_bg_helper_pace()` (`TESSERA_BG_HELPER_FPS=4`, default on; `0` disables) gated on an active Wine game process (`NSWorkspace.runningApplications` excluding Wine/Steam infra & launchers) so launcher helpers stay unthrottled during boot/auth (`98 → 69 s` Protium → `RDR2.exe`, **`-29 s / -30%`** faster, `0` `fixme:` spam via default `WINEDEBUG="fixme-all,+msgbox"` when `D3D12METAL_LOG=0`) and drop to `4 FPS` `~2.8 s` after the game launches — cutting `SocialClubHelper.exe` CPU **`22.9 → 2.7 s / 30 s` (`-88%`)**, `wineserver` calls **`261k → 15.6k` (`-94%`)**, and `wineserver` CPU **`2.59 → 0.38 s` (`-85%`)** across both DX12 and Vulkan.
-    4. **Global `d3d12mtl` DX12 Core Upgrades (`cmdlist.cpp`, `backend.mm`, `dxil_patch.cpp`, `shader.mm`, `m4_phase2_core`):** Promoted four project-wide Metal 4 DX12 optimizations (all default on): **(a)** bindless-safe cross-list **TBDR `LoadActionDontCare`/`StoreActionDontCare`** (`D3D12MTL_TBDR_DONTCARE=1`) + `BeginRenderPass`/`EndRenderPass` `DISCARD` wiring (`tbdr_dc=36–116` load skips / 5 s); **(b)** **fine-grained stage-scoped queue barriers** (`D3D12MTL_FINE_BARRIERS=1`, cutting full-pipeline `qbar_all` stalls `105.3 → 87.7–88.2/f` with `qbar_scoped=14.0–14.3/f`); **(c)** **single-pass DXIL IR optimizer** (`D3D12MTL_DXIL_OPT=1`: bit-exact pow2 `fdiv` → `fmul`, `fast`/`arcp` const `fdiv` → `fmul`, pow2 `udiv`/`urem` → `lshr`/`and` merged with MUL-03) + stage-exact MSC compatibility flags; and **(d)** **multi-dispatch direct `ExecuteIndirect`** (`max_count >= 1`) + ObjC IMP-hoisted indirect draw loops (explicitly avoiding Metal 4 ICB on MSC bindless PSOs due to the macOS 27.3 `AGXG13XFamilyCompiler` `exit(1)` bug). On live 3D Colter cabin, these four core upgrades trimmed GPU frame time a further **`-2.2 ms` (`-8.0%`: `26.6–27.7 → 24.3–25.6 ms`)**, lifted steady FPS to **`37.6–39.3 fps`** (peak **`39.6 fps`** HUD / `39.3–40.0 fps` profiled, `gpu idle 0.0–0.2 ms/f`), and cut memory **`-140 MB` Metal 4 / `-200 MB` App** with `0` MSC/DXIL errors and 100% clean visuals.
-- **007 First Light (`3768760`) — Direct3D 12 (Glacier Engine 2):**
-  - **Tested Settings (M1 Pro 16 GB, macOS 27.3, `HKCU\Software\IO Interactive\007 First Light`):** `1728×1117` Borderless Fullscreen (`Fullscreen=1`, `ExclusiveFullscreen=0`), **HDR10 PQ On** (`250 nits`), **VSync On** (`60 Hz`), **Native 100%** (`SuperSampling=1000`, `DLSSQuality=0` Off, `FSRResolution=0` Off, `DLSSFrameGen=0` Off, `FSRFrameGen=0` Off, `AntiAliasing=1`), `QualityProfile=0` (`LevelOfDetail=0`, `TextureResolution=0`, `TextureFilter=2`, `ShadowQuality=1`, `ScreenspaceShadows=1`, `AtmosphericQuality=1`, `GlobalIlluminationQuality=0`, `ReflectionQuality=0`, `SSRQuality=0`, `MirrorQuality=2`, `TerrainQuality=0`, `SimulationQuality=0`, `RTPathTracingMode=0` Off, `MotionBlur=1`).
-  - **Boot Fixes (`dxbc_validate.cpp`, `shader.mm`):** **(1)** Expanded `ISG1`/`OSG1` `D3D_REGISTER_COMPONENT_TYPE` validation from `1..3` to `1..9` so Glacier Engine 2's SM 6.6 `float16_t` (`comp_type = 6`) shaders pass validation (`28,476 → 0` `CreateGraphicsPipelineState` rejections). **(2)** Added an urgent priority queue (`urgent_jobs_`) + dedicated `QOS_CLASS_USER_INITIATED` `8 MB`-stack worker (`d3d12mtl.pso.urgent`) in `PsoPool` when `resolve_pso()` waits from a `< 4 MB`-stack Wine thread — preventing Frame #1 from starving behind `~38,000` background `PipelineCache.bin` PSOs.
-  - **Enhanced Barrier & Metal 4 Compute Encoder Optimizations (`cmdlist.cpp`, `backend.mm`):** Scoped `kVisibilityResourceAlias` in `CommandList::Barrier` strictly to aliasing/init barriers (`NO_ACCESS` / `DISCARD` / `LAYOUT_UNDEFINED`), kept Metal 4 compute encoders open across `MTL4VisibilityOptionResourceAlias` via intra-encoder barriers, and added `SET_DEPTH_BOUNDS` / `SET_VIEW_INSTANCE_MASK` (`op45`) / `DISCARD` support to `list_continues_pass()`. Lifted live **007 First Light** from **`49.9 fps`** (`20.0 ms` avg / `25.4 ms` worst, `182` encoders/f, `590` barriers/f, `23.9 ms/f` GPU, `3.6 ms/f` CPU submits) to **`56.7 fps`** (**`+13.6%` / `+6.8 fps`**, `17.6 ms` avg / `22.4 ms` worst, **`43.4`** encoders/f **`-76.2%`**, **`215`** barriers/f **`-63.5%`**, **`20.2 ms/f`** GPU **`-15.5%`**, **`3.0 ms/f`** CPU submits **`-16.7%`**, `2.88 GB` Metal 4 / `6.08 GB` App RAM, `0` GPU errors, `0` STALLs).
-  - **Recommended API: Direct3D 12 (Auto-Selected Default):** At **`1728×1117` with all Medium settings**, **DX12** delivers **`30 fps` outdoors**. In apples-to-apples live 3D Story Mode (`SRDR30015`, Colter cabin, `1280×720`, Ultra textures, VSync Off), **DX12 (`d3d12mtl` Metal 4)** reaches **`37.6–39.3 fps`** (peak **`39.6 fps`**, `24.3–25.6 ms` GPU, `98–100%` GPU, **`HDR10`**, `3.53–3.56 GB` Metal 4 / `7.92–8.04 GB` App RAM, plus clean **DLSS Quality → MetalFX `DXM-SR`** `853×480 → 1280×720` at **`37.0–37.3 fps`**, `7.98 GB` App), outperforming **Vulkan (`-dxm-api=vulkan`)** (`22.7–23.0 fps`, SDR, `10.13 GB` App) by **`+68%` FPS** and **`-2.1 GB` RAM**. `tools/steam-tool/run` auto-selects DX12, exports `WINE_YIELD_COALESCE=1`, and syncs `Settings/system.xml`'s `<API>` tag whenever switching between DX12 and `-dxm-api=vulkan` (never overriding `vulkan-1=b`).
-
-### Direct3D 11 & Direct3D 9 Notes
-
-- **Batman: Arkham Knight (`208650`):**
-  - **Built-In Benchmark (M1 Pro, `1728×1117` Fullscreen, Max Settings + Enhanced Rain & Enhanced Light Shafts On, V-Sync Off, `MaxFPS 90`):** On an idle system with warm shader cache (`0` shaders compiled / `2,353` cached, `110.2 ms` total pipeline wait, `0.00 ms` GPU waits), `d3d11-d3d10` Metal 4 achieved **`57.11 fps` avg / `35.71 fps` min / `90.43 fps` max** (`17.0 ms` median, `33.5 ms` 99% frame time, only `13` frames >50 ms over 90 s, `19.40 ms` peak GPU/frame at `93–95%` GPU busy, `7,478 MB` peak RAM / `2,182 MB` graphics, `thermal = 0`, `0` GPU errors) — up **`+32.2%` avg / `+58.4%` min** over the earlier busy-system Metal 4 run (`43.20` avg / `22.54` min) and ahead of Metal 3 (`42.59` avg / `18.69` min).
-  - **NVIDIA GameWorks Note:** The two D3D11 GameWorks effects (**Enhanced Rain** and **Enhanced Light Shafts** via `GFSDK_GodraysLib.x64.dll`) run cleanly at full speed on Metal 4; **Interactive Smoke/Fog** and **Interactive Paper Debris** require NVIDIA GPU PhysX/CUDA and remain Off on Apple Silicon.
-- **Devil May Cry 5 (`601150`):**
-  - **Auto-Routing & D3D11 Metal 4 Tuning (`tools/steam-tool/run`, `winemetal_metal4.m`, `winemetal_unix.c`):** Automatically routes `601150` to `d3d11-d3d10` Metal 4 and ensures `TargetPlatform=DirectX11` + `UseOptimizeShader=Enable` in `dmc5config.ini` while keeping every visual option at `HIGHEST` + `Anisotropic16`. Caching `gpuAddress`/`gpuResourceID`, expanding `D3D11_M4_SEEN_CAP` (`128 → 512`), adding per-encoder state shadow caches + lockless `hz_active` hazard fast paths, enabling triple buffering (`maximumDrawableCount = 3`), and syncing Wine `0027`–`0029` into `runtime-stock` cut menu CPU `-16 to -24%`, `wineserver` `-48%`, RAM `-453 MB`, `p99` `18.5 → 10.5 ms`, and pure encode `0.66 → 0.49 ms/f`.
-  - **Live 3D Gameplay (M1 Pro, `1734×1129`, Prologue — Qliphoth, Nero, `HIGHEST` + `16× AF`):** Sustained **`88.8–103.1 fps`** (`3,094` frames/30 s steady, **`0`** stutters >50 ms, **`99%` GPU busy** at `9.61–11.12 ms/f`, only **`2.24–2.49 ms/f`** pure CPU encode, `0.00 ms` GPU waits/commit, `wineserver` `4.4%` CPU, `6,395 MB` RAM / `2,273 MB` graphics, `thermal = 0`, `0` GPU errors, zero visual artifacts).
-  - **Recommended API: DX11 (default)** — delivers **~1.6× higher FPS** and **~2 GB lower RAM** than DX12 (`-dxm-api=dx12`, `56.3–60.6 fps`, `4.20 GB` Metal / `8.27 GB` App) at identical `HIGHEST` quality.
-- **Grim Dawn (`219990`):**
-  - **Auto-Launch Fix & D3D11 Metal 4 (`tools/steam-tool/run`):** Fixed sibling `*direct3d*.dll` detection (`api=dx11`), auto-appends `/x64` onto root `Grim Dawn.exe` (preventing the `x64/Grim Dawn.exe` CWD crash `0xc0000005` missing `database/`), and sets `forceSingleProcessorMode=false`, `maxResourceThreads=4`, and `tripleBuffer=true` in `options.txt` while preserving `High`/`Ultra` settings. Runs at **`118.3 fps`** (`3,549` frames/30 s, `0` stutters >50 ms steady, `4.32–4.84 ms/f` GPU, `975 MB` RAM / `0 MB` compressed).
-  - **Direct3D 9 → Metal 4 (`mtld3d.so`, `-dxm-api=dx9 /d3d9`):** With our Metal 4 `mtl4_bridge.m` optimizations (`patches/mtld3d-v0.18.0-metal4.patch`: lockless `512`-entry per-CB resource metadata table, state shadow & 16-slot sampler caches, batched `local_draws`, `hz_active` hazard fast path, `commitPending:` pruning), Grim Dawn DX9 locks at **`120.0 fps`** while pushing **`173k draws/s`** (`1,443 draws/f`) and cutting CPU load **`-11.6%`** (`118.1% → 104.4%`, `-1.0 ms` CPU/frame, `0 MB` compressed RAM, `0` GPU errors).
-- **Control Ultimate Edition (`870780`) — Direct3D 11 (`-dxm-api=dx11`):**
-  - **D3D11 → Metal 4 Optimizations (`winemetal_metal4.m`):** Adding a device-level global `MTLResidencySet` with GPU-timeline deferred eviction cut per-CB residency commits **`-97%`** (`~32/f → 1.00/f` drawable-only, `394k–638k` skips/5 s, `winemetal_metal4` commit `~192–230 → 60.5–74.9 µs/cb` / `~1.0 ms/f`), narrowing `visibility_buffer` to `MTLStageFragment` unlocked Apple TBDR Vertex/Tiling overlap across occlusion-queried passes (**`-2.60 ms/f` GPU**), and lazy `256 KB` bump + `8` warm slots + `slot->cb` reuse cut startup bump allocations `28 MB → 768 KB` (`slots_new=0`, `bump_kb=0` steady-state).
-  - **DX11 vs DX12 Choice (`1728×1117` FBC Lobby):** Live 3D gameplay jumped from `44.9 fps` (`22.08 ms/f` GPU) to **`50.7 fps`** (`1,521` frames/30 s, **`+12.9%`**, `19.48 ms/f` GPU at `99%` busy, `0.00 ms` GPU waits, `0` GPU errors). Use **`-dxm-api=dx11`** when you want the highest raw FPS (`~50+ fps` SDR); keep default **DX12** (`40.5–46.0 fps`) when you want **MetalFX Native AA / DLSS** upscaling and **HDR scRGB**.
-
-</details>
-
-### `d3d11-d3d10` Micro-Benchmark (`m4_d3d11`, 2000 draws/frame, `MTL_DEBUG_LAYER=1`)
-
-| Backend Mode | CPU Encode + Commit / Frame | Wall Time / Frame | Stage-Scoped Barriers / `MTLStageAll` |
-|---|---|---|---|
-| **Metal 4 (`TESSERA_D3D11_METAL4=1`, default)** | **`1.079 ms`** (`~4.2×` faster) | **`2.398 ms`** | `266` stage-scoped / **`0`** `MTLStageAll` (`14` Metal 4 PSOs) |
-| **Metal 3 (`TESSERA_D3D11_METAL4=0`, `-dxm-d3d11-metal3`)** | `4.577 ms` | `5.951 ms` | Metal 3 implicit tracking |
-
-<details>
-<summary><b>📸 Visual Comparisons & GPU Frame-Time Breakdown (click to expand)</b></summary>
-
-### `DXM-SR Next` (`V2 DeepReuse 1:2`) vs Raw MetalFX — *Expedition 33* (`1728×1120`)
-`+75%` sharper detail and `-15%` lower grain at `0.95–0.97 ms` GPU cost (`~1.31×` faster than `v5`).
-![MetalFX Raw vs DXM-SR Next V2 DeepReuse 1:2](docs/img/cmp_sr_next_vs_metalfx.png)
-
-### `DXM-SR Next` (`V2.2 Decoupled` + Reactive Mask) vs Raw MetalFX — *Cyberpunk 2077* (`1728×1117`, DLSS Quality)
-`-28.6%` lower flat grain, smoother 45° diagonal wire mesh/chevrons, zero ghosting, zero color shift.
-![MetalFX Raw vs DXM-SR Next V2.2 (Cyberpunk 2077)](docs/img/cmp_cp2077_v22_vs_metalfx.png)
-
-### Legacy Progression: Raw MetalFX vs `v4` vs `v5` (2× crops, *Expedition 33*)
-Held-out PSNR vs native: MetalFX `31.73 dB`, `v4` `+2.94 dB`, `v5` **`+6.06 dB`**.
-![MetalFX vs v4 vs v5, flowers](docs/img/cmp_sr_v5_flowers.jpg)
-![MetalFX vs v4 vs v5, railing](docs/img/cmp_sr_v5_rail.jpg)
-
-### Upscaling Overview (`1728×1117`) & ANR Network Scale (`-dxm-anr-scale`, 3×)
-Generated frames left to right: full size `77.6 shown / 25.9 real` · **`0.8` (default) `83.2 / 27.7`** · `2/3` `87.9 / 29.3`.
-![Upscaling comparison](docs/img/cmp_upscale.jpg)
-![ANR network size](docs/img/cmp_anr_scale.jpg)
-
-### Nanite on Apple7 (M1): Fallback Meshes vs 64-Bit Atomic Emulation
-![Nanite comparison](docs/img/cmp_nanite.jpg)
-![Expedition 33 emulated Nanite](docs/img/e33_nanite_emulated.png)
-
-### Global Illumination, Virtual Shadow Maps, UE4 GS Shadows & Linux Engine EAC
-![GI comparison](docs/img/cmp_gi.jpg)
-![Shadows comparison](docs/img/cmp_shadows.jpg)
-![Lies of P GS shadows](docs/img/lies_of_p_gs_shadows.png)
-![ELDEN RING Linux engine EAC title screen](docs/img/eldenring_linux_engine_title.jpg)
-
-### Per-Frame GPU Pass Breakdown (*Expedition 33*, M1 Pro)
-![GPU time per frame](docs/img/gpu_time.svg)
-
-</details>
-
 ---
 
-## 5. Quick Start and Build
+## 4. Quick Start and Build
 
 ### Install for Players (One Click)
 
@@ -289,7 +152,7 @@ tools/package.sh
 
 ---
 
-## 6. Controls and Launch Flags
+## 5. Controls and Launch Flags
 
 ### Live In-Game Hotkeys
 
@@ -415,7 +278,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"). Place `-dxm-…` fla
 
 ---
 
-## 7. Repository Layout and Tests
+## 6. Repository Layout and Tests
 
 ```text
 tessera-macos/
@@ -467,7 +330,7 @@ tessera-macos/
 
 ---
 
-## 8. Credits and License
+## 7. Credits and License
 
 Tessera-macos stands on the shoulders of extraordinary open-source and platform engineering across the Wine, Proton, macOS graphics, controller, and upscaling communities. Deepest gratitude to the authors and maintainers of:
 
