@@ -1031,7 +1031,7 @@ bool dxil_uses_i64_atomics(const void *code, size_t size) {
     if ((size_t)off + 16 <= size && memcmp(b + off, "SFI0", 4) == 0) {
       uint64_t f = 0;
       memcpy(&f, b + off + 8, 8);
-      return (f & (0x0800ull | 0x8000ull | (1ull << 22) | (1ull << 23) | (1ull << 24) | (1ull << 25) | (1ull << 27) | (1ull << 28))) != 0;
+      return (f & (0x8000ull | (1ull << 22) | (1ull << 23) | (1ull << 28))) != 0;
     }
   }
   return false;

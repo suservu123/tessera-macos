@@ -3972,9 +3972,10 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
   std::vector<VtxNormSpec> vtx_norm_specs;
   std::vector<uint8_t> vtx_norm_vs_dxil, vtx_norm_vs_buf;
   bool vtx_norm_applied = false;
-  if (conf_sc && !collapsed_gs && !use_gs_emu && a->num_elements && a->elements && use_vs && use_vs_size) {
+  if (!collapsed_gs && !use_gs_emu && a->num_elements && a->elements && use_vs && use_vs_size) {
     auto *els = reinterpret_cast<const d3dmtl_input_element *>((uintptr_t)a->elements);
     for (uint32_t k = 0; k < a->num_elements; k++) {
+      if (!conf_sc && els[k].dxgi_format != 25u && els[k].dxgi_format != 88u) continue;
       uint8_t nk = 0, nc = 0;
       bool bgra = false;
       (void)vtx_norm_unorm_mtl_format(els[k].vertex_format, els[k].dxgi_format, &nk, &nc, &bgra);
@@ -4982,10 +4983,12 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       vb_used_mask |= (1u << (uint32_t)d3d_to_phys[e->slot]);
       uint32_t eff_vfmt = e->vertex_format;
       if (vtx_norm_applied) {
-        uint8_t nk = 0, nc = 0;
-        bool bgra = false;
-        uint32_t uf = vtx_norm_unorm_mtl_format(eff_vfmt, e->dxgi_format, &nk, &nc, &bgra);
-        if (nk) eff_vfmt = uf;
+        if (conf_sc || e->dxgi_format == 25u || e->dxgi_format == 88u) {
+          uint8_t nk = 0, nc = 0;
+          bool bgra = false;
+          uint32_t uf = vtx_norm_unorm_mtl_format(eff_vfmt, e->dxgi_format, &nk, &nc, &bgra);
+          if (nk) eff_vfmt = uf;
+        }
       }
       vd.attributes[attr].format = (MTLVertexFormat)eff_vfmt;
       vd.attributes[attr].offset = e->offset;
@@ -5468,8 +5471,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   RootSignature::SidecarRootSig *cs_sc_info = nullptr;
   std::vector<uint8_t> sc_cs_dxil, sc_cs_buf, sc_cs_buf2, sc_cs_fb, a64_cs_buf, cl_cs_buf;
   bool cs_has_coherent_loop = false;
-  const bool cs_used_a64_emu = use_cs && use_cs_size && emulate_atomic64(d) && d->apple_family < 9 &&
-                               dxil_uses_i64_atomics(use_cs, use_cs_size);
+  bool cs_cl_needs_sidecar = false;
   if (use_cs && use_cs_size && rs && conformance_sidecar_enabled()) {
     const bool want_dsc = dxil_needs_desc_sidecar(use_cs, use_cs_size);
     const bool want_smp = dxil_needs_sampler_sidecar(use_cs, use_cs_size);
@@ -5538,7 +5540,10 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
           bool cl_loop = false, cl_sc = false, cl_mod = false;
           std::string cl_err;
           if (dxil_patch_coherent_loop(sp, sn, &cl_cs_buf, &cl_loop, &cl_sc, &cl_mod, cl_err)) {
-            if (cl_loop) cs_has_coherent_loop = true;
+            if (cl_loop) {
+              cs_has_coherent_loop = true;
+              cs_cl_needs_sidecar = cl_sc;
+            }
             if (cl_mod) {
               sp = cl_cs_buf.data();
               sn = cl_cs_buf.size();
@@ -5588,7 +5593,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   auto *P = new Pipeline;
   P->compute = pso;
   P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
-  P->cs_coherent_loop = cs_has_coherent_loop || cs_used_a64_emu;
+  P->cs_coherent_loop = cs_has_coherent_loop && (!cs_cl_needs_sidecar || cs_sc_info != nullptr);
   if (cs_sc_info) {
     P->uses_sidecar = true;
     P->sc_layout = cs_sc_info->layout;

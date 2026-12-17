@@ -160,7 +160,10 @@ bool atomic64_copy_buf_to_shadow(Device *d, id<MTL4ComputeCommandEncoder> enc, i
   p->height = height;
   p->depth = depth;
   p->pad = 0;
-  [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch | MTLStageFragment
+  [enc barrierAfterQueueStages:MTLStageFragment
+                  beforeStages:MTLStageDispatch
+             visibilityOptions:MTL4VisibilityOptionDevice];
+  [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
              beforeEncoderStages:MTLStageDispatch
                visibilityOptions:MTL4VisibilityOptionDevice];
   [enc setComputePipelineState:pso];
@@ -210,7 +213,10 @@ bool atomic64_copy_shadow_to_buf(Device *d, id<MTL4ComputeCommandEncoder> enc, i
   p->height = height;
   p->depth = depth;
   p->pad = 0;
-  [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch | MTLStageFragment
+  [enc barrierAfterQueueStages:MTLStageFragment
+                  beforeStages:MTLStageDispatch
+             visibilityOptions:MTL4VisibilityOptionDevice];
+  [enc barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
              beforeEncoderStages:MTLStageDispatch
                visibilityOptions:MTL4VisibilityOptionDevice];
   [enc setComputePipelineState:pso];
