@@ -472,6 +472,58 @@ case $verb in
                 control_bypassed=$(basename "$ctrl_target")
             fi
         fi
+        # Batman: Arkham City GOTY (AppID 200260): BmLauncher.exe is a .NET 3.5 WinForms app that
+        # fails without wine-mono, and BatmanAC.exe spawns BmLauncher.exe if UserEngine.ini lacks
+        # [Engine.Engine] Language=. Bypass straight to BatmanAC.exe (DX11 by default unless DX9
+        # is forced) and seed UserEngine.ini on first launch.
+        if [ "$appid" = 200260 ] || [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "bmlauncher.exe" ] || \
+           [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "batmanac.exe" ]; then
+            if [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "bmlauncher.exe" ] && [ -f "$gdir/BatmanAC.exe" ]; then
+                shift
+                set -- "$gdir/BatmanAC.exe" "$@"
+            fi
+            if [ "$mode" != dx9 ] && [ "$mode" != dx8 ]; then
+                has_d3d_arg=0
+                for _a in "$@"; do
+                    case "$(printf '%s' "$_a" | tr '[:upper:]' '[:lower:]')" in
+                        -d3d9|-d3d10|-d3d11) has_d3d_arg=1 ;;
+                    esac
+                done
+                [ "$has_d3d_arg" = 0 ] && extra+=("-d3d11")
+            fi
+            bac_ini="$data/pfx/drive_c/users/steamuser/Documents/WB Games/Batman Arkham City GOTY/BmGame/Config/UserEngine.ini"
+            if [ ! -f "$bac_ini" ] || ! grep -qi '^Language=' "$bac_ini" 2>/dev/null; then
+                mkdir -p "$(dirname "$bac_ini")" 2>/dev/null || true
+                bac_d3d11=True
+                [ "$mode" = dx9 ] && bac_d3d11=False
+                cat > "$bac_ini" <<BACEOF
+[Configuration]
+BasedOn=..\BmGame\Config\DefaultEngine.ini
+
+[Engine.Engine]
+Language=int
+PhysXLevel=0
+
+[SystemSettings]
+Fullscreen=True
+UseVsync=False
+AllowD3D10=False
+AllowD3D11=${bac_d3d11}
+EffectsLevel=3
+MultisampleMode=FXAA-HI
+DynamicLights=True
+LensFlares=True
+bAllowLightShafts=True
+DynamicShadows=True
+MotionBlur=True
+Distortion=True
+Reflections=True
+AmbientOcclusion=True
+DetailMode=2
+MaxShadowResolution=512
+BACEOF
+            fi
+        fi
         # Red Dead Redemption 2 (AppID 1174180): sync Settings/system.xml <API> tag with the active
         # mode (without touching user quality/resolution/DLSS presets), enable Wine yield coalescing
         # for RDR2's high NtYieldExecution rate, and remove our DX12 NGX/NVAPI shims in Vulkan mode.

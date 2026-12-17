@@ -112,7 +112,10 @@ typedef struct {
   id<MTLResidencySet> residency;
   os_unfair_lock lock;
   D3D11M4QueueGuard *queue_guards[64];
+  id<MTL4CommandQueue> active_queues[64];
   unsigned nqueues;
+  id<MTLResidencySet> layer_res[16];
+  unsigned layer_res_n;
   D3D11M4ResBatch res_batch;
   D3D11M4IdleResidency *idle_hb;
   _Atomic uint32_t res_needs_work;
@@ -145,6 +148,8 @@ typedef struct {
   free(pending_evicts);
   for (unsigned i = 0; i < nqueues; i++)
     d3d11_m4_queue_guard_release(queue_guards[i]);
+  for (unsigned i = 0; i < layer_res_n; i++)
+    [layer_res[i] release];
   for (size_t i = 0; i < deferred_releases_n; i++)
     [deferred_releases[i] release];
   free(deferred_releases);
@@ -695,9 +700,9 @@ d3d11_m4_register(id<MTLDevice> device, id allocation) {
   uint8_t global_res_mode = can_global_res ? 2u : 0u;
   os_unfair_lock_lock(&g_lock);
   D3D11M4RegEntry *existing = reg_find_locked(allocation);
-  BOOL already = existing != NULL;
+  BOOL already = (existing != NULL && existing->in_global_res != 4u);
   if (!already) {
-    D3D11M4RegEntry *e = reg_insert_locked(allocation);
+    D3D11M4RegEntry *e = existing ? existing : reg_insert_locked(allocation);
     if (e) {
       e->state = s;
       e->parent = nil;
@@ -784,6 +789,74 @@ d3d11_m4_register_child(id parent, id child) {
         ce->is_texture = is_tex;
       }
     }
+  }
+  os_unfair_lock_unlock(&g_lock);
+}
+
+void
+d3d11_m4_note_layer_drawable(id layer_obj, id drawable_obj) {
+  if (!layer_obj || !drawable_obj)
+    return;
+  if (![layer_obj isKindOfClass:[CAMetalLayer class]] ||
+      ![drawable_obj conformsToProtocol:@protocol(CAMetalDrawable)])
+    return;
+  CAMetalLayer *layer = (CAMetalLayer *)layer_obj;
+  id<MTLDevice> device = layer.device;
+  if (!device || !d3d11_m4_enabled(device))
+    return;
+  id<MTLResidencySet> lrs = layer.residencySet;
+  if (!lrs)
+    return;
+  D3D11M4State *s = d3d11_m4_state(device);
+  if (!s)
+    return;
+  id<MTL4CommandQueue> qs[64];
+  unsigned nq = 0;
+  os_unfair_lock_lock(&s->lock);
+  BOOL seen = NO;
+  for (unsigned i = 0; i < s->layer_res_n; i++) {
+    if (s->layer_res[i] == lrs) {
+      seen = YES;
+      break;
+    }
+  }
+  if (!seen && s->layer_res_n < 16) {
+    s->layer_res[s->layer_res_n++] = [lrs retain];
+    for (unsigned i = 0; i < s->nqueues && nq < 64; i++) {
+      if (s->active_queues[i])
+        qs[nq++] = [s->active_queues[i] retain];
+    }
+  }
+  os_unfair_lock_unlock(&s->lock);
+  for (unsigned i = 0; i < nq; i++) {
+    [qs[i] addResidencySet:lrs];
+    [qs[i] release];
+  }
+  id<MTLTexture> tex = [(id<CAMetalDrawable>)drawable_obj texture];
+  if (!tex)
+    return;
+  uint64_t trid = res_id_to_u64([tex gpuResourceID]);
+  os_unfair_lock_lock(&g_lock);
+  D3D11M4RegEntry *e = reg_find_locked(tex);
+  if (!e) {
+    e = reg_insert_locked(tex);
+    if (e) {
+      e->state = s;
+      e->parent = nil;
+      e->hazard_root = (const void *)tex;
+      e->gpu_addr = 0;
+      e->buf_len = 0;
+      e->tex_res_id = trid;
+      e->alloc_bytes = 0;
+      e->refs = 1;
+      e->client_res_refs = 0;
+      e->is_buffer = 0;
+      e->is_texture = 1;
+      e->in_global_res = 4u;
+      e->use_count = 0;
+    }
+  } else if (e->in_global_res == 4u) {
+    e->tex_res_id = trid;
   }
   os_unfair_lock_unlock(&g_lock);
 }
@@ -1014,7 +1087,7 @@ d3d11_m4_lookup_meta(id obj, BOOL need_res_retain, D3D11M4ResMeta *out) {
     out->is_buffer = e->is_buffer;
     out->is_texture = e->is_texture;
     D3D11M4RegEntry *re = e->parent ? reg_find_locked(e->parent) : e;
-    out->client_resident = (re && (re->in_global_res == 3u || re->client_res_refs > 0)) ? 1 : 0;
+    out->client_resident = (re && (re->in_global_res == 3u || re->in_global_res == 4u || re->client_res_refs > 0)) ? 1 : 0;
     if (need_res_retain && re && re->in_global_res == 1u && re->state) {
       if (re->use_count < 255u)
         re->use_count++;
@@ -1248,7 +1321,10 @@ struct d3d11_m4_track {
   for (unsigned i = 0; i < state->nqueues; i++)
     if (state->queue_guards[i] == guard) {
       d3d11_m4_queue_guard_release(state->queue_guards[i]);
-      state->queue_guards[i] = state->queue_guards[--state->nqueues];
+      unsigned last = --state->nqueues;
+      state->queue_guards[i] = state->queue_guards[last];
+      state->active_queues[i] = state->active_queues[last];
+      state->active_queues[last] = nil;
       break;
     }
   if (state->residency) {
@@ -2129,32 +2205,50 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
   }
   const double t_commit0 = prof_on ? CACurrentMediaTime() : 0.0;
 
-  d3d11_m4_commit_global_residency(queue->state, NO);
-  if (slot->res_pending_n > 0 && queue->state && queue->state->residency) {
-    id *pruned = NULL;
-    size_t pruned_n = 0;
-    os_unfair_lock_lock(&g_lock);
-    size_t keep = 0;
-    for (size_t i = 0; i < slot->res_pending_n; i++) {
-      id<MTLAllocation> a = slot->res_pending[i];
-      D3D11M4RegEntry *e = reg_find_locked(a);
-      D3D11M4RegEntry *re = (e && e->parent) ? reg_find_locked(e->parent) : e;
-      if (re && (re->in_global_res == 3u || re->client_res_refs > 0)) {
-        if (!pruned)
-          pruned = malloc(slot->res_pending_n * sizeof(id));
-        if (pruned)
-          pruned[pruned_n++] = a;
-        else
-          slot->res_pending[keep++] = a;
-      } else {
-        slot->res_pending[keep++] = a;
+  if (final && presents_n > 0) {
+    for (size_t i = 0; i < presents_n; i++) {
+      id<MTLDrawable> dr = presents_buf[i].drawable;
+      if ([dr conformsToProtocol:@protocol(CAMetalDrawable)]) {
+        id<CAMetalDrawable> cd = (id<CAMetalDrawable>)dr;
+        d3d11_m4_note_layer_drawable(cd.layer, cd);
       }
     }
-    slot->res_pending_n = keep;
-    os_unfair_lock_unlock(&g_lock);
-    for (size_t i = 0; i < pruned_n; i++)
-      [pruned[i] release];
-    free(pruned);
+  }
+  d3d11_m4_commit_global_residency(queue->state, NO);
+  if (slot->res_pending_n > 0 && queue->state && queue->state->residency) {
+    for (int pass = 0; pass < 2 && slot->res_pending_n > 0; pass++) {
+      id *pruned = NULL;
+      size_t pruned_n = 0;
+      BOOL need_global_flush = NO;
+      os_unfair_lock_lock(&g_lock);
+      size_t keep = 0;
+      for (size_t i = 0; i < slot->res_pending_n; i++) {
+        id<MTLAllocation> a = slot->res_pending[i];
+        D3D11M4RegEntry *e = reg_find_locked(a);
+        D3D11M4RegEntry *re = (e && e->parent) ? reg_find_locked(e->parent) : e;
+        if (re && (re->in_global_res == 3u || re->in_global_res == 4u || re->client_res_refs > 0)) {
+          if (!pruned)
+            pruned = malloc(slot->res_pending_n * sizeof(id));
+          if (pruned)
+            pruned[pruned_n++] = a;
+          else
+            slot->res_pending[keep++] = a;
+        } else {
+          if (pass == 0 && re && re->in_global_res == 2u)
+            need_global_flush = YES;
+          slot->res_pending[keep++] = a;
+        }
+      }
+      slot->res_pending_n = keep;
+      os_unfair_lock_unlock(&g_lock);
+      for (size_t i = 0; i < pruned_n; i++)
+        [pruned[i] release];
+      free(pruned);
+      if (need_global_flush)
+        d3d11_m4_commit_global_residency(queue->state, YES);
+      else
+        break;
+    }
   }
   if (slot->res_pending_n > 0) {
     if (!slot->cb_residency) {
@@ -2400,10 +2494,21 @@ d3d11_m4_new_queue(id<MTLDevice> device) {
   q->lock = OS_UNFAIR_LOCK_INIT;
   q->hazard_lock = OS_UNFAIR_LOCK_INIT;
   q->pool = [[NSMutableArray alloc] init];
+  id<MTLResidencySet> lrs_copy[16];
+  unsigned lrs_n = 0;
   os_unfair_lock_lock(&state->lock);
-  if (state->nqueues < 64)
-    state->queue_guards[state->nqueues++] = d3d11_m4_queue_guard_retain(q->guard);
+  if (state->nqueues < 64) {
+    state->queue_guards[state->nqueues] = d3d11_m4_queue_guard_retain(q->guard);
+    state->active_queues[state->nqueues] = q->queue;
+    state->nqueues++;
+  }
+  for (unsigned i = 0; i < state->layer_res_n && lrs_n < 16; i++)
+    lrs_copy[lrs_n++] = [state->layer_res[i] retain];
   os_unfair_lock_unlock(&state->lock);
+  for (unsigned i = 0; i < lrs_n; i++) {
+    [q->queue addResidencySet:lrs_copy[i]];
+    [lrs_copy[i] release];
+  }
   return q;
 }
 

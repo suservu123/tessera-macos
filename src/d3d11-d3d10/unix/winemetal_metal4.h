@@ -27,6 +27,8 @@ void d3d11_m4_register(id<MTLDevice> device, id allocation);
 
 void d3d11_m4_register_child(id parent, id child);
 
+void d3d11_m4_note_layer_drawable(id layer, id drawable);
+
 void d3d11_m4_on_retain(id obj);
 
 void d3d11_m4_before_release(id obj);

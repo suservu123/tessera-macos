@@ -1741,8 +1741,12 @@ _MetalDrawable_texture(void *obj) {
 static NTSTATUS
 _MetalLayer_nextDrawable(void *obj) {
   struct unixcall_generic_obj_obj_ret *params = obj;
-  tessera_bg_helper_pace((void *)params->handle);
-  params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+  CAMetalLayer *layer = (CAMetalLayer *)params->handle;
+  tessera_bg_helper_pace((void *)layer);
+  id<CAMetalDrawable> drawable = [layer nextDrawable];
+  if (drawable)
+    d3d11_m4_note_layer_drawable(layer, drawable);
+  params->ret = (obj_handle_t)drawable;
   return STATUS_SUCCESS;
 }
 
