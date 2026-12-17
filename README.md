@@ -78,13 +78,13 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 
 | Game | Settings & FPS | Status |
 |---|---|---|
-| **Clair Obscur: Expedition 33** (`D3D12`) | `1728×1117` — Native AA **`16.8 fps`** · DLSS/DXM-SR **`32–38 fps`** · FG **`57 (2x)` / `77–99 (3x)`** | **Playable** *(with DLSS)* |
+| **Clair Obscur: Expedition 33** (`D3D12`) | `1728×1117` Low — Native AA **`16.8 fps`** · DLSS/DXM-SR **`32–38 fps`** · FG **`57 (2x)` / `77–99 (3x)`** | **Playable** *(with DLSS)* |
 | **007 First Light** (`D3D12`) | `1728×1117` Borderless, Native 100%, HDR10, VSync 60, Low–Med (`QualityProfile=0`, RT Off) — **`56.7 fps`** | **Playable** |
-| **Lies of P** (`D3D12`) | `1728×1080` Native High — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
+| **Lies of P** (`D3D12`) | `1728×1080` Native Best — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
 | **Cyberpunk 2077** (`D3D12`) | `1728×1117` DLSS Quality — **`30–40 fps`** · FG **`56+ (2x)` / `75+ (3x)`** | **Playable** |
-| **ELDEN RING** (`D3D12`) | `1728×1117` Native — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
+| **ELDEN RING** (`D3D12`) | `1728×1117` Native Best — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
 | **Stellar Blade** (`D3D12`) | `1728×1117` Native AA — **`23.6 fps`** (30+ fps with DLSS Quality/Balanced) | **Playable** *(with DLSS)* |
-| **Black Myth: Wukong** (`D3D12`) | `1728×1117` Native Low — **`18.3 fps`** (30+ fps with DLSS/SR + FG) | **Playable** *(with DLSS)* |
+| **Black Myth: Wukong** (`D3D12`) | `1728×1117` Low — Native **`18.3 fps`** (30+ fps with DLSS/SR + FG) | **Playable** *(with DLSS)* |
 | **The Witcher 3 Next-Gen** (`D3D12`) | `1728×1117` Ultra+ Native DLAA — **`16.8 fps`** HairWorks Off (`8.6 fps` HairWorks On; 30+ fps at Med/High + DLSS) | **Playable** *(HairWorks Off + DLSS)* |
 | **Red Dead Redemption 2** (`D3D12` / `Vulkan`) | `1728×1117` Med DX12 **`30 fps`** · `1280×720` Ultra Tex HDR10 DX12 **`39.3 fps`** (`23 fps` Vulkan) | **Playable** |
 | **Control Ultimate Edition** (`D3D12` / `D3D11`) | `1728×1117` — DX12 Native AA HDR **`40.5–46.0 fps`** · DX11 SDR **`50.7 fps`** | **Playable** |
