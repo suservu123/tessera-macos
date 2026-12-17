@@ -15,7 +15,7 @@ manifest="$S/steamapps/appmanifest_$appid.acf"
 dir="$S/steamapps/common/$(sed -n 's/.*"installdir"[[:space:]]*"\(.*\)"/\1/p' "$manifest")"
 # The game's own executable: the largest .exe under Binaries/Win64, else under the install folder
 exe=$(find "$dir" -path "*Binaries/Win64/*.exe" -size +10M 2>/dev/null | head -1)
-[ -n "$exe" ] || exe=$(find "$dir" -maxdepth 2 -name "*.exe" -print0 | xargs -0 ls -S | head -1)
+[ -n "$exe" ] || exe=$(find "$dir" -maxdepth 2 -name "*.exe" ! -iname "*CrashHandler*" ! -iname "unins*" -print0 | xargs -0 ls -S | head -1)
 mkdir -p "$R/compatdata/$appid" "$R/logs"
 echo "app $appid: $exe"
 export WINE_INSTALL=${RUNTIME:-$R/runtime-d3d12mtl} PROTIUM_PYTHON=python3 STEAM_COMPAT_DATA_PATH=$R/compatdata/$appid

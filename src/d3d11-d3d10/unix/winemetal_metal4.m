@@ -2262,39 +2262,30 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
   if (final || slot->res_pending_n > 0)
     d3d11_m4_commit_global_residency(queue->state, NO);
   if (slot->res_pending_n > 0 && queue->state && queue->state->residency) {
-    for (int pass = 0; pass < 2 && slot->res_pending_n > 0; pass++) {
-      id *pruned = NULL;
-      size_t pruned_n = 0;
-      BOOL need_global_flush = NO;
-      os_unfair_lock_lock(&g_lock);
-      size_t keep = 0;
-      for (size_t i = 0; i < slot->res_pending_n; i++) {
-        id<MTLAllocation> a = slot->res_pending[i];
-        D3D11M4RegEntry *e = reg_find_locked(a);
-        D3D11M4RegEntry *re = (e && e->parent) ? reg_find_locked(e->parent) : e;
-        if (re && (re->in_global_res == 3u || re->in_global_res == 4u || re->client_res_refs > 0)) {
-          if (!pruned)
-            pruned = malloc(slot->res_pending_n * sizeof(id));
-          if (pruned)
-            pruned[pruned_n++] = a;
-          else
-            slot->res_pending[keep++] = a;
-        } else {
-          if (pass == 0 && re && re->in_global_res == 2u)
-            need_global_flush = YES;
+    id *pruned = NULL;
+    size_t pruned_n = 0;
+    os_unfair_lock_lock(&g_lock);
+    size_t keep = 0;
+    for (size_t i = 0; i < slot->res_pending_n; i++) {
+      id<MTLAllocation> a = slot->res_pending[i];
+      D3D11M4RegEntry *e = reg_find_locked(a);
+      D3D11M4RegEntry *re = (e && e->parent) ? reg_find_locked(e->parent) : e;
+      if (re && (re->in_global_res == 3u || re->in_global_res == 4u || re->client_res_refs > 0)) {
+        if (!pruned)
+          pruned = malloc(slot->res_pending_n * sizeof(id));
+        if (pruned)
+          pruned[pruned_n++] = a;
+        else
           slot->res_pending[keep++] = a;
-        }
+      } else {
+        slot->res_pending[keep++] = a;
       }
-      slot->res_pending_n = keep;
-      os_unfair_lock_unlock(&g_lock);
-      for (size_t i = 0; i < pruned_n; i++)
-        [pruned[i] release];
-      free(pruned);
-      if (need_global_flush)
-        d3d11_m4_commit_global_residency(queue->state, YES);
-      else
-        break;
     }
+    slot->res_pending_n = keep;
+    os_unfair_lock_unlock(&g_lock);
+    for (size_t i = 0; i < pruned_n; i++)
+      [pruned[i] release];
+    free(pruned);
   }
   if (slot->res_pending_n > 0) {
     if (!slot->cb_residency) {

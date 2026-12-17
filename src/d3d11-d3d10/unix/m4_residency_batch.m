@@ -93,7 +93,7 @@ d3d11_m4_res_batch_should_commit(const D3D11M4ResBatch *b, double now, bool forc
     return true;
   if (force && (b->pending_adds_n > 0 || b->pending_removes_n > 0))
     return true;
-  if (b->pending_adds_n >= 32 || b->pending_add_bytes >= (8ull << 20))
+  if (b->pending_adds_n >= 64 || b->pending_add_bytes >= (64ull << 20))
     return true;
   if (b->pending_adds_n > 0) {
     double dt = now > b->last_refill_t ? (now - b->last_refill_t) : 0.0;

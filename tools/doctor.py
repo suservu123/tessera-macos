@@ -78,6 +78,8 @@ def main() -> int:
         ("NVAPI64", rt_dx12 / "lib/wine/nvapi/nvapi64.dll"),
         ("D3D11 Metal 4 winemetal", rt_stock / "lib/wine/aarch64-unix/winemetal.so"),
         ("Vulkan Metal 4 layer", rt_stock / "lib/external/libtessera_vk.dylib"),
+        ("GStreamer VideoToolbox (dx12)", rt_dx12 / "lib/external/gstreamer-1.0/libgstapplemedia.dylib"),
+        ("GStreamer VideoToolbox (dx11)", rt_stock / "lib/external/gstreamer-1.0/libgstapplemedia.dylib"),
     ]
     missing = [label for label, p in required if not p.exists()]
     if not missing:
