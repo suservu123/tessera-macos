@@ -23,6 +23,7 @@
 #include "m4_residency_batch.h"
 #include "m4_timestamp.h"
 #include "m4_diag.h"
+#include "m4_rgb32_unpack.h"
 #include "tessera_post.h"
 #include "../../common/metal4_safety.h"
 
@@ -2831,7 +2832,8 @@ d3d11_m4_cb_render_encoder(id obj, const struct WMTRenderPassInfo *info) {
   e->enc = [[cb->cb renderCommandEncoderWithDescriptor:rpd] retain];
   [rpd release];
   if (cb->pending_resolve_fence) {
-    [e->enc waitForFence:cb->pending_resolve_fence beforeEncoderStages:MTLStageVertex | MTLStageFragment];
+    [e->enc waitForFence:cb->pending_resolve_fence
+       beforeEncoderStages:MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh];
     [cb->pending_resolve_fence release];
     cb->pending_resolve_fence = nil;
   }
@@ -3603,12 +3605,68 @@ d3d11_m4_blit_encode(id obj, const struct wmtcmd_base *next) {
     case WMTBlitCommandCopyFromBufferToTexture: {
       const struct wmtcmd_blit_copy_from_buffer_to_texture *b = (const void *)next;
       blit_hazard(e, (id)b->src, (id)b->dst);
+      id<MTLTexture> dst_tex = (id<MTLTexture>)b->dst;
+      if (__builtin_expect(m4_rgb32_is_packed(dst_tex.pixelFormat, b->size.width, b->bytes_per_row), 0)) {
+        id<MTLDevice> dev = e->cb->queue->device;
+        id<MTLComputePipelineState> pso = nil;
+        if (m4_rgb32_get_psos(dev, &pso, NULL)) {
+          uint32_t w = b->size.width;
+          uint32_t h = b->size.height ? b->size.height : 1u;
+          uint32_t d = b->size.depth ? b->size.depth : 1u;
+          uint64_t out_bpr = (uint64_t)w * 16u;
+          uint64_t out_bpi = out_bpr * h;
+          id<MTLBuffer> tmp = [dev newBufferWithLength:(NSUInteger)(out_bpi * d)
+                                               options:MTLResourceStorageModePrivate];
+          id<MTL4ArgumentTable> tbl = m4_rgb32_new_arg_table(dev);
+          if (tmp && tbl) {
+            [e->cb->slot->extra addObject:tmp];
+            [e->cb->slot->extra addObject:tbl];
+            cb_use_res(e->cb, tmp);
+            M4Rgb32Params pp = {
+                w, h, d,
+                (uint32_t)b->bytes_per_row,
+                (uint32_t)(b->bytes_per_image ? b->bytes_per_image : b->bytes_per_row * h),
+                (uint32_t)out_bpr,
+                (uint32_t)out_bpi,
+                (dst_tex.pixelFormat == MTLPixelFormatRGBA32Float) ? 0x3f800000u : 1u
+            };
+            MTLGPUAddress paddr = [e->cb bumpAllocate:&pp length:sizeof(pp)];
+            [tbl setAddress:addr_of(b->src, b->src_offset) atIndex:0];
+            [tbl setAddress:[tmp gpuAddress] atIndex:1];
+            [tbl setAddress:paddr atIndex:2];
+            [encoder barrierAfterEncoderStages:MTLStageBlit | MTLStageDispatch
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder setComputePipelineState:pso];
+            [encoder setArgumentTable:tbl];
+            [encoder dispatchThreadgroups:MTLSizeMake((w + 63u) / 64u, h, d)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageBlit
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder copyFromBuffer:tmp
+                       sourceOffset:0
+                  sourceBytesPerRow:(NSUInteger)out_bpr
+                sourceBytesPerImage:(NSUInteger)out_bpi
+                         sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
+                          toTexture:dst_tex
+                   destinationSlice:b->slice
+                   destinationLevel:b->level
+                  destinationOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)];
+            [tmp release];
+            [tbl release];
+            break;
+          }
+          [tmp release];
+          [tbl release];
+        }
+      }
       [encoder copyFromBuffer:(id<MTLBuffer>)b->src
                  sourceOffset:b->src_offset
             sourceBytesPerRow:b->bytes_per_row
           sourceBytesPerImage:b->bytes_per_image
                    sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
-                    toTexture:(id<MTLTexture>)b->dst
+                    toTexture:dst_tex
              destinationSlice:b->slice
              destinationLevel:b->level
             destinationOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)];
@@ -3632,7 +3690,63 @@ d3d11_m4_blit_encode(id obj, const struct wmtcmd_base *next) {
     case WMTBlitCommandCopyFromTextureToBuffer: {
       const struct wmtcmd_blit_copy_from_texture_to_buffer *b = (const void *)next;
       blit_hazard(e, (id)b->src, (id)b->dst);
-      [encoder copyFromTexture:(id<MTLTexture>)b->src
+      id<MTLTexture> src_tex = (id<MTLTexture>)b->src;
+      if (__builtin_expect(m4_rgb32_is_packed(src_tex.pixelFormat, b->size.width, b->bytes_per_row), 0)) {
+        id<MTLDevice> dev = e->cb->queue->device;
+        id<MTLComputePipelineState> pso = nil;
+        if (m4_rgb32_get_psos(dev, NULL, &pso)) {
+          uint32_t w = b->size.width;
+          uint32_t h = b->size.height ? b->size.height : 1u;
+          uint32_t d = b->size.depth ? b->size.depth : 1u;
+          uint64_t in_bpr = (uint64_t)w * 16u;
+          uint64_t in_bpi = in_bpr * h;
+          id<MTLBuffer> tmp = [dev newBufferWithLength:(NSUInteger)(in_bpi * d)
+                                               options:MTLResourceStorageModePrivate];
+          id<MTL4ArgumentTable> tbl = m4_rgb32_new_arg_table(dev);
+          if (tmp && tbl) {
+            [e->cb->slot->extra addObject:tmp];
+            [e->cb->slot->extra addObject:tbl];
+            cb_use_res(e->cb, tmp);
+            [encoder copyFromTexture:src_tex
+                         sourceSlice:b->slice
+                         sourceLevel:b->level
+                        sourceOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)
+                          sourceSize:MTLSizeMake(b->size.width, b->size.height, b->size.depth)
+                            toBuffer:tmp
+                   destinationOffset:0
+              destinationBytesPerRow:(NSUInteger)in_bpr
+            destinationBytesPerImage:(NSUInteger)in_bpi];
+            M4Rgb32Params pp = {
+                w, h, d,
+                (uint32_t)in_bpr,
+                (uint32_t)in_bpi,
+                (uint32_t)b->bytes_per_row,
+                (uint32_t)(b->bytes_per_image ? b->bytes_per_image : b->bytes_per_row * h),
+                0u
+            };
+            MTLGPUAddress paddr = [e->cb bumpAllocate:&pp length:sizeof(pp)];
+            [tbl setAddress:[tmp gpuAddress] atIndex:0];
+            [tbl setAddress:addr_of(b->dst, b->offset) atIndex:1];
+            [tbl setAddress:paddr atIndex:2];
+            [encoder barrierAfterEncoderStages:MTLStageBlit
+                           beforeEncoderStages:MTLStageDispatch
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [encoder setComputePipelineState:pso];
+            [encoder setArgumentTable:tbl];
+            [encoder dispatchThreadgroups:MTLSizeMake((w + 63u) / 64u, h, d)
+                    threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [encoder barrierAfterEncoderStages:MTLStageDispatch
+                           beforeEncoderStages:MTLStageBlit
+                             visibilityOptions:MTL4VisibilityOptionDevice];
+            [tmp release];
+            [tbl release];
+            break;
+          }
+          [tmp release];
+          [tbl release];
+        }
+      }
+      [encoder copyFromTexture:src_tex
                    sourceSlice:b->slice
                    sourceLevel:b->level
                   sourceOrigin:MTLOriginMake(b->origin.x, b->origin.y, b->origin.z)

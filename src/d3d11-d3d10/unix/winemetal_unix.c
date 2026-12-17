@@ -14,6 +14,7 @@
 #include "../winemetal_thunks.h"
 #include "../airconv_thunks.h"
 #include "winemetal_metal4.h"
+#include "m4_rgb32_unpack.h"
 #include "m4_diag.h"
 #include "m4_event_listener.h"
 #include "tessera_post.h"
@@ -828,12 +829,20 @@ _MTLBlitCommandEncoder_encodeCommands(void *obj) {
     }
     case WMTBlitCommandCopyFromBufferToTexture: {
       struct wmtcmd_blit_copy_from_buffer_to_texture *body = (struct wmtcmd_blit_copy_from_buffer_to_texture *)next;
+      id<MTLTexture> dst_tex = (id<MTLTexture>)body->dst;
+      if (__builtin_expect(m4_rgb32_is_packed(dst_tex.pixelFormat, body->size.width, body->bytes_per_row), 0) &&
+          m4_rgb32_m3_b2t(encoder, (id<MTLBuffer>)body->src, body->src_offset, body->bytes_per_row,
+                          body->bytes_per_image, MTLSizeMake(body->size.width, body->size.height, body->size.depth),
+                          dst_tex, body->slice, body->level,
+                          MTLOriginMake(body->origin.x, body->origin.y, body->origin.z))) {
+        break;
+      }
       [encoder copyFromBuffer:(id<MTLBuffer>)body->src
                  sourceOffset:body->src_offset
             sourceBytesPerRow:body->bytes_per_row
           sourceBytesPerImage:body->bytes_per_image
                    sourceSize:MTLSizeMake(body->size.width, body->size.height, body->size.depth)
-                    toTexture:(id<MTLTexture>)body->dst
+                    toTexture:dst_tex
              destinationSlice:body->slice
              destinationLevel:body->level
             destinationOrigin:MTLOriginMake(body->origin.x, body->origin.y, body->origin.z)];
@@ -1437,15 +1446,22 @@ _MTLTexture_mipmapLevelCount(void *obj) {
 static NTSTATUS
 _MTLTexture_replaceRegion(void *obj) {
   struct unixcall_mtltexture_replaceregion *params = obj;
-  [(id<MTLTexture>)params->texture replaceRegion:MTLRegionMake3D(
-                                                     params->origin.x, params->origin.y, params->origin.z,
-                                                     params->size.width, params->size.height, params->size.depth
-                                                 )
-                                     mipmapLevel:params->level
-                                           slice:params->slice
-                                       withBytes:params->data.ptr
-                                     bytesPerRow:params->bytes_per_row
-                                   bytesPerImage:params->bytes_per_image];
+  id<MTLTexture> tex = (id<MTLTexture>)params->texture;
+  MTLRegion reg = MTLRegionMake3D(
+      params->origin.x, params->origin.y, params->origin.z,
+      params->size.width, params->size.height, params->size.depth
+  );
+  if (__builtin_expect(m4_rgb32_is_packed(tex.pixelFormat, params->size.width, params->bytes_per_row), 0)) {
+    m4_rgb32_replace_region(tex, reg, params->level, params->slice, params->data.ptr,
+                            params->bytes_per_row, params->bytes_per_image);
+    return STATUS_SUCCESS;
+  }
+  [tex replaceRegion:reg
+         mipmapLevel:params->level
+               slice:params->slice
+           withBytes:params->data.ptr
+         bytesPerRow:params->bytes_per_row
+       bytesPerImage:params->bytes_per_image];
   return STATUS_SUCCESS;
 }
 

@@ -528,6 +528,33 @@ BACEOF
         fi
         if [ "$appid" = 209000 ] || [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "batmanorigins.exe" ]; then
             export WINE_YIELD_COALESCE=${WINE_YIELD_COALESCE:-1}
+            for bao_pfx in "$data" "$R/compatdata/209000"; do
+                bao_xml="$bao_pfx/pfx/drive_c/users/steamuser/Documents/WB Games/Batman Arkham Origins/GFXSettings.BatmanArkhamOrigins.xml"
+                if [ -w "$bao_xml" ]; then
+                    "$PY" - "$bao_xml" <<'PYEOF' 2>/dev/null || true
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+raw = p.read_bytes()
+enc = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else ('utf-16-le' if b'\x00' in raw[:64] else 'utf-8')
+s = raw.decode(enc, errors='replace')
+ns = re.sub(r'(<OPTION\s+Name="HardwarePhysX"[^>]*Value=")[^"]*(")', r'\g<1>OFF\2', s)
+if ns != s:
+    p.write_bytes(ns.encode(enc))
+PYEOF
+                fi
+            done
+            for bao_ini in "$gdir/../../BMGame/Config/BmEngine.ini" "$data/pfx/drive_c/users/steamuser/Documents/WB Games/Batman Arkham Origins/BmGame/Config/BmEngine.ini"; do
+                if [ -w "$bao_ini" ]; then
+                    "$PY" - "$bao_ini" <<'PYEOF' 2>/dev/null || true
+import pathlib, re, sys
+p = pathlib.Path(sys.argv[1])
+s = p.read_text(errors='replace')
+ns = re.sub(r'(?m)^(PhysXLevel|PhysXLevelToSetOnRestart|HardwarePhysx)=[1-9]\d*', r'\1=0', s)
+if ns != s:
+    p.write_text(ns)
+PYEOF
+                fi
+            done
         fi
         # Red Dead Redemption 2 (AppID 1174180): sync Settings/system.xml <API> tag with the active
         # mode (without touching user quality/resolution/DLSS presets), enable Wine yield coalescing

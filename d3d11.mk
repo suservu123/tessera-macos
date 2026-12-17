@@ -12,14 +12,14 @@ FW := -framework Metal -framework MetalFX -framework Foundation -framework Quart
 HDRS := $(S)/winemetal.h $(S)/winemetal_thunks.h $(S)/airconv_thunks.h $(S)/airconv_public.h \
         $(S)/unix/winemetal_metal4.h $(S)/unix/m4_func_meta.h $(S)/unix/m4_queue_guard.h \
         $(S)/unix/m4_event_listener.h $(S)/unix/m4_timestamp.h $(S)/unix/m4_idle_residency.h \
-        $(S)/unix/m4_residency_batch.h $(S)/unix/m4_diag.h $(S)/native/wineunixlib.h src/post/tessera_post.h
+        $(S)/unix/m4_residency_batch.h $(S)/unix/m4_diag.h $(S)/unix/m4_rgb32_unpack.h $(S)/native/wineunixlib.h src/post/tessera_post.h
 POST_HDRS := src/post/tessera_post.h src/common/hud_common.hpp src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
              src/backend/metalfx_next_weights.inc src/backend/anr_runtime.hpp \
              src/backend/dxm_fg_next.hpp src/backend/dxm_fg_next_weights.inc
 POST_OBJS := $(B)/post/qos.o $(B)/post/post_metal4.o $(B)/post/dxm_fg_next.o $(B)/post/anr_runtime.o
 M4_MOD_SRC := $(S)/unix/m4_func_meta.m $(S)/unix/m4_queue_guard.m $(S)/unix/m4_event_listener.m \
               $(S)/unix/m4_timestamp.m $(S)/unix/m4_idle_residency.m $(S)/unix/m4_residency_batch.m \
-              $(S)/unix/m4_diag.m $(S)/unix/metal_interop_d3d11.m
+              $(S)/unix/m4_diag.m $(S)/unix/m4_rgb32_unpack.m $(S)/unix/metal_interop_d3d11.m
 NATIVE_SRC := $(S)/winemetal_thunks.c $(S)/unix/winemetal_unix.c $(S)/unix/cache.c $(S)/unix/winemetal_metal4.m $(M4_MOD_SRC) $(S)/sm50_stubs.c
 WINE_SRC := $(S)/unix/winemetal_unix.c $(S)/unix/cache.c $(S)/unix/winemetal_metal4.m $(M4_MOD_SRC) $(S)/airconv_dlopen.c
 
@@ -77,6 +77,7 @@ install: $(B)/winemetal.so
 	    rm -f "$$unixdir/winemetal.so" && cp $(B)/winemetal.so "$$unixdir/winemetal.so" && ln -sf winemetal.so "$$unixdir/wmorig.so" && echo "installed d3d11-d3d10 (Metal 4 winemetal.so) into $$unixdir"; \
 	  fi; \
 	done
+	@python3 tools/patch_dxmt_rgb32.py "$(RUNTIME)" "$(dir $(patsubst %/,%,$(RUNTIME)))runtime-stock"
 
 clean:
 	rm -rf $(B)

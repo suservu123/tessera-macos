@@ -160,6 +160,7 @@ if [ "$DO_ENGINE" = 1 ]; then
     )
     PE_TARGETS+=(
         dlls/ntdll/aarch64-windows/ntdll.dll
+        dlls/wow64/aarch64-windows/wow64.dll
         dlls/kernelbase/aarch64-windows/kernelbase.dll
         dlls/kernel32/aarch64-windows/kernel32.dll
         dlls/dwrite/aarch64-windows/dwrite.dll

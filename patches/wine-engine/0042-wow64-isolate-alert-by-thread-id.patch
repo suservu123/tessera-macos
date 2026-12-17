@@ -1,0 +1,130 @@
+From: Tessera <tessera@macos>
+Subject: [PATCH] ntdll/wow64: isolate WoW64 alert-by-thread-id flag from 64-bit host waits
+
+Under WoW64 + FEX on Apple Silicon, libwow64fex.dll acquires 64-bit SRWLocks
+via 64-bit RtlWaitOnAddress -> NtWaitForAlertByThreadId on the same thread
+that executes 32-bit RtlWaitOnAddress -> wow64_NtWaitForAlertByThreadId.
+Because both shared a single per-thread tid_alert_entry->futex slot, an
+internal FEX SRWLock wait occurring between 32-bit RtlWaitOnAddress queuing
+and entering NtWaitForAlertByThreadId could consume the pending 32-bit
+RtlWakeAddressSingle alert, causing 32-bit critical sections to stall for
+the full 5-second RtlpWaitForCriticalSection timeout ("blocked by 0000").
+
+Tag WoW64 NtWaitForAlertByThreadId / NtAlertThreadByThreadId calls with bit 63
+and route them to a dedicated wow_futex slot in tid_alert_entry.
+---
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 7cf5efa..767316f 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -3504,7 +3504,11 @@ NTSTATUS WINAPI NtQueryInformationAtom( RTL_ATOM atom, ATOM_INFORMATION_CLASS cl
+ union tid_alert_entry
+ {
+ #ifdef USE_FUTEX
+-    LONG futex;
++    struct
++    {
++        LONG futex;
++        LONG wow_futex;
++    };
+ #elif defined(HAVE_KQUEUE)
+     int kq;
+ #else
+@@ -3512,6 +3516,8 @@ union tid_alert_entry
+ #endif
+ };
+ 
++#define WOW64_ALERT_TAG ((ULONG_PTR)1 << (sizeof(ULONG_PTR) * 8 - 1))
++
+ #define TID_ALERT_BLOCK_SIZE (65536 / sizeof(union tid_alert_entry))
+ static union tid_alert_entry *tid_alert_blocks[4096];
+ 
+@@ -3612,7 +3618,8 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
+     if (unk1 || unk2) FIXME( "unk1 %p, unk2 %p.\n", unk1, unk2 );
+     for (i = 0; i < count; ++i)
+     {
+-        if (!is_alert_tid_valid( tids[i] )) return STATUS_INVALID_CID;
++        HANDLE real_tid = (HANDLE)((ULONG_PTR)tids[i] & ~WOW64_ALERT_TAG);
++        if (!is_alert_tid_valid( real_tid )) return STATUS_INVALID_CID;
+     }
+     for (i = 0; i < count; ++i) NtAlertThreadByThreadId( tids[i] );
+     return STATUS_SUCCESS;
+@@ -3624,7 +3631,10 @@ NTSTATUS WINAPI NtAlertMultipleThreadByThreadId( HANDLE *tids, ULONG count, void
+  */
+ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+ {
+-    union tid_alert_entry *entry = get_tid_alert_entry( tid );
++#ifdef USE_FUTEX
++    BOOL is_wow = ((ULONG_PTR)tid & WOW64_ALERT_TAG) != 0;
++#endif
++    union tid_alert_entry *entry = get_tid_alert_entry( (HANDLE)((ULONG_PTR)tid & ~WOW64_ALERT_TAG) );
+ 
+     TRACE( "%p\n", tid );
+ 
+@@ -3632,7 +3642,7 @@ NTSTATUS WINAPI NtAlertThreadByThreadId( HANDLE tid )
+ 
+ #ifdef USE_FUTEX
+     {
+-        LONG *futex = &entry->futex;
++        LONG *futex = is_wow ? &entry->wow_futex : &entry->futex;
+         if (!InterlockedExchange( futex, 1 ))
+             futex_wake_one( futex );
+         return STATUS_SUCCESS;
+@@ -3686,6 +3696,9 @@ static LONGLONG update_timeout( ULONGLONG end )
+  */
+ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEGER *timeout )
+ {
++#ifdef USE_FUTEX
++    BOOL is_wow = ((ULONG_PTR)address & WOW64_ALERT_TAG) != 0;
++#endif
+     union tid_alert_entry *entry = get_tid_alert_entry( NtCurrentTeb()->ClientId.UniqueThread );
+     BOOL waited = FALSE;
+ 
+@@ -3695,7 +3708,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+ 
+ #ifdef USE_FUTEX
+     {
+-        LONG *futex = &entry->futex;
++        LONG *futex = is_wow ? &entry->wow_futex : &entry->futex;
+         ULONGLONG end;
+         int ret;
+ #ifdef __APPLE__
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index af7a8ec..8017238 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -283,7 +283,12 @@ NTSTATUS WINAPI wow64_NtAlertMultipleThreadByThreadId( UINT *args )
+ 
+     if (count <= ARRAY_SIZE(handles_buf)) handles = handles_buf;
+     else                                  handles = Wow64AllocateTemp( count * sizeof(*handles) );
+-    for (i = 0; i < count; ++i) handles[i] = (HANDLE)(ULONG_PTR)handles_ptr[i];
++    for (i = 0; i < count; ++i)
++    {
++        ULONG_PTR tid = (ULONG_PTR)(ULONG)handles_ptr[i];
++        if (tid) tid |= (ULONG_PTR)1 << 63;
++        handles[i] = (HANDLE)tid;
++    }
+ 
+     return NtAlertMultipleThreadByThreadId( handles, count, unk1, unk2 );
+ }
+@@ -319,6 +324,7 @@ NTSTATUS WINAPI wow64_NtAlertThreadByThreadId( UINT *args )
+ {
+     HANDLE tid = get_handle( &args );
+ 
++    if (tid) tid = (HANDLE)((ULONG_PTR)tid | ((ULONG_PTR)1 << 63));
+     return NtAlertThreadByThreadId( tid );
+ }
+ 
+diff --git a/dlls/wow64/sync.c b/dlls/wow64/sync.c
+index 756f596..c2e7040 100644
+--- a/dlls/wow64/sync.c
++++ b/dlls/wow64/sync.c
+@@ -1625,7 +1625,7 @@ NTSTATUS WINAPI wow64_NtWaitForAlertByThreadId( UINT *args )
+     const void *address = get_ptr( &args );
+     const LARGE_INTEGER *timeout = get_ptr( &args );
+ 
+-    return NtWaitForAlertByThreadId( address, timeout );
++    return NtWaitForAlertByThreadId( (const void *)((ULONG_PTR)address | ((ULONG_PTR)1 << 63)), timeout );
+ }
+ 
+ 
