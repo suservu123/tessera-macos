@@ -732,7 +732,7 @@ for p in sys.argv[1:]:
             [ "$dlss_want" = 0 ] && [ "$fsr_hook_mode" = auto ] && fsr_hook_mode=fsr
 
             fsr_script=""
-            for _cand in "$SCRIPT_DIR/../hook_upscaler_fg.sh" "$SCRIPT_DIR/hook_upscaler_fg.sh" "$HOME/dx12-metal/tools/hook_upscaler_fg.sh"; do
+            for _cand in "$SCRIPT_DIR/../hook_upscaler_fg.sh" "$SCRIPT_DIR/hook_upscaler_fg.sh" "$HOME/tessera-macos/tools/hook_upscaler_fg.sh" "$HOME/dx12-metal/tools/hook_upscaler_fg.sh"; do
                 [ -x "$_cand" ] && { fsr_script="$_cand"; break; }
             done
 
@@ -1192,7 +1192,8 @@ PYEOF
         cleanup
         if [ "${D3D12METAL_REPORT:-0}" = 1 ]; then
             rep_script="$SCRIPT_DIR/../../tools/dxm_report.sh"
-            [ -x "$rep_script" ] || rep_script="/Users/huuvu/dx12-metal/tools/dxm_report.sh"
+            [ -x "$rep_script" ] || rep_script="$HOME/tessera-macos/tools/dxm_report.sh"
+            [ -x "$rep_script" ] || rep_script="$HOME/dx12-metal/tools/dxm_report.sh"
             [ -x "$rep_script" ] && "$rep_script" "${SteamAppId:-${STEAM_COMPAT_APP_ID:-unknown}}" >/dev/null 2>&1 || true
         fi
         # M5: asynchronous shader/PSO cache LRU trim after game exit (throttled to once per 24h, native only).

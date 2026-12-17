@@ -163,7 +163,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-scale-mode=<fit\|fill\|integer\|stretch>` / `-dxm-stream-safe` | Giữ tỉ lệ khung hình hoặc phóng nguyên điểm ảnh (`integer`) / tắt capture màn hình khi quay OBS, Moonlight, Sunshine (tự phát hiện) |
 | `-dxm-ime-abc` / `-dxm-no-ime-abc` | Tự chuyển bộ gõ tiếng Việt/CJK sang ABC khi vào game và khôi phục khi Alt-Tab/thoát (mặc định bật) |
 | `-dxm-dx9` / `-dxm-mtld3d-metal3` / `-dxm-lossy-rt` | Chạy game Direct3D 9 qua `mtld3d` Metal 4 mặc định (`-dxm-mtld3d-metal3` về Metal 3, `-dxm-no-mtld3d` về WineD3D-Vulkan) / nén lossy render target tiết kiệm VRAM (chỉ áp dụng M2 trở lên) |
-| `-dxm-cache-max-gb=<N>` | Tự dọn cache shader/PSO vượt quá `<N>` GB sau khi thoát game (mặc định 4 GB; chạy thủ công `python3 ~/dx12-metal/tools/cache_gc.py`) |
+| `-dxm-cache-max-gb=<N>` | Tự dọn cache shader/PSO vượt quá `<N>` GB sau khi thoát game (mặc định 4 GB; chạy thủ công `python3 ~/tessera-macos/tools/cache_gc.py`) |
 | `-dxm-print` | Không chạy game, chỉ ghi kết quả các flag vào `~/projects/protium-release/logs/steam-tool.log` để kiểm tra |
 
 **msync/fsync/DXMsync:** Wine của Protium có sẵn **fsync** và Tessera bật mặc định **DXMsync v3.3**
@@ -197,8 +197,8 @@ trong log rồi bỏ qua. Muốn quay về như cũ thì xoá trống ô Launch 
   ```
 - **Kiểm tra sức khoẻ môi trường & bộ nhớ đệm (không cần `sudo`):**
   ```bash
-  python3 ~/dx12-metal/tools/doctor.py
-  python3 ~/dx12-metal/tools/cache_gc.py --dry-run
+  python3 ~/tessera-macos/tools/doctor.py
+  python3 ~/tessera-macos/tools/cache_gc.py --dry-run
   ```
 - **Cài lại công cụ** (ví dụ sau khi Steam cập nhật):
   ```bash
