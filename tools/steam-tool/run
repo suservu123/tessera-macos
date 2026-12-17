@@ -478,6 +478,7 @@ case $verb in
         # is forced) and seed UserEngine.ini on first launch.
         if [ "$appid" = 200260 ] || [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "bmlauncher.exe" ] || \
            [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "batmanac.exe" ]; then
+            export WINE_YIELD_COALESCE=${WINE_YIELD_COALESCE:-1}
             if [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "bmlauncher.exe" ] && [ -f "$gdir/BatmanAC.exe" ]; then
                 shift
                 set -- "$gdir/BatmanAC.exe" "$@"
@@ -503,6 +504,7 @@ BasedOn=..\BmGame\Config\DefaultEngine.ini
 [Engine.Engine]
 Language=int
 PhysXLevel=0
+bSmoothFrameRate=False
 
 [SystemSettings]
 Fullscreen=True
@@ -523,6 +525,9 @@ DetailMode=2
 MaxShadowResolution=512
 BACEOF
             fi
+        fi
+        if [ "$appid" = 209000 ] || [ "$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')" = "batmanorigins.exe" ]; then
+            export WINE_YIELD_COALESCE=${WINE_YIELD_COALESCE:-1}
         fi
         # Red Dead Redemption 2 (AppID 1174180): sync Settings/system.xml <API> tag with the active
         # mode (without touching user quality/resolution/DLSS presets), enable Wine yield coalescing
