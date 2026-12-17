@@ -108,6 +108,7 @@ struct FsrContext {
   uint32_t fg_dispatch_flags = 0;
   ID3D12Resource *fg_hudless = nullptr;
   IDXGISwapChain4 *swapchain = nullptr;
+  bool owns_swapchain_ref = false;
   ID3D12CommandQueue *queue = nullptr;
   ID3D12Resource *ui_res = nullptr;
   uint32_t ui_flags = 0;
@@ -361,6 +362,8 @@ ffxReturnCode_t handle_fg_swapchain_create(FsrContext *ctx, const ffxApiHeader *
           desc, FFX_API_CREATE_CONTEXT_DESC_TYPE_FRAMEGENERATIONSWAPCHAIN_WRAP_DX12)) {
     if (!w->swapchain || !*w->swapchain) return FFX_API_RETURN_ERROR_PARAMETER;
     ctx->swapchain = *w->swapchain;
+    ctx->swapchain->AddRef();
+    ctx->owns_swapchain_ref = true;
     ctx->queue = w->gameQueue;
     log("FSR FG swapchain wrap: passthrough real IDXGISwapChain4 %p (DXM-FG runs at Present)", (void *)ctx->swapchain);
     return FFX_API_RETURN_OK;
@@ -375,8 +378,10 @@ ffxReturnCode_t handle_fg_swapchain_create(FsrContext *ctx, const ffxApiHeader *
     hr = sc->QueryInterface(__uuidof(IDXGISwapChain4), (void **)&sc4);
     sc->Release();
     if (FAILED(hr) || !sc4) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    sc4->AddRef();
     *n->swapchain = sc4;
     ctx->swapchain = sc4;
+    ctx->owns_swapchain_ref = true;
     ctx->queue = n->gameQueue;
     log("FSR FG swapchain new: created IDXGISwapChain4 %p", (void *)sc4);
     return FFX_API_RETURN_OK;
@@ -395,8 +400,10 @@ ffxReturnCode_t handle_fg_swapchain_create(FsrContext *ctx, const ffxApiHeader *
     hr = sc1->QueryInterface(__uuidof(IDXGISwapChain4), (void **)&sc4);
     sc1->Release();
     if (FAILED(hr) || !sc4) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
+    sc4->AddRef();
     *fh->swapchain = sc4;
     ctx->swapchain = sc4;
+    ctx->owns_swapchain_ref = true;
     ctx->queue = fh->gameQueue;
     log("FSR FG swapchain for hwnd: created IDXGISwapChain4 %p", (void *)sc4);
     return FFX_API_RETURN_OK;
@@ -517,6 +524,10 @@ extern "C" __declspec(dllexport) ffxReturnCode_t ffxDestroyContext(ffxContext *c
         ctx->fg_copies[s][w]->Release();
         ctx->fg_copies[s][w] = nullptr;
       }
+  if (ctx->owns_swapchain_ref && ctx->swapchain) {
+    ctx->swapchain->Release();
+    ctx->swapchain = nullptr;
+  }
   delete ctx;
   *context = nullptr;
   return FFX_API_RETURN_OK;
