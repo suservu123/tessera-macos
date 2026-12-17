@@ -205,12 +205,63 @@ int patch_import(HMODULE m, const char *dll, const char *func, void *repl, void 
   return patched;
 }
 
+bool is_fixed_base_large_exe(HMODULE m) {
+  auto *base = (uint8_t *)m;
+  auto *dos = (IMAGE_DOS_HEADER *)base;
+  if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
+  auto *nt = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+  if (nt->Signature != IMAGE_NT_SIGNATURE || nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC) return false;
+  const bool no_reloc = (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) != 0 ||
+                        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_BASERELOC ||
+                        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].VirtualAddress == 0 ||
+                        nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_BASERELOC].Size == 0;
+  return no_reloc && nt->OptionalHeader.ImageBase >= 0x100000000ULL &&
+         nt->OptionalHeader.SizeOfImage >= 16u * 1024u * 1024u;
+}
+
+bool skip_main_exe_iat_patch(HMODULE m) {
+  static int decision = -1;
+  if (decision >= 0) return decision != 0;
+  char ev[4];
+  if (GetEnvironmentVariableA("D3D12MTL_NGX_PATCH_EXE", ev, sizeof(ev))) {
+    decision = (ev[0] == '0') ? 1 : 0;
+    return decision != 0;
+  }
+  bool skip = is_fixed_base_large_exe(m);
+  if (!skip) {
+    wchar_t path[MAX_PATH];
+    DWORD len = GetModuleFileNameW(m, path, MAX_PATH);
+    if (len && len < MAX_PATH) {
+      wchar_t *slash = wcsrchr(path, L'\\');
+      if (!slash) slash = wcsrchr(path, L'/');
+      if (slash && (size_t)(slash - path) + 20 < MAX_PATH) {
+        wcscpy(slash + 1, L"sl.interposer.dll");
+        if (GetFileAttributesW(path) != INVALID_FILE_ATTRIBUTES) skip = true;
+      }
+    }
+  }
+  decision = skip ? 1 : 0;
+  if (skip) ngx_log("d3d12mtl: DLSS: skipping main executable IAT patch (Streamline/protected exe)");
+  return skip;
+}
+
+bool is_streamline_or_ngx_dll(const wchar_t *lower_path) {
+  const wchar_t *base = wcsrchr(lower_path, L'\\');
+  if (!base) base = wcsrchr(lower_path, L'/');
+  base = base ? base + 1 : lower_path;
+  return !wcsncmp(base, L"sl.", 3) || !wcsncmp(base, L"nvngx", 5) || !wcsncmp(base, L"_nvngx", 6);
+}
+
 int patch_module(HMODULE m) {
 
+  HMODULE main_exe = GetModuleHandleW(nullptr);
+  const bool sl_only = skip_main_exe_iat_patch(main_exe);
+  if (m == main_exe && sl_only) return 0;
   wchar_t path[MAX_PATH];
   if (!GetModuleFileNameW(m, path, MAX_PATH)) return 0;
   for (wchar_t *c = path; *c; c++) *c = towlower(*c);
   if (wcsstr(path, L"\\windows\\")) return 0;
+  if (sl_only && !is_streamline_or_ngx_dll(path)) return 0;
   return patch_import(m, "wintrust.dll", "WinVerifyTrust", (void *)filtered_wvt, (void **)&g_real_wvt) +
          patch_import(m, "crypt32.dll", "CryptQueryObject", (void *)filtered_cqo, (void **)&g_real_cqo) +
          patch_import(m, "kernel32.dll", "GetProcAddress", (void *)filtered_gpa, (void **)&g_real_gpa);

@@ -1591,6 +1591,9 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
     return false;
   };
   bool any_barrier = false;
+  struct PendingDiscard { d3dmtl_handle tex; uint32_t pad; };
+  PendingDiscard bar_discards[16];
+  uint32_t num_bar_discards = 0;
   for (UINT32 i = 0; i < groups; i++) {
     for (UINT32 j = 0; j < g[i].NumBarriers; j++) {
       switch (g[i].Type) {
@@ -1614,23 +1617,40 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         const bool alias_no_access =
             b.AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || b.AccessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS;
         const bool layout_undef = b.LayoutBefore == D3D12_BARRIER_LAYOUT_UNDEFINED;
+        auto *res = b.pResource ? static_cast<Resource *>(b.pResource) : nullptr;
+        const bool is_aliased = !res || !res->is_committed();
         if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter) &&
             !discard && !alias_no_access)
           break;
-        const uint64_t bst = alias_no_access ? kStageAll : sync_stages(b.SyncAfter);
-        after |= alias_no_access ? kStageAll : sync_stages(b.SyncBefore);
+        const uint64_t ast = (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                                 ? ((is_aliased && alias_no_access) ? kStageAll : 0ull)
+                                 : sync_stages(b.SyncBefore);
+        const uint64_t bst = (b.SyncAfter == D3D12_BARRIER_SYNC_NONE)
+                                 ? ((is_aliased && alias_no_access) ? kStageAll : 0ull)
+                                 : sync_stages(b.SyncAfter);
+        after |= ast;
         before |= bst;
-        vis |= kVisibilityDevice | ((alias_no_access || discard || layout_undef) ? kVisibilityResourceAlias : 0u);
+        vis |= kVisibilityDevice | ((is_aliased && (alias_no_access || discard || layout_undef)) ? kVisibilityResourceAlias : 0u);
         if ((bst & (kStageVertex | kStageObject | kStageMesh)) &&
             (b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (b.AccessAfter & D3D12_BARRIER_ACCESS_SHADER_RESOURCE) ||
-             alias_no_access))
+             (is_aliased && alias_no_access)))
           flags |= D3DMTL_BARRIER_VS_TRANS;
-        const d3dmtl_handle rh = b.pResource ? static_cast<Resource *>(b.pResource)->handle() : 0;
-        if (b.pResource && static_cast<Resource *>(b.pResource)->has_bc_cast_view() &&
+        const d3dmtl_handle rh = res ? res->handle() : 0;
+        if (res && res->has_bc_cast_view() &&
             ((b.AccessBefore | b.AccessAfter) & D3D12_BARRIER_ACCESS_UNORDERED_ACCESS))
           flags |= D3DMTL_BARRIER_BC_UAV;
         if (is_cleared_tex(rh)) flags |= D3DMTL_BARRIER_CLEARED_TEX;
-        if (discard || alias_no_access || bound(b.pResource, b.Subresources)) flags |= D3DMTL_BARRIER_PASS;
+        if ((is_aliased && (discard || alias_no_access)) || bound(b.pResource, b.Subresources)) flags |= D3DMTL_BARRIER_PASS;
+        if (res && rh && !res->is_buffer() && num_bar_discards < 16u &&
+            (discard || (layout_undef && (b.AccessAfter & (D3D12_BARRIER_ACCESS_RENDER_TARGET | D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE))))) {
+          if (b.Subresources.NumMipLevels == 0 && b.Subresources.IndexOrFirstMipLevel == 0xffffffffu) {
+            bar_discards[num_bar_discards++] = {rh, 0u};
+          } else if (b.Subresources.NumMipLevels == 0) {
+            uint32_t lvl = 0, sl = 0, pl = 0;
+            res->subresource(b.Subresources.IndexOrFirstMipLevel, &lvl, &sl, &pl);
+            bar_discards[num_bar_discards++] = {rh, (1u << 31) | ((sl & 0x7fffu) << 8) | (lvl & 0xffu)};
+          }
+        }
         any_barrier = true;
         break;
       }
@@ -1638,21 +1658,29 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
         const auto &b = g[i].pBufferBarriers[j];
         const bool alias_no_access =
             b.AccessBefore == D3D12_BARRIER_ACCESS_NO_ACCESS || b.AccessAfter == D3D12_BARRIER_ACCESS_NO_ACCESS;
+        auto *res = b.pResource ? static_cast<Resource *>(b.pResource) : nullptr;
+        const bool is_aliased = !res || !res->is_committed();
         if (b.SyncBefore != D3D12_BARRIER_SYNC_NONE && !access_writes(b.AccessBefore) && !access_writes(b.AccessAfter) &&
             !alias_no_access)
           break;
-        const uint64_t bst = alias_no_access ? kStageAll : sync_stages(b.SyncAfter);
-        after |= alias_no_access ? kStageAll : sync_stages(b.SyncBefore);
+        const uint64_t ast = (b.SyncBefore == D3D12_BARRIER_SYNC_NONE)
+                                 ? ((is_aliased && alias_no_access) ? kStageAll : 0ull)
+                                 : sync_stages(b.SyncBefore);
+        const uint64_t bst = (b.SyncAfter == D3D12_BARRIER_SYNC_NONE)
+                                 ? ((is_aliased && alias_no_access) ? kStageAll : 0ull)
+                                 : sync_stages(b.SyncAfter);
+        after |= ast;
         before |= bst;
-        vis |= kVisibilityDevice | (alias_no_access ? kVisibilityResourceAlias : 0u);
+        vis |= kVisibilityDevice | ((is_aliased && alias_no_access) ? kVisibilityResourceAlias : 0u);
         flags |= D3DMTL_BARRIER_BUFFER;
-        if (alias_no_access) flags |= D3DMTL_BARRIER_PASS;
+        if (is_aliased && alias_no_access) flags |= D3DMTL_BARRIER_PASS;
         constexpr D3D12_BARRIER_ACCESS kVsBufAccess =
             D3D12_BARRIER_ACCESS_VERTEX_BUFFER | D3D12_BARRIER_ACCESS_CONSTANT_BUFFER |
             D3D12_BARRIER_ACCESS_INDEX_BUFFER | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT |
             D3D12_BARRIER_ACCESS_STREAM_OUTPUT | D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
         if ((bst & (kStageVertex | kStageObject | kStageMesh)) &&
-            (b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (b.AccessAfter & kVsBufAccess) || alias_no_access))
+            (b.AccessAfter == D3D12_BARRIER_ACCESS_COMMON || (b.AccessAfter & kVsBufAccess) ||
+             (is_aliased && alias_no_access)))
           flags |= D3DMTL_BARRIER_VS_TRANS;
         any_barrier = true;
         break;
@@ -1663,6 +1691,7 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
   if (!any_barrier) return;
   if (!after) after = kStageAll;
   if (!before) before = kStageAll;
+  bool coalesced = false;
   if (last_ != SIZE_MAX) {
     auto *prev = reinterpret_cast<d3dmtl_cmd_barrier *>(&words_buf_[last_]);
     if (prev->h.op == D3DMTL_CMD_BARRIER) {
@@ -1671,15 +1700,22 @@ void STDMETHODCALLTYPE CommandList::Barrier(UINT32 groups, const D3D12_BARRIER_G
       prev->visibility |= vis;
       prev->flags = (prev->flags & ~(D3DMTL_BARRIER_END_RT_ONLY | D3DMTL_BARRIER_BEGIN_RT_ONLY)) | flags;
       prev->rt_hash = 0;
-      return;
+      coalesced = true;
     }
   }
-  auto *c = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
-  c->after_stages = after;
-  c->before_stages = before;
-  c->visibility = vis;
-  c->flags = flags;
-  c->rt_hash = 0;
+  if (!coalesced) {
+    auto *c = emit<d3dmtl_cmd_barrier>(D3DMTL_CMD_BARRIER);
+    c->after_stages = after;
+    c->before_stages = before;
+    c->visibility = vis;
+    c->flags = flags;
+    c->rt_hash = 0;
+  }
+  for (uint32_t k = 0; k < num_bar_discards; k++) {
+    auto *d = emit<d3dmtl_cmd_discard>(D3DMTL_CMD_DISCARD);
+    d->texture = bar_discards[k].tex;
+    d->pad = bar_discards[k].pad;
+  }
 }
 
 void rt_geoms(const D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS &in, std::vector<d3dmtl_rt_geom_desc> &out) {

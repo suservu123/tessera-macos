@@ -360,11 +360,11 @@ bool psout_osg_needs_cast(const void *code, size_t size, const uint8_t rt_kinds[
       if (sem_idx >= 8) continue;
       uint8_t wk = (dual_source && sem_idx == 1) ? rt_kinds[0] : rt_kinds[sem_idx];
       if (!wk) continue;
-      uint32_t want_ct = (wk == 1) ? 3u : (wk == 2) ? 2u : 1u;
-      if (comp_ty != want_ct) return true;
+      uint8_t ok = (comp_ty == 3u || comp_ty == 6u) ? 1u : (comp_ty == 2u || comp_ty == 8u) ? 2u : (comp_ty == 1u || comp_ty == 7u) ? 3u : 0u;
+      if (ok && ok != wk) return true;
     }
   }
-  return !found_osg;
+  return false;
 }
 
 struct PocCacheEntry {
@@ -372,6 +372,14 @@ struct PocCacheEntry {
   int replaced = 0;
 };
 
+}
+
+bool dxil_ps_needs_out_cast(const void *code, size_t size, const uint8_t rt_kinds[8], bool dual_source) {
+  if (!code || size < 32 || !rt_kinds) return false;
+  bool any_rt = false;
+  for (int i = 0; i < 8; i++) any_rt |= (rt_kinds[i] != 0);
+  if (!any_rt) return false;
+  return psout_osg_needs_cast(code, size, rt_kinds, dual_source);
 }
 
 bool dxil_patch_psout_cast(const void *code, size_t size, const uint8_t rt_kinds[8],

@@ -726,6 +726,7 @@ for p in sys.argv[1:]:
             game_dir=$exe_dir
             [ -n "${game_exe:-}" ] && game_dir=$(dirname "$game_exe")
             ngx="$game_dir/nvngx.dll"
+            sys32="$data/pfx/drive_c/windows/system32"
             ours="$R/runtime-d3d12mtl/lib/wine/ngx_metalfx/nvngx.dll"
             dlss_want=${D3D12METAL_DLSS:-1}
             fsr_hook_mode=${D3D12METAL_FSR_HOOK:-auto}
@@ -755,8 +756,20 @@ for p in sys.argv[1:]:
                     fi
                 fi
             fi
-            if [ -n "$signed" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
-                cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
+            if [ -n "$signed" ]; then
+                if [ -d "$sys32" ]; then
+                    for _ngx_name in nvngx.dll _nvngx.dll; do
+                        _ngx_dst="$sys32/$_ngx_name"
+                        if [ ! -f "$_ngx_dst" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$_ngx_dst"; then
+                            cmp -s "$ours" "$_ngx_dst" || cp "$ours" "$_ngx_dst"
+                        fi
+                    done
+                    if [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
+                        rm -f "$ngx"
+                    fi
+                elif [ ! -f "$game_dir/re_chunk_000.pak" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
+                    cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
+                fi
                 export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
                 dlss_active=1
                 # An NVIDIA GPU makes Unreal games rerun their benchmark and overwrite the user's quality levels: keep a copy once.
@@ -766,8 +779,10 @@ for p in sys.argv[1:]:
                     done
                     : > "$data/.sav_backed_up"
                 fi
-            elif [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
-                rm -f "$ngx"
+            else
+                for _ngx_old in "$ngx" "$sys32/nvngx.dll" "$sys32/_nvngx.dll"; do
+                    [ -f "$_ngx_old" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$_ngx_old" && rm -f "$_ngx_old"
+                done
             fi
             # NVAPI (src/nvapi) in the prefix's system32 while the game sees an NVIDIA GPU: NVIDIA
             # Streamline (Reflex, DLSS frame generation) only starts its NVIDIA features after NVAPI

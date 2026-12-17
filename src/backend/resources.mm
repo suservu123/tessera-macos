@@ -413,6 +413,33 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
       td.pixelFormat == MTLPixelFormatDepth32Float_Stencil8)
     usage |= MTLTextureUsageShaderRead;
 
+  auto populate_emulated_sparse_tiling = [&](MTLTextureDescriptor *desc) {
+    if (!(a->usage & D3DMTL_TEX_USAGE_SPARSE)) return;
+    uint32_t tw = 128, th = 64, td_tile = 1;
+    if (@available(macOS 26.4, *)) {
+      MTLSize ts = [d->mtl sparseTileSizeWithTextureType:desc.textureType pixelFormat:desc.pixelFormat sampleCount:desc.sampleCount
+                                          sparsePageSize:MTLSparsePageSize64];
+      if (ts.width && ts.height && ts.depth) {
+        tw = (uint32_t)ts.width;
+        th = (uint32_t)ts.height;
+        td_tile = (uint32_t)ts.depth;
+      }
+    }
+    a->sparse_tile_w = tw;
+    a->sparse_tile_h = th;
+    a->sparse_tile_d = td_tile;
+    const uint32_t mips = std::max<uint32_t>(1u, a->mip_levels);
+    uint32_t first_tail = mips;
+    for (uint32_t m = 0; m < mips; m++) {
+      const uint32_t mw = std::max<uint32_t>(1u, a->width >> m);
+      const uint32_t mh = std::max<uint32_t>(1u, a->height >> m);
+      const uint32_t md = a->kind == D3DMTL_TEX_3D ? std::max<uint32_t>(1u, a->depth_or_array >> m) : 1u;
+      if (mw < tw || mh < th || md < td_tile) { first_tail = m; break; }
+    }
+    a->first_mip_in_tail = first_tail;
+    a->tail_size_bytes = first_tail < mips ? 65536u : 0u;
+  };
+
   if (emulate_atomic64(d) && a->storage != D3DMTL_STORAGE_SHARED && a->pixel_format == MTLPixelFormatRG32Uint &&
       (usage & MTLTextureUsageShaderWrite) && a->mip_levels <= 1 && a->sample_count <= 1) {
     const bool is_single_2d = (a->kind == D3DMTL_TEX_2D && a->depth_or_array <= 1);
@@ -455,6 +482,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
           d->a64_init_pending.push_back({buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), size});
         }
         atomic64_register_shadow(d, t, buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), a->width, a->height, 1u, false);
+        populate_emulated_sparse_tiling(td);
         a->resource_id = t.gpuResourceID._impl;
         a->texture = retain(t);
         a->buffer_va = buf.gpuAddress;
@@ -487,6 +515,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
             std::lock_guard<std::mutex> g(d->zero_lock);
             d->a64_init_pending.push_back({buf, (uint32_t)row_pitch, (uint32_t)slice_pitch, size});
           }
+          populate_emulated_sparse_tiling(td);
           a->resource_id = t.gpuResourceID._impl;
           a->texture = retain(t);
           a->buffer_va = buf.gpuAddress;

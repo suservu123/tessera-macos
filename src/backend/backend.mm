@@ -649,12 +649,13 @@ public:
     pending_before_ = MTLStageAll;
     pending_vs_trans_ = true;
     pending_vis_ = MTL4VisibilityOptionDevice;
+    const bool fenced_from_prev = std::exchange(prev_list_fenced_, false) && !sync_all();
     if (!cont_render) {
-      list_synced_render_ = prev_list_fenced_;
-      list_synced_compute_ = prev_list_fenced_;
+      list_synced_render_ = fenced_from_prev;
+      list_synced_compute_ = fenced_from_prev;
       unsynced_render_ = false;
       unsynced_compute_ = false;
-      must_barrier_ = true;
+      must_barrier_ = !fenced_from_prev;
     }
     gfx_ = {};
     last_use_vrs_ = false;
@@ -702,6 +703,7 @@ public:
           if (vis_state_.has_pending()) flush_vis_accum(true);
           end_encoder();
           cb_ = flush(cb_);
+          prev_list_fenced_ = false;
           pending_after_ = pending_before_ = MTLStageAll;
           pending_vis_ = MTL4VisibilityOptionDevice;
           must_barrier_ = true;
@@ -1161,11 +1163,12 @@ private:
       if (kind_ == Kind::Compute) {
         const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
         const bool is_alias = (c->visibility & MTL4VisibilityOptionResourceAlias) != 0;
+        const bool alias_hits_cmp = is_alias && (((MTLStages)c->before_stages & kComp) != 0);
         const MTL4VisibilityOptions vis = (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
-        const MTLStages q_bb = (cmp_barrier_scope_ && !is_alias) ? ((MTLStages)c->before_stages & kComp) : kComp;
+        const MTLStages q_bb = (cmp_barrier_scope_ && !alias_hits_cmp) ? ((MTLStages)c->before_stages & kComp) : kComp;
 
         if ((!cmp_synced_queue_ && ((MTLStages)c->after_stages & ~kComp) && q_bb) ||
-            (is_alias && (!cmp_synced_queue_ || ((MTLStages)c->after_stages & ~kComp)))) {
+            (alias_hits_cmp && (!cmp_synced_queue_ || ((MTLStages)c->after_stages & ~kComp)))) {
           const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile | kComp;
           [compute_ barrierAfterQueueStages:kAll beforeStages:q_bb visibilityOptions:vis];
           sum_->barriers++;
@@ -1174,7 +1177,7 @@ private:
             unsynced_render_ = false;
           }
         }
-        if (!cmp_barrier_scope_ || is_alias) {
+        if (!cmp_barrier_scope_ || alias_hits_cmp) {
           [compute_ barrierAfterEncoderStages:kComp beforeEncoderStages:kComp visibilityOptions:vis];
           note_cmp_barrier(kComp, kComp);
           sum_->barriers++;
@@ -3759,8 +3762,16 @@ private:
         case D3DMTL_CMD_SET_ROOT_ARGS: case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_INDEX_BUFFER:
         case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
         case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_SET_STENCIL_REF:
-        case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
+        case D3DMTL_CMD_SET_DEPTH_BOUNDS: case D3DMTL_CMD_SET_VIEW_INSTANCE_MASK:
+        case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
+        case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE: case D3DMTL_CMD_NOP:
           stays = true; break;
+        case D3DMTL_CMD_SET_SHADING_RATE_IMAGE: {
+          auto *s = reinterpret_cast<const d3dmtl_cmd_set_shading_rate_image *>(h);
+          if (s->texture == tex) return -1;
+          stays = (s->texture == 0 || s->texture == gfx_.vrs_image);
+          break;
+        }
         case D3DMTL_CMD_EXECUTE_INDIRECT: {
           uint32_t ek = reinterpret_cast<const d3dmtl_cmd_execute_indirect *>(h)->kind;
           stays = ek != D3DMTL_EI_DISPATCH && ek != D3DMTL_EI_DISPATCH_RAYS;
@@ -3797,10 +3808,16 @@ private:
       case D3DMTL_CMD_BARRIER: case D3DMTL_CMD_SET_PSO: case D3DMTL_CMD_SET_RENDER_TARGETS:
       case D3DMTL_CMD_SET_VIEWPORTS: case D3DMTL_CMD_SET_SCISSORS: case D3DMTL_CMD_SET_ROOT_ARGS:
       case D3DMTL_CMD_SET_DESCRIPTOR_HEAPS: case D3DMTL_CMD_SET_COMPUTE_PSO: case D3DMTL_CMD_SET_COMPUTE_ROOT_ARGS:
+      case D3DMTL_CMD_SET_RT_PSO: case D3DMTL_CMD_SET_SHADING_RATE: case D3DMTL_CMD_SET_PREDICATION:
       case D3DMTL_CMD_SET_INDEX_BUFFER: case D3DMTL_CMD_SET_VERTEX_BUFFERS: case D3DMTL_CMD_SET_SO_TARGETS:
-      case D3DMTL_CMD_SET_BLEND_FACTOR:
+      case D3DMTL_CMD_SET_BLEND_FACTOR: case D3DMTL_CMD_NOP:
       case D3DMTL_CMD_SET_STENCIL_REF: case D3DMTL_CMD_SET_DEPTH_BOUNDS: case D3DMTL_CMD_SET_VIEW_INSTANCE_MASK: case D3DMTL_CMD_QUERY: case D3DMTL_CMD_WRITE_IMMEDIATE:
         break;
+      case D3DMTL_CMD_SET_SHADING_RATE_IMAGE: {
+        auto *s = reinterpret_cast<const d3dmtl_cmd_set_shading_rate_image *>(h);
+        if (s->texture == tex) return -1;
+        break;
+      }
       case D3DMTL_CMD_FILL_U64:
         if (!is_cpu_fill(reinterpret_cast<const d3dmtl_cmd_fill_u64 *>(h))) return -1;
         break;
@@ -9117,10 +9134,26 @@ private:
     const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
     const MTLStages kAll = kRender | kComp;
     const bool sparse = queue_->sparse_dirty.exchange(false, std::memory_order_acquire);
+    const bool prev_fenced_skip = (encoders_ == 0) && stage_barriers_ && !sync_all() && !must_barrier_ && !sparse && !late &&
+                                  !(pending_vis_ & MTL4VisibilityOptionResourceAlias) &&
+                                  (render ? list_synced_render_ : list_synced_compute_);
     const bool need_full = !stage_barriers_ || encoders_ == 0 || must_barrier_ || sparse ||
                            (render ? !list_synced_render_ : !list_synced_compute_);
     encoders_++;
     sum_->encoders++;
+
+    if (prev_fenced_skip) {
+      unsynced_render_ = render;
+      unsynced_compute_ = !render;
+      cmp_synced_queue_ = true;
+      list_synced_render_ = true;
+      list_synced_compute_ = true;
+      pending_after_ = 0;
+      pending_before_ = 0;
+      pending_vs_trans_ = false;
+      pending_vis_ = MTL4VisibilityOptionNone;
+      return;
+    }
 
     if (!need_full && !late) {
       if (!had_app_barrier && !pending_after_ && render != prev_render) {
@@ -9163,7 +9196,7 @@ private:
         if (!render) {
           MTLStages q_after = kAll;
           if (prev_render) {
-            if (!unsynced_compute_ && !(pending_after_ & kComp)) {
+            if (!unsynced_compute_ || !(pending_after_ & kComp)) {
               const MTLStages vs_geom = MTLStageVertex | MTLStageObject | MTLStageMesh;
               q_after = (pending_after_ & vs_geom) ? kRender : (MTLStageFragment | MTLStageTile);
             }
@@ -10890,7 +10923,7 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
       wake_prof::note_end(q, submit, fb.GPUEndTime);
     }
     static std::atomic<int> errors{0}, slow{0};
-    if (!fb.error && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
+    if (!fb.error && fb.GPUStartTime > 0.0 && fb.GPUEndTime - fb.GPUStartTime > 1.0 && slow++ < 20) {
       std::string what;
       {
         std::lock_guard<std::mutex> g(summaries_lock);

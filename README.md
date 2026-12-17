@@ -74,7 +74,7 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 
 > [!NOTE]
 > All results below were measured on **MacBook Pro 16" M1 Pro (16-core GPU, 16 GB RAM, macOS 27.3)**.
-> **Status criteria (on M1 Pro):** **Playable** = ~30+ FPS native or reaches 30+ FPS with DLSS/upscaling · **Unplayable (Boots)** = boots cleanly, but FPS is too low to play comfortably on M1 Pro.
+> **Status criteria (on M1 Pro):** **Playable** = ~30+ FPS at tested settings (native or with DLSS/FSR) · **Playable with lower settings** = <30 FPS at High/Max/Ultra/Default native, playable when lowering settings or enabling DLSS/FSR · **Unplayable (Boots)** = boots cleanly, but FPS is too low even at low settings on M1 Pro.
 
 | Game | API | Settings & FPS | Status |
 |---|---|---|---|
@@ -83,11 +83,12 @@ Tessera-macos splits work cleanly across Wine's PE/Unix boundary: `x86-64` Windo
 | **Lies of P** | `DX12` | `1728×1080` Native Best — **`33.3 fps`** (`30 fps` locked) · FG **`48–58+ fps`** | **Playable** |
 | **Cyberpunk 2077** | `DX12` | `1728×1117` Medium, DLSS Quality — **`30–40 fps`** · FG **`56+ (2x)` / `75+ (3x)`** | **Playable** |
 | **ELDEN RING** | `DX12` | `1728×1117` Native Best — **`33.8 fps`** · `-dxm-fg` **`56.8 (2x)` / `79.6+ (3x)`** | **Playable** |
-| **Stellar Blade** | `DX12` | `1728×1117` Max — Native AA **`23.6 fps`** (30+ fps with DLSS Quality/Balanced) | **Playable** *(with DLSS)* |
-| **Black Myth: Wukong** | `DX12` | `1728×1117` Low — Native **`18.3 fps`** (30+ fps with DLSS/SR + FG) | **Playable** *(with DLSS)* |
-| **The Witcher 3 Next-Gen** | `DX12` | `1728×1117` Ultra+ Native DLAA — **`16.8 fps`** HairWorks Off (`8.6 fps` On; 30+ fps Med/High + DLSS) | **Playable** *(HairWorks Off + DLSS)* |
+| **Stellar Blade** | `DX12` | `1728×1117` Max Native AA — **`23.6 fps`** | **Playable with lower settings** *(or DLSS)* |
+| **Black Myth: Wukong** | `DX12` | `1728×1117` Low — Native **`18.3 fps`** · DLSS/SR **`30+ fps`** | **Playable** *(with DLSS)* |
+| **PRAGMATA** | `DX12` | `1728×1117` Default HDR10 — Native **`19.5–20.1 fps`** · DLSS Quality (`DXM-SR`) **`29.7–29.9 fps`** | **Playable** *(with DLSS)* |
+| **The Witcher 3 Next-Gen** | `DX12` | `1728×1117` Ultra+ Native DLAA — **`16.8 fps`** HairWorks Off (`8.6 fps` On) | **Playable with lower settings** *(or DLSS)* |
 | **Red Dead Redemption 2** | `DX12` | `1728×1117` Med **`30 fps`** · `1280×720` Ultra Tex HDR10 **`39.3 fps`** | **Playable** |
-| **Red Dead Redemption 2** | `Vulkan` | `1280×720` Ultra Tex SDR — **`22.7–23.0 fps`** | **Unplayable (Boots)** |
+| **Red Dead Redemption 2** | `Vulkan` | `1280×720` Ultra Tex SDR — **`22.7–23.0 fps`** | **Playable with lower settings** |
 | **Control Ultimate Edition** | `DX12` | `1728×1117` Native AA HDR — **`40.5–46.0 fps`** | **Playable** |
 | **Control Ultimate Edition** | `DX11` | `1728×1117` Native SDR — **`50.7 fps`** | **Playable** |
 | **Devil May Cry 5** | `DX11` | `1734×1129` `HIGHEST` + `16× AF` — **`88.8–103.1 fps`** | **Playable** |

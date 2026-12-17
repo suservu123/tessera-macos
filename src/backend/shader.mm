@@ -1900,6 +1900,9 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
       if (ss.comparison >= 1 && ss.comparison <= 8) { has_cmp_static_sampler = true; break; }
     }
   }
+  const bool ps_needs_cast = want == IRShaderStageFragment && rt_out_kinds != nullptr &&
+                             dxil_ps_needs_out_cast(dxil, size, rt_out_kinds, dual_source);
+  const bool ps_use_rtk = want == IRShaderStageFragment && rt_out_kinds != nullptr && (conf_sc || ps_needs_cast);
   std::string head = "v" + std::to_string(conf_sc ? kCacheVersion : 3u) + "|" + msc_identity() + "|fam " + std::to_string(std::clamp<uint32_t>(d->apple_family, 7u, 10u)) +
                      "|tg " + std::to_string(tg_coherency) + "|nobounds " + std::to_string(no_bounds_env) +
                      (no_bounds_for(dxil, size, want) ? "|nobounds16" : "") +
@@ -1914,7 +1917,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
                      (dxil_opt_enabled() ? (conf_sc ? "|dopt8" : "|dopt1") : "") +
                      (conf_sc ? "|msclow81" : "|msclow1") +
                      (conf_sc && want == IRShaderStageVertex && input_topology == IRInputTopologyPoint ? "|itop 1" : "") +
-                     (conf_sc && want == IRShaderStageFragment && rt_out_kinds
+                     (ps_use_rtk
                           ? "|rtk " + std::to_string((uint32_t)rt_out_kinds[0] | ((uint32_t)rt_out_kinds[1] << 2) |
                                                      ((uint32_t)rt_out_kinds[2] << 4) | ((uint32_t)rt_out_kinds[3] << 6) |
                                                      ((uint32_t)rt_out_kinds[4] << 8) | ((uint32_t)rt_out_kinds[5] << 10) |
@@ -2067,17 +2070,19 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
   }
   std::vector<uint8_t> psout_buf;
   uint8_t eff_int_rt = int_rt_mask;
-  if (conf_sc && want == IRShaderStageFragment && (rt_out_kinds != nullptr || a2c_guard)) {
+  if (want == IRShaderStageFragment && ((rt_out_kinds != nullptr && (conf_sc || dxil_ps_needs_out_cast(dxil, size, rt_out_kinds, dual_source))) || (conf_sc && a2c_guard))) {
     uint8_t rk_zero[8] = {};
     int poc_rep = 0;
     std::string poc_err;
-    if (dxil_patch_psout_cast(dxil, size, rt_out_kinds ? rt_out_kinds : rk_zero, dual_source, a2c_guard,
+    if (dxil_patch_psout_cast(dxil, size, rt_out_kinds ? rt_out_kinds : rk_zero, dual_source, conf_sc && a2c_guard,
                               &psout_buf, &poc_rep, poc_err)) {
       if (poc_rep > 0) {
         dxil = psout_buf.data();
         size = psout_buf.size();
+        if (rt_out_kinds != nullptr) eff_int_rt = 0;
+      } else if (conf_sc && rt_out_kinds != nullptr) {
+        eff_int_rt = 0;
       }
-      if (rt_out_kinds != nullptr) eff_int_rt = 0;
     }
   }
   CompilerPtr c = new_compiler(d, rs, no_bounds_for(dxil, size, want), want == IRShaderStageFragment ? eff_int_rt : 0, want);
@@ -3367,7 +3372,7 @@ static uint32_t pso_create_mesh(Device *d, RootSignature *rs, d3dmtl_graphics_ps
   if (a->ps && !convert(d, mesh_rs, ps_code, ps_sz, IRShaderStageFragment, &psLib, &psName, error,
                         nullptr, nullptr, nullptr, mesh_writes_none, uses_single_target_dual_source(a), &mesh_a64_hsr,
                         mesh_allow_fbf, &mesh_a64_fbf, &mesh_fbf_space, &mesh_fbf_reg, mesh_int_rt, nullptr, a->sample_mask,
-                        mesh_rt_sc, nullptr, conf_sc_mesh ? mesh_rt_kinds : nullptr, conf_sc_mesh && mesh_a2c_g,
+                        mesh_rt_sc, nullptr, mesh_rt_kinds, conf_sc_mesh && mesh_a2c_g,
                         IRInputTopologyUndefined, mesh_msaa_flags))
     return placeholder_pso(&a->pso, "pixel shader: " + error, "graphics (mesh)");
   if (mesh_a64_fbf) {
@@ -4613,7 +4618,7 @@ uint32_t pso_create_graphics_now(d3dmtl_graphics_pso_create *a) {
       !convert(d, ps_rs, use_ps, use_ps_size, IRShaderStageFragment, &psLib, &psName, error, nullptr,
                nullptr, any_lop ? logic_ops : nullptr, writes_none, dual_src, &ps_a64_hsr,
                ps_allow_fbf, &ps_a64_fbf, &ps_fbf_space, &ps_fbf_reg, ps_int_rt, &ps_cache_key, eff_sample_mask,
-               ps_rt_sc, any_fzsub ? float_zsub : nullptr, conf_sc ? ps_rt_kinds : nullptr, conf_sc && ps_a2c_g,
+               ps_rt_sc, any_fzsub ? float_zsub : nullptr, ps_rt_kinds, conf_sc && ps_a2c_g,
                IRInputTopologyUndefined, ps_msaa_flags)) {
     if (unsupported_feature(error) || a->skipped_stages || error.find("faulted with signal") != std::string::npos)
       return placeholder_pso(&a->pso, error, "graphics");
