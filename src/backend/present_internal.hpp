@@ -105,6 +105,7 @@ double present_display_refresh_hz(SwapChain *S);
 void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst_fmt, uint32_t dst_w, uint32_t dst_h);
 bool present_fg_allowed();
 bool present_app_active();
+bool pacing_window_hidden();
 
 bool upscale_prepare(SwapChain *S, id<MTLTexture> src);
 id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> src);

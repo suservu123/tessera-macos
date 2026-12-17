@@ -1,0 +1,204 @@
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 9e303d7..093af99 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -60,6 +60,7 @@ struct xinput_controller
+     HANDLE device;
+     WCHAR device_path[MAX_PATH];
+     BOOL enabled;
++    DWORD vibration_time;
+ 
+     struct
+     {
+@@ -298,25 +299,22 @@ static BOOL controller_check_caps(struct xinput_controller *controller, HANDLE d
+     return TRUE;
+ }
+ 
+-static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATION *state)
++#define VIBRATION_REFRESH_MS 500
++
++static BOOL vibration_is_active(const XINPUT_VIBRATION *state)
++{
++    return state->wLeftMotorSpeed || state->wRightMotorSpeed;
++}
++
++static void controller_send_vibration(struct xinput_controller *controller, const XINPUT_VIBRATION *state)
+ {
+     ULONG report_len = controller->hid.caps.OutputReportByteLength;
+     PHIDP_PREPARSED_DATA preparsed = controller->hid.preparsed;
+     char *report_buf = controller->hid.output_report_buf;
+-    BOOL ret, update_rumble, update_buzz;
+     USHORT collection;
+     NTSTATUS status;
+     BYTE report_id;
+-
+-    if (!controller->hid.haptics_rumble_caps.UsagePage && !controller->hid.haptics_buzz_caps.UsagePage) return ERROR_SUCCESS;
+-
+-    update_rumble = (controller->vibration.wLeftMotorSpeed != state->wLeftMotorSpeed);
+-    controller->vibration.wLeftMotorSpeed = state->wLeftMotorSpeed;
+-    update_buzz = (controller->vibration.wRightMotorSpeed != state->wRightMotorSpeed);
+-    controller->vibration.wRightMotorSpeed = state->wRightMotorSpeed;
+-
+-    if (!controller->enabled) return ERROR_SUCCESS;
+-    if (!update_rumble && !update_buzz) return ERROR_SUCCESS;
++    BOOL ret;
+ 
+     report_id = controller->hid.haptics_report;
+     status = HidP_InitializeReportForID(HidP_Output, report_id, preparsed, report_buf, report_len);
+@@ -334,17 +332,53 @@ static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATIO
+ 
+     ret = HidD_SetOutputReport(controller->device, report_buf, report_len);
+     if (!ret) WARN("HidD_SetOutputReport failed with error %lu\n", GetLastError());
+-    return 0;
++    controller->vibration_time = GetTickCount();
++}
++
++static DWORD controller_refresh_vibration(struct xinput_controller *controller)
++{
++    DWORD elapsed;
++
++    if (!controller->enabled) return INFINITE;
++    if (!controller->hid.haptics_rumble_caps.UsagePage && !controller->hid.haptics_buzz_caps.UsagePage) return INFINITE;
++    if (!vibration_is_active(&controller->vibration)) return INFINITE;
++
++    elapsed = GetTickCount() - controller->vibration_time;
++    if (elapsed < VIBRATION_REFRESH_MS) return VIBRATION_REFRESH_MS - elapsed;
++
++    controller_send_vibration(controller, &controller->vibration);
++    return VIBRATION_REFRESH_MS;
++}
++
++static DWORD HID_set_state(struct xinput_controller *controller, XINPUT_VIBRATION *state)
++{
++    BOOL update;
++
++    if (!controller->hid.haptics_rumble_caps.UsagePage && !controller->hid.haptics_buzz_caps.UsagePage) return ERROR_SUCCESS;
++
++    update = controller->vibration.wLeftMotorSpeed != state->wLeftMotorSpeed ||
++             controller->vibration.wRightMotorSpeed != state->wRightMotorSpeed;
++    controller->vibration.wLeftMotorSpeed = state->wLeftMotorSpeed;
++    controller->vibration.wRightMotorSpeed = state->wRightMotorSpeed;
++
++    if (!controller->enabled) return ERROR_SUCCESS;
++    if (update)
++    {
++        controller_send_vibration(controller, &controller->vibration);
++        if (vibration_is_active(&controller->vibration)) SetEvent(update_event);
++    }
+ 
+     return ERROR_SUCCESS;
+ }
+ 
+ static void controller_disable(struct xinput_controller *controller)
+ {
+-    XINPUT_VIBRATION state = {0};
++    static const XINPUT_VIBRATION state = {0};
+ 
+     if (!controller->enabled) return;
+-    HID_set_state(controller, &state);
++    if ((controller->hid.haptics_rumble_caps.UsagePage || controller->hid.haptics_buzz_caps.UsagePage) &&
++        vibration_is_active(&controller->vibration))
++        controller_send_vibration(controller, &state);
+     controller->enabled = FALSE;
+ 
+     CancelIoEx(controller->device, &controller->hid.read_ovl);
+@@ -378,11 +412,12 @@ static void controller_enable(struct xinput_controller *controller)
+ {
+     ULONG report_len = controller->hid.caps.InputReportByteLength;
+     char *report_buf = controller->hid.input_report_buf;
+-    XINPUT_VIBRATION state = controller->vibration;
+     BOOL ret;
+ 
+     if (controller->enabled) return;
+-    HID_set_state(controller, &state);
++    if ((controller->hid.haptics_rumble_caps.UsagePage || controller->hid.haptics_buzz_caps.UsagePage) &&
++        vibration_is_active(&controller->vibration))
++        controller_send_vibration(controller, &controller->vibration);
+     controller->enabled = TRUE;
+ 
+     memset(&controller->hid.read_ovl, 0, sizeof(controller->hid.read_ovl));
+@@ -767,7 +802,7 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
+ {
+     struct xinput_controller *devices[XUSER_MAX_COUNT + 1];
+     HANDLE events[XUSER_MAX_COUNT + 1];
+-    DWORD i, count = 1, ret = WAIT_TIMEOUT;
++    DWORD i, count = 1, ret = WAIT_TIMEOUT, timeout = 2000;
+     DEV_BROADCAST_DEVICEINTERFACE_W filter =
+     {
+         .dbcc_size = sizeof(DEV_BROADCAST_DEVICEINTERFACE_W),
+@@ -802,6 +837,7 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
+         if (ret < count - 1) read_controller_state(devices[ret]);
+ 
+         count = 0;
++        timeout = 2000;
+         for (i = 0; i < XUSER_MAX_COUNT; ++i)
+         {
+             if (!controllers[i].device) continue;
+@@ -811,12 +847,13 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
+                 devices[count] = controllers + i;
+                 events[count] = controllers[i].hid.read_event;
+                 count++;
++                timeout = min(timeout, controller_refresh_vibration(controllers + i));
+             }
+             LeaveCriticalSection(&controllers[i].crit);
+         }
+         events[count++] = update_event;
+     }
+-    while ((ret = MsgWaitForMultipleObjectsEx(count, events, 2000, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
++    while ((ret = MsgWaitForMultipleObjectsEx(count, events, timeout, QS_ALLINPUT, MWMO_ALERTABLE)) <= count ||
+             ret == WAIT_TIMEOUT);
+ 
+     ERR("wait failed in the update thread, ret %lu, error %lu\n", ret, GetLastError());
+@@ -1210,13 +1247,34 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetDSoundAudioDeviceGuids(DWORD index, GUID
+ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE type, XINPUT_BATTERY_INFORMATION* battery)
+ {
+     static int once;
++    DWORD ret;
+ 
+-    if (!once++) FIXME("index %lu, type %u, battery %p.\n", index, type, battery);
++    if (!once++) FIXME("index %lu, type %u, battery %p semi-stub!\n", index, type, battery);
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+-    if (!controllers[index].device) return ERROR_DEVICE_NOT_CONNECTED;
+ 
+-    return ERROR_NOT_SUPPORTED;
++    start_update_thread();
++
++    if (!controller_lock(&controllers[index]))
++    {
++        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        return ERROR_DEVICE_NOT_CONNECTED;
++    }
++    if (type == BATTERY_DEVTYPE_GAMEPAD)
++    {
++        battery->BatteryType = BATTERY_TYPE_WIRED;
++        battery->BatteryLevel = BATTERY_LEVEL_FULL;
++        ret = ERROR_SUCCESS;
++    }
++    else
++    {
++        battery->BatteryType = BATTERY_TYPE_DISCONNECTED;
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        ret = ERROR_SUCCESS;
++    }
++    controller_unlock(&controllers[index]);
++    return ret;
+ }
+ 
+ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, DWORD flags, XINPUT_CAPABILITIES_EX *caps)
+@@ -1256,10 +1314,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+         caps->Capabilities.Gamepad.wButtons = XINPUT_BUTTONS_ALL;
+         caps->Capabilities.Gamepad.bLeftTrigger = 0xff;
+         caps->Capabilities.Gamepad.bRightTrigger = 0xff;
+-        caps->Capabilities.Gamepad.sThumbLX = ~0x3f;
+-        caps->Capabilities.Gamepad.sThumbLY = ~0x3f;
+-        caps->Capabilities.Gamepad.sThumbRX = ~0x3f;
+-        caps->Capabilities.Gamepad.sThumbRY = ~0x3f;
++        caps->Capabilities.Gamepad.sThumbLX = (SHORT)0xffff;
++        caps->Capabilities.Gamepad.sThumbLY = (SHORT)0xffff;
++        caps->Capabilities.Gamepad.sThumbRX = (SHORT)0xffff;
++        caps->Capabilities.Gamepad.sThumbRY = (SHORT)0xffff;
+         caps->Capabilities.Vibration.wLeftMotorSpeed = 0xff;
+         caps->Capabilities.Vibration.wRightMotorSpeed = 0xff;
+ 

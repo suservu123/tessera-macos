@@ -1,4 +1,5 @@
 #include "present_internal.hpp"
+#include "fps_anomaly.hpp"
 #import <CoreGraphics/CGGeometry.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPSKeys.h>
@@ -403,6 +404,11 @@ bool present_fg_allowed() {
   return present_app_active() && CACurrentMediaTime() >= g_app_fg_resume_at.load(std::memory_order_acquire);
 }
 
+bool pacing_window_hidden() {
+  ensure_app_lifecycle_observers();
+  return g_win_minimized.load(std::memory_order_acquire) || g_win_occluded.load(std::memory_order_acquire);
+}
+
 std::string pacing_state_text() {
   char b[96];
   snprintf(b, sizeof(b), "app active %d, minimized %d, window hidden %d", (int)g_app_active.load(), (int)g_win_minimized.load(),
@@ -518,6 +524,7 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   const double pace_margin_ms = live_value("D3D12MTL_PACE_MARGIN_MS", 2.5);
 
   const double now = CACurrentMediaTime();
+  if (!S->probe) fps_anomaly_note_present(S->device, now);
   if (S->pace_last > 0.0) {
     const double dt = now - S->pace_last;
     if (dt >= 0.004 && dt <= 0.125) {
@@ -549,7 +556,11 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
       min_dur = std::clamp(S->pace_work_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
     if (fps_limit >= 10.0) {
-      min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));
+      const double disp_hz = present_display_refresh_hz(S);
+      const bool matches_display = (sync_interval == 1u && disp_hz >= 24.0 && std::fabs(fps_limit - disp_hz) <= 1.5);
+      if (!matches_display) {
+        min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));
+      }
     }
   } else if (fps_limit >= 10.0 && present_fg_allowed()) {
 

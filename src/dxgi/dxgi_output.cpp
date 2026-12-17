@@ -227,6 +227,8 @@ public:
   }
 
   HRESULT STDMETHODCALLTYPE WaitForVBlank() override {
+    static auto fn = d3d12_proc<PFN_d3d12mtl_wait_vblank>("d3d12mtl_wait_vblank");
+    if (fn && SUCCEEDED(fn(50u))) return S_OK;
     Sleep(1000 / 120);
     return S_OK;
   }

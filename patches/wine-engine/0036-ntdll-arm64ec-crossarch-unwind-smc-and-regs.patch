@@ -1,0 +1,142 @@
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 005bf44..6074d39 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4543,9 +4543,12 @@ static void load_arm64ec_module(void)
+         NtClose( key );
+     }
+ 
++    if (wcsstr( module, L"crossarch" ) || wcsstr( module, L"CrossArch" ))
++        arm64ec_crossarchitecture = TRUE;
+     if ((status = load_dll( NULL, module, 0, &wm, FALSE )) ||
+         (status = arm64ec_process_init( wm->ldr.DllBase )))
+     {
++        arm64ec_crossarchitecture = FALSE;
+         ERR( "could not load %s, status %lx\n", debugstr_w(module), status );
+         NtTerminateProcess( GetCurrentProcess(), status );
+     }
+diff --git a/dlls/ntdll/ntdll_misc.h b/dlls/ntdll/ntdll_misc.h
+index 1af5c3d..9f9b6cd 100644
+--- a/dlls/ntdll/ntdll_misc.h
++++ b/dlls/ntdll/ntdll_misc.h
+@@ -175,6 +175,7 @@ extern void heap_thread_detach(void);
+ 
+ #ifdef __arm64ec__
+ 
++extern BOOL arm64ec_crossarchitecture;
+ extern NTSTATUS arm64ec_process_init( HMODULE module );
+ extern NTSTATUS arm64ec_thread_init(void);
+ extern IMAGE_ARM64EC_METADATA *arm64ec_get_module_metadata( HMODULE module );
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index 099dbc6..6e05a24 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -63,6 +63,8 @@ static NTSTATUS (WINAPI *pThreadInit)(void);
+ static void     (WINAPI *pThreadTerm)(HANDLE,LONG);
+ static void     (WINAPI *pUpdateProcessorInformation)(SYSTEM_CPU_INFORMATION*);
+ 
++BOOL arm64ec_crossarchitecture = FALSE;
++
+ static BOOLEAN emulated_processor_features[PROCESSOR_FEATURE_MAX];
+ static BYTE KiUserExceptionDispatcher_orig[16]; /* to detect patching */
+ extern void KiUserExceptionDispatcher_thunk(void) asm("EXP+#KiUserExceptionDispatcher");
+@@ -101,6 +103,26 @@ static inline void leave_syscall_callback(void)
+     }
+ }
+ 
++static void flush_instruction_cache( const void *addr, SIZE_T size )
++{
++    const char *ptr = addr, *end = ptr + size;
++    MEMORY_BASIC_INFORMATION info;
++
++    if (pBTCpu64FlushInstructionCache) pBTCpu64FlushInstructionCache( addr, size );
++    if (!arm64ec_crossarchitecture || !pNotifyMemoryProtect) return;
++    while (ptr < end && !NtQueryVirtualMemory( GetCurrentProcess(), ptr, MemoryBasicInformation, &info, sizeof(info), NULL ))
++    {
++        const char *next = min( (const char *)info.BaseAddress + info.RegionSize, end );
++
++        if (info.Type == MEM_MAPPED && (info.Protect == PAGE_EXECUTE || info.Protect == PAGE_EXECUTE_READ))
++        {
++            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, FALSE, 0 );
++            pNotifyMemoryProtect( (void *)ptr, next - ptr, info.Protect, TRUE, STATUS_SUCCESS );
++        }
++        ptr = next;
++    }
++}
++
+ /**********************************************************************
+  *           create_cross_process_work_list
+  */
+@@ -687,8 +709,8 @@ NTSTATUS SYSCALL_API NtFlushInstructionCache( HANDLE process, const void *addr,
+     {
+         if (!RtlIsCurrentProcess( process ))
+             send_cross_process_notification( process, CrossProcessFlushCache, addr, size, 0 );
+-        else if (pBTCpu64FlushInstructionCache)
+-            pBTCpu64FlushInstructionCache( addr, size );
++        else
++            flush_instruction_cache( addr, size );
+         leave_syscall_callback();
+     }
+     return status;
+@@ -867,6 +889,21 @@ NTSTATUS SYSCALL_API NtReadFile( HANDLE handle, HANDLE event, PIO_APC_ROUTINE ap
+     return status;
+ }
+ 
++static void keep_native_registers( HANDLE handle, ARM64_NT_CONTEXT *arm_ctx )
++{
++    ARM64_NT_CONTEXT cur = { .ContextFlags = CONTEXT_ARM64_FULL };
++
++    if (handle == GetCurrentThread()) return;
++    if (syscall_NtGetContextThread( handle, &cur )) return;
++    if ((arm_ctx->ContextFlags & CONTEXT_ARM64_CONTROL) == CONTEXT_ARM64_CONTROL && arm_ctx->Pc != cur.Pc) return;
++    arm_ctx->X13 = cur.X13;
++    arm_ctx->X14 = cur.X14;
++    arm_ctx->X23 = cur.X23;
++    arm_ctx->X24 = cur.X24;
++    arm_ctx->X28 = cur.X28;
++    memcpy( arm_ctx->V + 16, cur.V + 16, 16 * sizeof(cur.V[0]) );
++}
++
+ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
+ {
+     ARM64_NT_CONTEXT arm_ctx;
+@@ -891,6 +928,7 @@ NTSTATUS SYSCALL_API NtSetContextThread( HANDLE handle, const CONTEXT *context )
+ #else
+     context_x64_to_arm( &arm_ctx, (ARM64EC_NT_CONTEXT *)context );
+ #endif
++    keep_native_registers( handle, &arm_ctx );
+     return syscall_NtSetContextThread( handle, &arm_ctx );
+ }
+ 
+@@ -1059,8 +1097,7 @@ void WINAPI ProcessPendingCrossProcessEmulatorWork(void)
+                                   entry->id == CrossProcessPostVirtualProtect, entry->args[1] );
+             break;
+         case CrossProcessFlushCache:
+-            if (!pBTCpu64FlushInstructionCache) break;
+-            pBTCpu64FlushInstructionCache( (void *)entry->addr, entry->size );
++            flush_instruction_cache( (void *)entry->addr, entry->size );
+             break;
+         case CrossProcessFlushCacheHeavy:
+             if (!pFlushInstructionCacheHeavy) break;
+@@ -1379,10 +1416,20 @@ static void dispatch_syscall( ARM64_NT_CONTEXT *context )
+ static void * __attribute__((used)) prepare_exception_arm64ec( EXCEPTION_RECORD *rec, union ARM64EC_NT_XCONTEXT *context, ARM64_NT_CONTEXT *arm_ctx )
+ {
+     CONTEXT_EX *xctx;
+-    if (rec->ExceptionCode == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
++    NTSTATUS code = rec->ExceptionCode;
++
++    if (code == STATUS_EMULATION_SYSCALL) dispatch_syscall( arm_ctx );
+     RtlInitializeExtendedContext( context, ctx_flags_arm_to_x64( arm_ctx->ContextFlags ), &xctx );
+     context_arm_to_x64( &context->context, arm_ctx );
+     if (pResetToConsistentState) pResetToConsistentState( rec, &context->context.AMD64_Context, arm_ctx );
++    if (code == STATUS_GUARD_PAGE_VIOLATION && rec->ExceptionCode == STATUS_ACCESS_VIOLATION) rec->ExceptionCode = code;
++    if (arm_ctx->Pc != context->context.Pc)
++    {
++        ULONG flags = arm_ctx->ContextFlags;
++
++        context_x64_to_arm( arm_ctx, &context->context );
++        arm_ctx->ContextFlags = flags;
++    }
+     /* call x64 dispatcher if the thunk or the function pointer was modified */
+     if (pWow64PrepareForException || memcmp( KiUserExceptionDispatcher_thunk, KiUserExceptionDispatcher_orig,
+                                              sizeof(KiUserExceptionDispatcher_orig) ))

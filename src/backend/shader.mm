@@ -5463,6 +5463,8 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   RootSignature::SidecarRootSig *cs_sc_info = nullptr;
   std::vector<uint8_t> sc_cs_dxil, sc_cs_buf, sc_cs_buf2, sc_cs_fb, a64_cs_buf, cl_cs_buf;
   bool cs_has_coherent_loop = false;
+  const bool cs_used_a64_emu = use_cs && use_cs_size && emulate_atomic64(d) && d->apple_family < 9 &&
+                               dxil_uses_i64_atomics(use_cs, use_cs_size);
   if (use_cs && use_cs_size && rs && conformance_sidecar_enabled()) {
     const bool want_dsc = dxil_needs_desc_sidecar(use_cs, use_cs_size);
     const bool want_smp = dxil_needs_sampler_sidecar(use_cs, use_cs_size);
@@ -5581,7 +5583,7 @@ uint32_t pso_create_compute_now(d3dmtl_compute_pso_create *a) {
   auto *P = new Pipeline;
   P->compute = pso;
   P->threads = MTLSizeMake(threads[0], threads[1], threads[2]);
-  P->cs_coherent_loop = cs_has_coherent_loop;
+  P->cs_coherent_loop = cs_has_coherent_loop || cs_used_a64_emu;
   if (cs_sc_info) {
     P->uses_sidecar = true;
     P->sc_layout = cs_sc_info->layout;
@@ -6157,6 +6159,11 @@ void AsyncPso::destroy_async() {
     on_pso_job_finished(prev_in_flight == 1);
   }
   delete r;
+}
+
+void pso_promote_if_pending(Pipeline *p) {
+  if (!p || !p->async || p->async->ready()) return;
+  pso_pool().promote_urgent(p->async);
 }
 
 Pipeline *resolve_pso(Pipeline *p, bool can_skip) {

@@ -1,6 +1,6 @@
 # Hướng dẫn chơi game Steam bằng Tessera-macos (tiếng Việt)
 
-Tessera-macos (tên cũ dx12-metal) là **một** Steam tool duy nhất, tự nhận game dùng API nào rồi chọn đường chạy:
+Tessera-macos (**DirectX / Vulkan → Metal 4**) là **một** Steam tool duy nhất, tự nhận game dùng API nào rồi chọn đường chạy:
 
 | Game dùng | Chạy bằng |
 |---|---|

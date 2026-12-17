@@ -6,9 +6,11 @@
 /third_party/DirectX-Headers/
 /third_party/dxc-src/
 /third_party/mtld3d/
-# local R&D sandbox (kept locally, not pushed)
+# local R&D sandbox & agent notes (kept locally, not pushed)
 /experiment/
 /.codegraph/
+/CLAUDE.md
+.rust-anything/
 **/__pycache__/
 *.pyc
 .DS_Store

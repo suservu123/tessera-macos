@@ -293,6 +293,11 @@ for a in "$@"; do
         -dxm-profile-ms=*) export D3D12MTL_PROFILE=1 D3D12MTL_PROFILE_MS=${a#*=}; D3D12METAL_LOG=1 ;;
         -dxm-no-shader-cache) export D3D12MTL_NO_SHADER_CACHE=1 ;;
         -dxm-no-typed-offset) export D3D12MTL_TYPED_OFFSET=0 ;;
+        -dxm-no-chromium-fix) D3D12METAL_CHROMIUM_FIX=0 ;;
+        -dxm-no-backlight-guard) D3D12METAL_BACKLIGHT_GUARD=0 ;;
+        -dxm-report) D3D12METAL_REPORT=1 ;;
+        -dxm-vram-cap=*) export D3D12MTL_VRAM_CAP_PCT=${a#-dxm-vram-cap=} ;;
+        -dxm-fkeys=*) export WINEMAC_FKEYS=${a#-dxm-fkeys=} ;;
         -dxm-skip=*) export D3D12MTL_SKIP=${a#*=} ;;
         -dxm-no-fsync) export PROTON_NO_FSYNC=1 WINEDXMSYNC=0; D3D12METAL_DXMSYNC=0 ;;
         -dxm-dxmsync) D3D12METAL_DXMSYNC=1 ;;
@@ -978,7 +983,79 @@ with open(sys.argv[1], "rb") as f:
         # this script, so it still sees the game as running until it exits.
         compat=${STEAM_COMPAT_DATA_PATH:-"$HOME/Library/Application Support/Steam/steamapps/compatdata/$appid"}
         wineserver=${WINE_INSTALL:-$STOCK}/bin/wineserver
-        cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; }
+        saved_backlight=""
+        save_display_backlight() {
+            [ "${D3D12METAL_BACKLIGHT_GUARD:-1}" = 0 ] && return 0
+            saved_backlight=$("$PY" -c '
+import ctypes
+try:
+    ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    did = cg.CGMainDisplayID()
+    b = ctypes.c_float(-1.0)
+    if ds.DisplayServicesGetBrightness(did, ctypes.byref(b)) == 0 and b.value > 0.05:
+        print(f"{b.value:.3f}")
+except Exception:
+    pass
+' 2>/dev/null || true)
+        }
+        restore_display_backlight() {
+            [ "${D3D12METAL_BACKLIGHT_GUARD:-1}" = 0 ] && return 0
+            "$PY" - "${saved_backlight:-0.6}" <<'PYEOF' 2>/dev/null || true
+import sys, ctypes
+try:
+    want = float(sys.argv[1]) if len(sys.argv) > 1 and sys.argv[1] else 0.6
+    if want < 0.15 or want > 1.0:
+        want = 0.6
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    ds = ctypes.CDLL("/System/Library/PrivateFrameworks/DisplayServices.framework/DisplayServices")
+    cd = ctypes.CDLL("/System/Library/PrivateFrameworks/CoreDisplay.framework/CoreDisplay")
+    did = cg.CGMainDisplayID()
+    cg.CGDisplayIsAsleep.argtypes = [ctypes.c_uint32]
+    cg.CGDisplayIsAsleep.restype = ctypes.c_int
+    if cg.CGDisplayIsAsleep(did) != 0:
+        sys.exit(0)
+    b = ctypes.c_float(-1.0)
+    if ds.DisplayServicesGetBrightness(did, ctypes.byref(b)) == 0 and b.value <= 0.002:
+        cd.CoreDisplay_Display_GetUserBrightness.argtypes = [ctypes.c_uint32]
+        cd.CoreDisplay_Display_GetUserBrightness.restype = ctypes.c_double
+        ub = cd.CoreDisplay_Display_GetUserBrightness(did)
+        if ub > 0.05:
+            ds.DisplayServicesSetBrightness.argtypes = [ctypes.c_uint32, ctypes.c_float]
+            ds.DisplayServicesSetBrightness(did, ctypes.c_float(want))
+except Exception:
+    pass
+PYEOF
+        }
+        detect_chromium_args() {
+            [ "${D3D12METAL_CHROMIUM_FIX:-1}" = 0 ] && return 0
+            local exe="${1:-}"
+            [ -n "$exe" ] || return 0
+            local gdir
+            gdir="$(dirname "$exe")"
+            local is_chrom=0 is_old=0
+            if [ -f "$gdir/nw.dll" ] || [ -f "$gdir/nw_elf.dll" ] || [ -f "$gdir/resources/app.asar" ] || \
+               [ -f "$gdir/resources/default_app.asar" ] || \
+               { [ -f "$gdir/libEGL.dll" ] && [ -f "$gdir/v8_context_snapshot.bin" ]; } || \
+               { [ -f "$gdir/libEGL.dll" ] && [ -f "$gdir/node.dll" ]; }; then
+                is_chrom=1
+                if [ ! -f "$gdir/v8_context_snapshot.bin" ] && { [ -f "$gdir/nw.dll" ] || [ -f "$gdir/node.dll" ]; }; then
+                    is_old=1
+                fi
+            fi
+            [ "$is_chrom" = 1 ] || return 0
+            case " $* " in
+                *" --in-process-gpu "*) ;;
+                *) extra+=(--in-process-gpu) ;;
+            esac
+            if [ "$is_old" = 1 ]; then
+                case " $* " in
+                    *" --disable-direct-composition "*) ;;
+                    *) extra+=(--disable-direct-composition) ;;
+                esac
+            fi
+        }
+        cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; restore_display_backlight; }
         # V10: stream-safe auto-detection — if OBS/Moonlight/Sunshine is running and user did not
         # explicitly pass -dxm-capture, turn off display capture so screen recorders don't see black frames.
         if [ -z "${D3D12METAL_CAPTURE+x}" ] && pgrep -qiE '^(OBS|obs|Moonlight|sunshine)$' 2>/dev/null; then
@@ -1097,6 +1174,8 @@ with open(sys.argv[1], "rb") as f:
             exit 127
         fi
         export PROTIUM_NO_BG_PYTHON=${PROTIUM_NO_BG_PYTHON:-1}
+        save_display_backlight
+        detect_chromium_args "$@"
         trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; cleanup; exit 143' TERM INT HUP
         "$LAUNCH" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
@@ -1111,6 +1190,11 @@ with open(sys.argv[1], "rb") as f:
         fi
         # Steam's "Stop" kills this script; a game that quits by itself ends up here
         cleanup
+        if [ "${D3D12METAL_REPORT:-0}" = 1 ]; then
+            rep_script="$SCRIPT_DIR/../../tools/dxm_report.sh"
+            [ -x "$rep_script" ] || rep_script="/Users/huuvu/dx12-metal/tools/dxm_report.sh"
+            [ -x "$rep_script" ] && "$rep_script" "${SteamAppId:-${STEAM_COMPAT_APP_ID:-unknown}}" >/dev/null 2>&1 || true
+        fi
         # M5: asynchronous shader/PSO cache LRU trim after game exit (throttled to once per 24h, native only).
         if [ "${D3D12METAL_CACHE_MAX_GB:-4}" != 0 ] && [ -x "$TESSERA_TOOLS" ]; then
             gc_stamp="$HOME/Library/Caches/d3d12mtl/.gc_stamp"

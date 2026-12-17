@@ -172,5 +172,6 @@ typedef HRESULT(WINAPI *PFN_d3d12mtl_create_swapchain_composition)(IUnknown *que
 typedef BOOL(WINAPI *PFN_d3d12mtl_hwnd_flip_acquire)(HWND hwnd);
 typedef void(WINAPI *PFN_d3d12mtl_hwnd_flip_release)(HWND hwnd);
 typedef HRESULT(WINAPI *PFN_d3d12mtl_adapter_info)(d3dmtl_device_create *out);
+typedef HRESULT(WINAPI *PFN_d3d12mtl_wait_vblank)(uint32_t timeout_ms);
 
 }

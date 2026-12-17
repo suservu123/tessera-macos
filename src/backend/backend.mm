@@ -1,6 +1,10 @@
 #include "backend.hpp"
 #include "ps_rootconst_spec.hpp"
 #include "memory_keeper.hpp"
+#include "pso_batch_promote.hpp"
+#include "dead_draw_elide.hpp"
+#include "rt_pool.hpp"
+#include "vblank_sync.hpp"
 #import <IOKit/IOKitLib.h>
 #include "dxr_pipeline.hpp"
 #include "depth_bounds.hpp"
@@ -499,6 +503,8 @@ public:
         if (s->texture != 0 && s->texture != gfx_.vrs_image) { g_render_block_op[D3DMTL_CMD_SET_SHADING_RATE_IMAGE]++; return false; }
         break;
       }
+      case D3DMTL_CMD_NOP:
+        break;
       case D3DMTL_CMD_DISCARD: {
         auto *dc = reinterpret_cast<const d3dmtl_cmd_discard *>(h);
         if (dc->texture) {
@@ -1697,6 +1703,8 @@ private:
       if (!c->texture) { gfx_.vrs_img_va = 0; gfx_.vrs_img_row = 0; }
       break;
     }
+    case D3DMTL_CMD_NOP:
+      break;
     case D3DMTL_CMD_SET_PREDICATION: {
       auto *c = reinterpret_cast<const d3dmtl_cmd_set_predication *>(h);
       if (pred_va_ != c->va || pred_op_ != c->op || pred_enabled_ != (c->enabled != 0 && c->va != 0))
@@ -9570,6 +9578,12 @@ static std::string pso_cache_prog_key() {
 extern "C" NSString *MTLGetShaderCachePath(void) __attribute__((weak_import));
 
 static std::string pso_archive_base_dir() {
+  if (const char *e = getenv("D3D12MTL_CACHE_DIR"); e && *e) {
+    std::string dir = std::string(e) + "/archives";
+    [[NSFileManager defaultManager] createDirectoryAtPath:@(dir.c_str())
+                              withIntermediateDirectories:YES attributes:nil error:nil];
+    return dir;
+  }
   if (MTLGetShaderCachePath != nullptr) {
     NSString *mp = MTLGetShaderCachePath();
     if (mp && mp.length > 0) {
@@ -9580,8 +9594,7 @@ static std::string pso_archive_base_dir() {
     }
   }
   std::string base;
-  if (const char *e = getenv("D3D12MTL_CACHE_DIR")) base = e;
-  else if (const char *h = getenv("HOME")) base = std::string(h) + "/Library/Caches/d3d12mtl";
+  if (const char *h = getenv("HOME")) base = std::string(h) + "/Library/Caches/d3d12mtl";
   else return {};
   std::string dir = base + "/archives";
   [[NSFileManager defaultManager] createDirectoryAtPath:@(dir.c_str())
@@ -11352,6 +11365,9 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
   trace::poll();
   trace::add("S %.6f %p %u %llu", timer.t0, (void *)q, a->count, (unsigned long long)trace::tid());
   q->throttle();
+  const auto *in_streams = reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams);
+  pso_promote_stream_batch(in_streams, a->count);
+  dead_draw_elide_streams(in_streams, a->count);
   uint64_t stream_bytes = 1;
   for (uint32_t i = 0; i < a->count; i++) stream_bytes += reinterpret_cast<const d3dmtl_stream *>((uintptr_t)a->streams)[i].size;
   const double chunk_us = live_value_impl("D3D12MTL_CHUNK_US", -1.0);
@@ -12115,6 +12131,7 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
       vrs_device_cleanup(d);
       tess_ref_device_cleanup(d);
       memory_keeper_destroy_device(d);
+      rt_pool_shutdown_device(d);
       delete d;
       return D3DMTL_OK;
     }
@@ -12174,6 +12191,10 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
     case D3DMTL_CALL_ON12_EXPORT_FENCE: {
       auto *ex = (d3dmtl_on12_export_fence *)params;
       return on12_export_fence(dev(ex->device), ex, resolve_event(ex->event));
+    }
+    case D3DMTL_CALL_WAIT_VBLANK: {
+      const uint32_t timeout_ms = params ? *(const uint32_t *)params : 50u;
+      return vblank_wait_next(timeout_ms);
     }
     case D3DMTL_CALL_ROOTSIG_CREATE: return rootsig_create((d3dmtl_rootsig_create *)params);
     case D3DMTL_CALL_ROOTSIG_DESTROY: return rootsig_destroy((d3dmtl_handle_arg *)params);

@@ -1,0 +1,291 @@
+diff --git a/dlls/winemac.drv/cocoa_app.m b/dlls/winemac.drv/cocoa_app.m
+index 8461d29..78509fc 100644
+--- a/dlls/winemac.drv/cocoa_app.m
++++ b/dlls/winemac.drv/cocoa_app.m
+@@ -367,6 +367,7 @@ - (id) init
+             }
+ 
+             [self setupObservations];
++            [self startControllerGestures];
+ 
+             keyboardType = LMGetKbdType();
+ 
+@@ -1866,6 +1867,42 @@ - (void) handleMouselookMove:(NSEvent*)anEvent
+        process allowed mouselook unless WINEMAC_MOUSELOOK_RAW=0.  The
+        framework is loaded at run time, so the driver links as before and
+        falls back to pointer events without it. */
++    - (void) disableControllerSystemGestures:(GCController*)controller
++    {
++        if (!controller) return;
++        if (@available(macOS 11.3, *))
++        {
++            GCPhysicalInputProfile* profile = [controller physicalInputProfile];
++            NSDictionary<NSString*, GCControllerButtonInput*>* buttons = [profile buttons];
++            for (NSString* name in buttons)
++            {
++                GCControllerButtonInput* button = [buttons objectForKey:name];
++                if ([button respondsToSelector:@selector(isBoundToSystemGesture)] &&
++                    [button isBoundToSystemGesture])
++                    [button setPreferredSystemGestureState:GCSystemGestureStateDisabled];
++            }
++        }
++    }
++
++    - (void) startControllerGestures
++    {
++        static BOOL observing_controllers;
++        NSNotificationCenter* center;
++        Class controllerClass;
++
++        if (!disable_controller_gestures || observing_controllers) return;
++        controllerClass = NSClassFromString(@"GCController");
++        if (!controllerClass) return;
++        observing_controllers = TRUE;
++
++        center = [NSNotificationCenter defaultCenter];
++        [center addObserverForName:GCControllerDidConnectNotification object:nil
++                             queue:[NSOperationQueue mainQueue]
++                        usingBlock:^(NSNotification* note){ [self disableControllerSystemGestures:note.object]; }];
++        for (GCController* controller in [controllerClass controllers])
++            [self disableControllerSystemGestures:controller];
++    }
++
+     - (void) startRawInput
+     {
+         const char* setting = getenv("WINEMAC_MOUSELOOK_RAW");
+@@ -2584,6 +2621,9 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+     {
+         WineWindow* window;
+ 
++        if (!scroll_momentum && [theEvent momentumPhase] != NSEventPhaseNone)
++            return;
++
+         if (mouseCaptureWindow)
+             window = mouseCaptureWindow;
+         else
+@@ -2625,104 +2665,98 @@ - (void) handleScrollWheel:(NSEvent*)theEvent
+                 event->mouse_scroll.time_ms = [self ticksForEventTime:[theEvent timestamp]];
+                 event->mouse_scroll.no_move = mouselookWindow != nil;
+ 
+-                if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
++                if (!CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous) &&
++                    !mac_style_scroll_wheel)
+                 {
+-                    continuous = TRUE;
+-
+-                    /* Continuous scroll wheel events come from high-precision scrolling
+-                       hardware like Apple's Magic Mouse, Mighty Mouse, and trackpads.
+-                       For these, we can get more precise data from the CGEvent API. */
+-                    /* Axis 1 is vertical, axis 2 is horizontal. */
+-                    x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
+-                    y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
+-                }
+-                else
+-                {
+-                    double pixelsPerLine = 10;
+-                    CGEventSourceRef source;
++                    double dx = [theEvent deltaX], dy = [theEvent deltaY];
+ 
+-                    /* The non-continuous values are in units of "lines", not pixels. */
+-                    if ((source = CGEventCreateSourceFromEvent(cgevent)))
++                    if (([theEvent modifierFlags] & NSEventModifierFlagShift) && !dy && dx)
++                    {
++                        dy = dx;
++                        dx = 0;
++                    }
++                    if ([theEvent isDirectionInvertedFromDevice])
+                     {
+-                        pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
+-                        CFRelease(source);
++                        dx = -dx;
++                        dy = -dy;
+                     }
+ 
+-                    x = pixelsPerLine * [theEvent deltaX];
+-                    y = pixelsPerLine * [theEvent deltaY];
++                    event->mouse_scroll.x_scroll = dx > 0 ? -120 : dx < 0 ? 120 : 0;
++                    event->mouse_scroll.y_scroll = dy > 0 ? 120 : dy < 0 ? -120 : 0;
+                 }
++                else
++                {
++                    if (CGEventGetIntegerValueField(cgevent, kCGScrollWheelEventIsContinuous))
++                    {
++                        continuous = TRUE;
++                        x = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis2);
++                        y = CGEventGetDoubleValueField(cgevent, kCGScrollWheelEventPointDeltaAxis1);
++                    }
++                    else
++                    {
++                        double pixelsPerLine = 10;
++                        CGEventSourceRef source;
+ 
+-                /* Mac: negative is right or down, positive is left or up.
+-                   Win32: negative is left or down, positive is right or up.
+-                   So, negate the X scroll value to translate. */
+-                x = -x;
++                        if ((source = CGEventCreateSourceFromEvent(cgevent)))
++                        {
++                            pixelsPerLine = CGEventSourceGetPixelsPerLine(source);
++                            CFRelease(source);
++                        }
+ 
+-                /* The x,y values so far are in pixels.  Win32 expects to receive some
+-                   fraction of WHEEL_DELTA == 120.  By my estimation, that's roughly
+-                   6 times the pixel value. */
+-                x *= 6;
+-                y *= 6;
++                        x = pixelsPerLine * [theEvent deltaX];
++                        y = pixelsPerLine * [theEvent deltaY];
++                    }
+ 
+-                if (use_precise_scrolling)
+-                {
+-                    event->mouse_scroll.x_scroll = x;
+-                    event->mouse_scroll.y_scroll = y;
++                    x = -x;
++                    x *= 6;
++                    y *= 6;
+ 
+-                    if (!continuous)
++                    if (use_precise_scrolling)
+                     {
+-                        /* For non-continuous "clicky" wheels, if there was any motion, make
+-                           sure there was at least WHEEL_DELTA motion.  This is so, at slow
+-                           speeds where the system's acceleration curve is actually reducing the
+-                           scroll distance, the user is sure to get some action out of each click.
+-                           For example, this is important for rotating though weapons in a
+-                           first-person shooter. */
+-                        if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
+-                            event->mouse_scroll.x_scroll = 120;
+-                        else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
+-                            event->mouse_scroll.x_scroll = -120;
+-
+-                        if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
+-                            event->mouse_scroll.y_scroll = 120;
+-                        else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
+-                            event->mouse_scroll.y_scroll = -120;
++                        event->mouse_scroll.x_scroll = x;
++                        event->mouse_scroll.y_scroll = y;
++
++                        if (!continuous)
++                        {
++                            if (0 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 120)
++                                event->mouse_scroll.x_scroll = 120;
++                            else if (-120 < event->mouse_scroll.x_scroll && event->mouse_scroll.x_scroll < 0)
++                                event->mouse_scroll.x_scroll = -120;
++
++                            if (0 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 120)
++                                event->mouse_scroll.y_scroll = 120;
++                            else if (-120 < event->mouse_scroll.y_scroll && event->mouse_scroll.y_scroll < 0)
++                                event->mouse_scroll.y_scroll = -120;
++                        }
+                     }
+-                }
+-                else
+-                {
+-                    /* If it's been a while since the last scroll event or if the scrolling has
+-                       reversed direction, reset the accumulated scroll value. */
+-                    if ([theEvent timestamp] - lastScrollTime > 1)
+-                        accumScrollX = accumScrollY = 0;
+                     else
+                     {
+-                        /* The accumulated scroll value is in the opposite direction/sign of the last
+-                           scroll.  That's because it's the "debt" resulting from over-scrolling in
+-                           that direction.  We accumulate by adding in the scroll amount and then, if
+-                           it has the same sign as the scroll value, we subtract any whole or partial
+-                           WHEEL_DELTAs, leaving it 0 or the opposite sign.  So, the user switched
+-                           scroll direction if the accumulated debt and the new scroll value have the
+-                           same sign. */
+-                        if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
+-                            accumScrollX = 0;
+-                        if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
+-                            accumScrollY = 0;
++                        if ([theEvent timestamp] - lastScrollTime > 1)
++                            accumScrollX = accumScrollY = 0;
++                        else
++                        {
++                            if ((accumScrollX < 0 && x < 0) || (accumScrollX > 0 && x > 0))
++                                accumScrollX = 0;
++                            if ((accumScrollY < 0 && y < 0) || (accumScrollY > 0 && y > 0))
++                                accumScrollY = 0;
++                        }
++                        lastScrollTime = [theEvent timestamp];
++
++                        accumScrollX += x;
++                        accumScrollY += y;
++
++                        if (accumScrollX > 0 && x > 0)
++                            event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
++                        if (accumScrollX < 0 && x < 0)
++                            event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
++                        if (accumScrollY > 0 && y > 0)
++                            event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
++                        if (accumScrollY < 0 && y < 0)
++                            event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
++
++                        accumScrollX -= event->mouse_scroll.x_scroll;
++                        accumScrollY -= event->mouse_scroll.y_scroll;
+                     }
+-                    lastScrollTime = [theEvent timestamp];
+-
+-                    accumScrollX += x;
+-                    accumScrollY += y;
+-
+-                    if (accumScrollX > 0 && x > 0)
+-                        event->mouse_scroll.x_scroll = 120 * ceil(accumScrollX / 120);
+-                    if (accumScrollX < 0 && x < 0)
+-                        event->mouse_scroll.x_scroll = 120 * -ceil(-accumScrollX / 120);
+-                    if (accumScrollY > 0 && y > 0)
+-                        event->mouse_scroll.y_scroll = 120 * ceil(accumScrollY / 120);
+-                    if (accumScrollY < 0 && y < 0)
+-                        event->mouse_scroll.y_scroll = 120 * -ceil(-accumScrollY / 120);
+-
+-                    accumScrollX -= event->mouse_scroll.x_scroll;
+-                    accumScrollY -= event->mouse_scroll.y_scroll;
+                 }
+ 
+                 if (event->mouse_scroll.x_scroll || event->mouse_scroll.y_scroll)
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 174930c..11a0fbe 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -124,6 +124,9 @@
+ extern bool use_confinement_cursor_clipping;
+ extern bool cursor_clipping_locks_windows;
+ extern bool use_precise_scrolling;
++extern bool mac_style_scroll_wheel;
++extern bool scroll_momentum;
++extern bool disable_controller_gestures;
+ extern int gl_surface_mode;
+ extern CFDictionaryRef localized_strings;
+ extern bool retina_enabled;  /* Whether Retina mode is enabled via registry setting. */
+diff --git a/dlls/winemac.drv/macdrv_main.c b/dlls/winemac.drv/macdrv_main.c
+index 9096c21..dcdff83 100644
+--- a/dlls/winemac.drv/macdrv_main.c
++++ b/dlls/winemac.drv/macdrv_main.c
+@@ -58,6 +58,9 @@ bool allow_immovable_windows = true;
+ bool use_confinement_cursor_clipping = true;
+ bool cursor_clipping_locks_windows = true;
+ bool use_precise_scrolling = true;
++bool mac_style_scroll_wheel = false;
++bool scroll_momentum = false;
++bool disable_controller_gestures = true;
+ bool mouselook_allowed = false;
+ char mouselook_process[64];
+ struct macdrv_input_stats macdrv_input_stats;
+@@ -416,6 +419,15 @@ static void setup_options(void)
+     if (!get_config_key(hkey, appkey, "UsePreciseScrolling", buffer, sizeof(buffer)))
+         use_precise_scrolling = IS_OPTION_TRUE(buffer[0]);
+ 
++    if (!get_config_key(hkey, appkey, "MacStyleScrollWheel", buffer, sizeof(buffer)))
++        mac_style_scroll_wheel = IS_OPTION_TRUE(buffer[0]);
++
++    if (!get_config_key(hkey, appkey, "ScrollMomentum", buffer, sizeof(buffer)))
++        scroll_momentum = IS_OPTION_TRUE(buffer[0]);
++
++    if (!get_config_key(hkey, appkey, "DisableControllerGestures", buffer, sizeof(buffer)))
++        disable_controller_gestures = IS_OPTION_TRUE(buffer[0]);
++
+     if (!get_config_key(hkey, appkey, "OpenGLSurfaceMode", buffer, sizeof(buffer)))
+     {
+         static const WCHAR transparentW[] = {'t','r','a','n','s','p','a','r','e','n','t',0};

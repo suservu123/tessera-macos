@@ -77,8 +77,8 @@ fi
 if [ "$DO_ENGINE" = 1 ]; then
     for p in "$REPO"/patches/wine-engine/*.patch; do
         [ -f "$p" ] || continue
-        # 0018/0022/0025/0026 build on mouselook/DualSense patches; skip if --engine-only
-        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]] || [[ "$(basename "$p")" == 0025-* ]] || [[ "$(basename "$p")" == 0026-* ]]; }; then
+        # 0018/0022/0025/0026/0037/0038/0040 build on mouselook/DualSense patches; skip if --engine-only
+        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]] || [[ "$(basename "$p")" == 0025-* ]] || [[ "$(basename "$p")" == 0026-* ]] || [[ "$(basename "$p")" == 0037-* ]] || [[ "$(basename "$p")" == 0038-* ]] || [[ "$(basename "$p")" == 0040-* ]]; }; then
             continue
         fi
         PATCHES+=("$p")
@@ -151,16 +151,22 @@ fi
 if [ "$DO_ENGINE" = 1 ]; then
     UNIX_TARGETS+=(
         dlls/ntdll/ntdll.so
+        dlls/win32u/win32u.so
         dlls/winemac.drv/winemac.so
+        dlls/mountmgr.sys/mountmgr.so
     )
     BIN_TARGETS+=(
         server/wineserver
     )
     PE_TARGETS+=(
+        dlls/ntdll/aarch64-windows/ntdll.dll
         dlls/kernelbase/aarch64-windows/kernelbase.dll
         dlls/kernel32/aarch64-windows/kernel32.dll
         dlls/dwrite/aarch64-windows/dwrite.dll
         dlls/directmanipulation/aarch64-windows/directmanipulation.dll
+        dlls/mountmgr.sys/aarch64-windows/mountmgr.sys
+        dlls/windows.gaming.input/aarch64-windows/windows.gaming.input.dll
+        dlls/windows.networking.connectivity/aarch64-windows/windows.networking.connectivity.dll
     )
 fi
 
@@ -190,8 +196,10 @@ if [ -n "$ARM64EC_BUILD_DIR" ] && [ -d "$ARM64EC_BUILD_DIR" ] && [ "${#PE_TARGET
     NON_PE_TARGETS=($(printf '%s\n' "${UNIX_TARGETS[@]}" ${BIN_TARGETS[@]+"${BIN_TARGETS[@]}"} | awk 'NF && !seen[$0]++'))
     DEDUP_PE_TARGETS=($(printf '%s\n' "${PE_TARGETS[@]}" | awk 'NF && !seen[$0]++'))
     say "Building ${#NON_PE_TARGETS[@]} Unix/bin Wine modules in $BUILD_DIR (-j$JOBS)"
+    make -C "$BUILD_DIR" Makefile >/dev/null
     make -C "$BUILD_DIR" -j"$JOBS" "${NON_PE_TARGETS[@]}"
     say "Building ${#DEDUP_PE_TARGETS[@]} ARM64X PE Wine modules in $ARM64EC_BUILD_DIR (-j$JOBS)"
+    make -C "$ARM64EC_BUILD_DIR" Makefile >/dev/null
     make -C "$ARM64EC_BUILD_DIR" -j"$JOBS" "${DEDUP_PE_TARGETS[@]}"
 else
     say "Building ${#ALL_TARGETS[@]} Wine modules in $BUILD_DIR (-j$JOBS)"

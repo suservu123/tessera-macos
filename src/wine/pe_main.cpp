@@ -133,6 +133,7 @@ const X64FrontendTable *x64_frontend() {
     RESOLVE_X64(d3d12mtl_hwnd_flip_acquire);
     RESOLVE_X64(d3d12mtl_hwnd_flip_release);
     RESOLVE_X64(d3d12mtl_adapter_info);
+    RESOLVE_X64(d3d12mtl_wait_vblank);
     RESOLVE_X64(d3d12mtl_set_output_color_space);
     RESOLVE_X64(d3d12mtl_set_reflex_latency);
     RESOLVE_X64(d3d12mtl_get_present_hold_us);

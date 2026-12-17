@@ -30,6 +30,7 @@ struct X64FrontendTable {
   BOOL(WINAPI *pd3d12mtl_hwnd_flip_acquire)(HWND);
   void(WINAPI *pd3d12mtl_hwnd_flip_release)(HWND);
   HRESULT(WINAPI *pd3d12mtl_adapter_info)(d3dmtl_device_create *);
+  HRESULT(WINAPI *pd3d12mtl_wait_vblank)(uint32_t);
   void(WINAPI *pd3d12mtl_set_output_color_space)(int);
   void(WINAPI *pd3d12mtl_set_reflex_latency)(int);
   uint32_t(WINAPI *pd3d12mtl_get_present_hold_us)(uint64_t *);

@@ -836,3 +836,8 @@ extern "C" HRESULT WINAPI d3d12mtl_adapter_info(d3dmtl_device_create *out) {
   out->abi_version = D3DMTL_ABI_VERSION;
   return backend_call(D3DMTL_CALL_ADAPTER_INFO, out) == D3DMTL_OK ? S_OK : E_FAIL;
 }
+
+extern "C" HRESULT WINAPI d3d12mtl_wait_vblank(uint32_t timeout_ms) {
+  D3D12MTL_X64_FWD(d3d12mtl_wait_vblank, timeout_ms);
+  return backend_call(D3DMTL_CALL_WAIT_VBLANK, &timeout_ms) == D3DMTL_OK ? S_OK : E_FAIL;
+}

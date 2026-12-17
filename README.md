@@ -2,7 +2,7 @@
 
 # Tessera-macos
 
-**Native Direct3D 12 & Direct3D 11/10 → Metal 4 translation stack for Windows games on Apple Silicon.**
+**Native DirectX / Vulkan → Metal 4 translation stack (Direct3D 12, 11/10, 9/8 & Vulkan) for Windows games on Apple Silicon.**
 
 <p align="center">
   <a href="#2-core-subsystems"><img src="docs/img/badges/d3d12.svg" alt="Direct3D 12: Metal 4" height="22"></a>

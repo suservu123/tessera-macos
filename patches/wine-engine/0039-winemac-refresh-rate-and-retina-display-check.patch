@@ -1,0 +1,353 @@
+diff --git a/dlls/winemac.drv/cocoa_display.m b/dlls/winemac.drv/cocoa_display.m
+index 33f21cd..02803df 100644
+--- a/dlls/winemac.drv/cocoa_display.m
++++ b/dlls/winemac.drv/cocoa_display.m
+@@ -758,7 +758,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
+         size_t height;
+         double refresh;
+     } best_params[3];
+-    double mwidth, mheight, refresh;
++    double mwidth, mheight, refresh, max_refresh;
+     CGDisplayModeRef mode = NULL;
+     size_t width = 0, height = 0;
+     uint8_t edid[128], sum, *p;
+@@ -767,6 +767,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
+     CGSize screen_size;
+     CFArrayRef modes;
+ 
++    if (!(max_refresh = macdrv_get_display_max_refresh(display_id))) max_refresh = 60;
+     screen_size = CGDisplayScreenSize(display_id);
+     mwidth = screen_size.width;
+     mheight = screen_size.height;
+@@ -817,6 +818,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
+             width = CGDisplayModeGetPixelWidth(candidate_mode);
+             height = CGDisplayModeGetPixelHeight(candidate_mode);
+             refresh = CGDisplayModeGetRefreshRate(candidate_mode);
++            if (!refresh) refresh = max_refresh;
+             if (!timings)
+             {
+                 best_params[0].width = width;
+@@ -859,6 +861,7 @@ static CFDataRef generate_edid(CGDirectDisplayID display_id, uint32_t vendor_num
+         width = CGDisplayModeGetPixelWidth(mode);
+         height = CGDisplayModeGetPixelHeight(mode);
+         refresh = CGDisplayModeGetRefreshRate(mode);
++        if (!refresh) refresh = max_refresh;
+         fill_detailed_timing_desc(p, width, height, refresh, (size_t)mwidth, (size_t)mheight);
+         timings++;
+         CGDisplayModeRelease(mode);
+@@ -1035,3 +1038,19 @@ void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count)
+     if (monitors)
+         free(monitors);
+ }
++
++double macdrv_get_display_max_refresh(CGDirectDisplayID display_id)
++{
++@autoreleasepool
++{
++    if (@available(macOS 12.0, *))
++    {
++        for (NSScreen* screen in [NSScreen screens])
++        {
++            if ([[screen deviceDescription][@"NSScreenNumber"] unsignedIntValue] == display_id)
++                return screen.maximumFramesPerSecond;
++        }
++    }
++    return 0;
++}
++}
+diff --git a/dlls/winemac.drv/display.c b/dlls/winemac.drv/display.c
+index 34b2308..e05d64b 100644
+--- a/dlls/winemac.drv/display.c
++++ b/dlls/winemac.drv/display.c
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ 
+ #include "macdrv.h"
++#include <math.h>
+ #include <sys/sysctl.h>
+ #include "winuser.h"
+ #include "winreg.h"
+@@ -117,6 +118,29 @@ static BOOL display_mode_is_supported(CGDisplayModeRef display_mode)
+ }
+ 
+ 
++static double display_mode_refresh(CGDirectDisplayID display_id, CGDisplayModeRef display_mode)
++{
++    double rate = CGDisplayModeGetRefreshRate(display_mode);
++
++    if (rate > 0) return rate;
++    rate = macdrv_get_display_max_refresh(display_id);
++    return rate > 0 ? rate : 60;
++}
++
++static DWORD tv_refresh(double rate)
++{
++    long n = lround(rate * 1.001);
++
++    if (n > 1 && fabs(rate * 1.001 - n) < 0.01 && fabs(rate - n) > 0.02) return n;
++    return 0;
++}
++
++static DWORD windows_refresh(double rate)
++{
++    DWORD n = tv_refresh(rate);
++    return n ? n - 1 : lround(rate);
++}
++
+ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, DEVMODEW *devmode)
+ {
+     uint32_t io_flags;
+@@ -148,9 +172,7 @@ static void display_mode_to_devmode_fields(CGDirectDisplayID display_id, CGDispl
+         devmode->dmDisplayFlags |= WINE_DM_UNSUPPORTED;
+     devmode->dmFields |= DM_DISPLAYFLAGS;
+ 
+-    devmode->dmDisplayFrequency = CGDisplayModeGetRefreshRate(display_mode);
+-    if (!devmode->dmDisplayFrequency)
+-        devmode->dmDisplayFrequency = 60;
++    devmode->dmDisplayFrequency = windows_refresh(display_mode_refresh(display_id, display_mode));
+     devmode->dmFields |= DM_DISPLAYFREQUENCY;
+ }
+ 
+@@ -190,7 +212,7 @@ static BOOL write_display_settings(HKEY parent_hkey, CGDirectDisplayID displayID
+     val = CGDisplayModeGetHeight(display_mode);
+     if (!set_setting_value(display_hkey, "Height", val))
+         goto fail;
+-    val = CGDisplayModeGetRefreshRate(display_mode) * 100;
++    val = lround(CGDisplayModeGetRefreshRate(display_mode) * 100);
+     if (!set_setting_value(display_hkey, "RefreshRateTimes100", val))
+         goto fail;
+     val = CGDisplayModeGetIOFlags(display_mode);
+@@ -426,17 +448,30 @@ static int get_default_bpp(void)
+ }
+ 
+ 
+-static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_original)
++static BOOL retina_applies(void)
++{
++    struct display_mode_descriptor *desc;
++    BOOL ret;
++
++    if (!retina_enabled) return FALSE;
++    desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
++    ret = desc && desc->pixel_width == 2 * desc->width && desc->pixel_height == 2 * desc->height;
++    free_display_mode_descriptor(desc);
++    return ret;
++}
++
++
++static CFDictionaryRef create_mode_dict(CGDirectDisplayID display_id, CGDisplayModeRef display_mode, BOOL doubled)
+ {
+     CFDictionaryRef ret;
+     SInt32 io_flags = CGDisplayModeGetIOFlags(display_mode);
+     SInt64 width = CGDisplayModeGetWidth(display_mode);
+     SInt64 height = CGDisplayModeGetHeight(display_mode);
+-    double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
++    SInt64 refresh_rate = windows_refresh(display_mode_refresh(display_id, display_mode));
+     CFStringRef pixel_encoding = CGDisplayModeCopyPixelEncoding(display_mode);
+     CFNumberRef cf_io_flags, cf_width, cf_height, cf_refresh;
+ 
+-    if (retina_enabled && is_original)
++    if (doubled)
+     {
+         width *= 2;
+         height *= 2;
+@@ -446,7 +481,7 @@ static CFDictionaryRef create_mode_dict(CGDisplayModeRef display_mode, BOOL is_o
+     cf_io_flags = CFNumberCreate(NULL, kCFNumberSInt32Type, &io_flags);
+     cf_width = CFNumberCreate(NULL, kCFNumberSInt64Type, &width);
+     cf_height = CFNumberCreate(NULL, kCFNumberSInt64Type, &height);
+-    cf_refresh = CFNumberCreate(NULL, kCFNumberDoubleType, &refresh_rate);
++    cf_refresh = CFNumberCreate(NULL, kCFNumberSInt64Type, &refresh_rate);
+ 
+     {
+         static const CFStringRef keys[] = {
+@@ -643,20 +678,23 @@ static CFArrayRef copy_display_modes(CGDirectDisplayID display, BOOL include_uns
+         return NULL;
+ 
+     desc = create_original_display_mode_descriptor(display);
+-
+-    modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+-    count = CFArrayGetCount(modes);
+-    for (i = 0; i < count; i++)
+     {
+-        CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+-        BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
+-        CFDictionaryRef key = create_mode_dict(new_mode, new_is_original);
+-        CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
++        BOOL retina = retina_applies();
++
++        modes_by_size = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
++        count = CFArrayGetCount(modes);
++        for (i = 0; i < count; i++)
++        {
++            CGDisplayModeRef new_mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++            BOOL new_is_original = display_mode_matches_descriptor(new_mode, desc);
++            CFDictionaryRef key = create_mode_dict(display, new_mode, retina && new_is_original);
++            CGDisplayModeRef old_mode = (CGDisplayModeRef)CFDictionaryGetValue(modes_by_size, key);
+ 
+-        if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
+-            CFDictionarySetValue(modes_by_size, key, new_mode);
++            if (mode_is_preferred(new_mode, old_mode, desc, include_unsupported))
++                CFDictionarySetValue(modes_by_size, key, new_mode);
+ 
+-        CFRelease(key);
++            CFRelease(key);
++        }
+     }
+ 
+     free_display_mode_descriptor(desc);
+@@ -688,7 +726,7 @@ void check_retina_status(void)
+     {
+         struct display_mode_descriptor* desc = create_original_display_mode_descriptor(kCGDirectMainDisplay);
+         CGDisplayModeRef mode = CGDisplayCopyDisplayMode(kCGDirectMainDisplay);
+-        BOOL new_value = display_mode_matches_descriptor(mode, desc);
++        BOOL new_value = retina_applies() && display_mode_matches_descriptor(mode, desc);
+ 
+         CGDisplayModeRelease(mode);
+         free_display_mode_descriptor(desc);
+@@ -707,10 +745,12 @@ static BOOL is_detached_mode(const DEVMODEW *mode)
+            mode->dmPelsHeight == 0;
+ }
+ 
+-static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef display_modes, int bpp, struct display_mode_descriptor *desc)
++static CGDisplayModeRef find_best_display_mode(CGDirectDisplayID display_id, DEVMODEW *devmode, CFArrayRef display_modes, int bpp, struct display_mode_descriptor *desc)
+ {
++    BOOL retina = retina_applies();
+     CFIndex count, i, best;
+     CGDisplayModeRef best_display_mode;
++    double best_distance = 0;
+ 
+     best_display_mode = NULL;
+ 
+@@ -723,11 +763,9 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
+         int mode_bpp = display_mode_bits_per_pixel(display_mode);
+         size_t width = CGDisplayModeGetWidth(display_mode);
+         size_t height = CGDisplayModeGetHeight(display_mode);
+-        double refresh_rate = CGDisplayModeGetRefreshRate(display_mode);
+-        if (!refresh_rate)
+-            refresh_rate = 60;
++        double refresh_rate = display_mode_refresh(display_id, display_mode), distance;
+ 
+-        if (is_original && retina_enabled)
++        if (is_original && retina)
+         {
+             width *= 2;
+             height *= 2;
+@@ -740,17 +778,20 @@ static CGDisplayModeRef find_best_display_mode(DEVMODEW *devmode, CFArrayRef dis
+             continue;
+         if (devmode->dmPelsHeight != height)
+             continue;
+-        if (devmode->dmDisplayFrequency != (DWORD)refresh_rate)
++        if (devmode->dmDisplayFrequency != windows_refresh(refresh_rate) &&
++            devmode->dmDisplayFrequency != tv_refresh(refresh_rate))
+             continue;
+         if (!(devmode->dmDisplayFlags & DM_INTERLACED) != !(io_flags & kDisplayModeInterlacedFlag))
+             continue;
+         if (!(devmode->dmDisplayFixedOutput == DMDFO_STRETCH) != !(io_flags & kDisplayModeStretchedFlag))
+             continue;
+ 
+-        if (best_display_mode)
++        distance = fabs(refresh_rate - devmode->dmDisplayFrequency);
++        if (best_display_mode && distance >= best_distance)
+             continue;
+ 
+         best_display_mode = display_mode;
++        best_distance = distance;
+         best = i;
+     }
+ 
+@@ -808,7 +849,7 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+         TRACE(" %sinterlaced", mode->dmDisplayFlags & DM_INTERLACED ? "" : "non-");
+         TRACE("\n");
+ 
+-        if (!(best_display_mode = find_best_display_mode(mode, display_modes, bpp, desc)))
++        if (!(best_display_mode = find_best_display_mode(CGMainDisplayID(), mode, display_modes, bpp, desc)))
+         {
+             ERR("No matching mode found %ux%ux%d @%u!\n", mode->dmPelsWidth, mode->dmPelsHeight,
+                 bpp, mode->dmDisplayFrequency);
+@@ -831,8 +872,8 @@ LONG macdrv_ChangeDisplaySettings(LPDEVMODEW displays, LPCWSTR primary_name, HWN
+ 
+ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_count)
+ {
+-    int default_bpp = get_default_bpp(), synth_count = 0, count, i;
+-    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE;
++    int default_bpp = get_default_bpp(), synth_count = 0, count, i, n;
++    BOOL modes_has_8bpp = FALSE, modes_has_16bpp = FALSE, retina;
+     struct display_mode_descriptor *desc;
+     DEVMODEW *devmodes;
+     CFArrayRef modes;
+@@ -852,13 +893,14 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+             modes_has_16bpp = TRUE;
+     }
+ 
+-    if (!(devmodes = calloc(count * 3, sizeof(DEVMODEW))))
++    if (!(devmodes = calloc(count * 6, sizeof(DEVMODEW))))
+     {
+         CFRelease(modes);
+         return NULL;
+     }
+ 
+     desc = create_original_display_mode_descriptor(display_id);
++    retina = retina_applies();
+     for (i = 0; i < count; i++)
+     {
+         CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+@@ -868,7 +910,7 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+ 
+         display_mode_to_devmode_fields(display_id, mode, devmodes + i);
+ 
+-        if (retina_enabled && display_mode_matches_descriptor(mode, desc))
++        if (retina && display_mode_matches_descriptor(mode, desc))
+         {
+             devmodes[i].dmPelsWidth *= 2;
+             devmodes[i].dmPelsHeight *= 2;
+@@ -876,6 +918,29 @@ static DEVMODEW *display_get_modes(CGDirectDisplayID display_id, int *modes_coun
+     }
+     free_display_mode_descriptor(desc);
+ 
++    for (i = 0, n = count; i < n; i++)
++    {
++        CGDisplayModeRef mode = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
++        DWORD tv = tv_refresh(display_mode_refresh(display_id, mode));
++        int j;
++
++        if (!tv) continue;
++        for (j = 0; j < count; j++)
++        {
++            if (devmodes[j].dmPelsWidth == devmodes[i].dmPelsWidth &&
++                devmodes[j].dmPelsHeight == devmodes[i].dmPelsHeight &&
++                devmodes[j].dmBitsPerPel == devmodes[i].dmBitsPerPel &&
++                devmodes[j].dmDisplayFlags == devmodes[i].dmDisplayFlags &&
++                devmodes[j].dmDisplayFixedOutput == devmodes[i].dmDisplayFixedOutput &&
++                devmodes[j].dmDisplayFrequency == tv)
++                break;
++        }
++        if (j < count) continue;
++        devmodes[count] = devmodes[i];
++        devmodes[count].dmDisplayFrequency = tv;
++        count++;
++    }
++
+     for (i = 0; !modes_has_16bpp && i < count; i++)
+     {
+         /* We only synthesize modes from those having the default bpp. */
+@@ -912,7 +977,7 @@ static void display_get_current_mode(struct macdrv_monitor *monitor, DEVMODEW *d
+     devmode->dmFields |= DM_POSITION;
+ 
+     display_mode_to_devmode_fields(display_id, display_mode, devmode);
+-    if (retina_enabled)
++    if (retina_applies())
+     {
+         struct display_mode_descriptor *desc = create_original_display_mode_descriptor(display_id);
+         if (display_mode_matches_descriptor(display_mode, desc))
+diff --git a/dlls/winemac.drv/macdrv_cocoa.h b/dlls/winemac.drv/macdrv_cocoa.h
+index 11a0fbe..bae82de 100644
+--- a/dlls/winemac.drv/macdrv_cocoa.h
++++ b/dlls/winemac.drv/macdrv_cocoa.h
+@@ -309,6 +309,7 @@ static inline unsigned long long macdrv_stat_clock(void)
+ extern void macdrv_free_adapters(struct macdrv_adapter* adapters);
+ extern int macdrv_get_monitors(CGDirectDisplayID adapter_id, struct macdrv_monitor** monitors, int* count);
+ extern void macdrv_free_monitors(struct macdrv_monitor* monitors, int monitor_count);
++extern double macdrv_get_display_max_refresh(CGDirectDisplayID display_id);
+ 
+ 
+ /* event */

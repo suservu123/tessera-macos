@@ -1,0 +1,53 @@
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index 279e058..3fa7c4b 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6213,6 +6213,32 @@ void sysparams_init(void)
+         grab_fullscreen = IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "Decorated", buffer, sizeof(buffer) ))
+         decorated_mode = IS_OPTION_TRUE( buffer[0] );
++#ifdef __APPLE__
++    {
++        static const WCHAR macdriverW[] = {'\\','M','a','c',' ','D','r','i','v','e','r',0};
++        WCHAR macpath[MAX_PATH + ARRAY_SIZE(macdriverW)];
++        const WCHAR *macapp = NtCurrentTeb()->Peb->ProcessParameters->ImagePathName.Buffer;
++        const WCHAR *macp;
++        HKEY machkey = reg_open_hkcu_key( "Software\\Wine\\Mac Driver" );
++        HKEY macappkey = 0, mactmp;
++        DWORD maclen;
++
++        if ((macp = wcsrchr( macapp, '/' ))) macapp = macp + 1;
++        if ((macp = wcsrchr( macapp, '\\' ))) macapp = macp + 1;
++        maclen = lstrlenW( macapp );
++        if (maclen && maclen < MAX_PATH && (mactmp = reg_open_hkcu_key( "Software\\Wine\\AppDefaults" )))
++        {
++            memcpy( macpath, macapp, maclen * sizeof(WCHAR) );
++            memcpy( macpath + maclen, macdriverW, sizeof(macdriverW) );
++            macappkey = reg_open_key( mactmp, macpath, lstrlenW( macpath ) * sizeof(WCHAR) );
++            NtClose( mactmp );
++        }
++        if (!get_config_key( machkey, macappkey, "Decorated", buffer, sizeof(buffer) ))
++            decorated_mode = IS_OPTION_TRUE( buffer[0] );
++        if (macappkey) NtClose( macappkey );
++        if (machkey) NtClose( machkey );
++    }
++#endif
+     if (!get_config_key( hkey, appkey, "EmulateModelist", buffer, sizeof(buffer) ))
+         emulate_modelist = !IS_OPTION_TRUE( buffer[0] );
+     if (!get_config_key( hkey, appkey, "EmulateModeset", buffer, sizeof(buffer) ))
+diff --git a/dlls/winemac.drv/cocoa_window.m b/dlls/winemac.drv/cocoa_window.m
+index 2b7e7f5..7574ff9 100644
+--- a/dlls/winemac.drv/cocoa_window.m
++++ b/dlls/winemac.drv/cocoa_window.m
+@@ -2053,7 +2053,10 @@ - (void) setFrameFromWine:(NSRect)contentRect
+ 
+                 if (!enteringFullScreen &&
+                     [[NSProcessInfo processInfo] systemUptime] - enteredFullScreenTime > 1.0)
+-                    nonFullscreenFrame = frame;
++                {
++                    nonFullscreenFrame = [[self class] frameRectForContentRect:contentRect
++                                                                     styleMask:[self styleMask] & ~NSWindowStyleMaskFullScreen];
++                }
+ 
+                 [self updateFullscreen];
+ 

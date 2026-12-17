@@ -4,6 +4,7 @@
 #include <sys/resource.h>
 #include <fcntl.h>
 #include "present_internal.hpp"
+#include "vblank_sync.hpp"
 #include "../common/flight_recorder.h"
 #include <mach/mach.h>
 #include <malloc/malloc.h>
@@ -1243,6 +1244,10 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
     S->layer.maximumDrawableCount = want_drw;
   }
   const bool upscale = upscale_prepare(S, src);
+  if (!S->probe && pacing_window_hidden() && live_value("D3D12MTL_OCCLUDED_PACE", 1.0) > 0.0) {
+    vblank_wait_next(50u);
+    return D3DMTL_OK;
+  }
   const double t_draw = CACurrentMediaTime();
   id<CAMetalDrawable> drawable = [S->layer nextDrawable];
   const double waited = CACurrentMediaTime() - t_draw;

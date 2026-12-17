@@ -1,6 +1,7 @@
 #include "backend.hpp"
 #include "dxmfsr.hpp"
 #include "metalfx_async.hpp"
+#include "mv_convert.hpp"
 #import <MetalFX/MetalFX.h>
 #include <simd/simd.h>
 
@@ -123,6 +124,10 @@ MetalfxReplayResult metalfx_encode_upscale(
   id<MTLTexture> exposure = c->exposure ? borrow<id<MTLTexture>>(c->exposure) : nil;
   id<MTLTexture> reactive = c->reactive ? borrow<id<MTLTexture>>(c->reactive) : nil;
   if (!color || !depth || !motion || !output) return res;
+  if (mv_format_needs_conversion(motion.pixelFormat)) {
+    motion = mv_convert_to_rg16f(d, cb, motion, nil);
+    res.extra_encoders++;
+  }
   if (reactive && (reactive.textureType != MTLTextureType2D || reactive.width != color.width ||
                    reactive.height != color.height || !(reactive.usage & MTLTextureUsageShaderRead)))
     reactive = nil;

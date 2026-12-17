@@ -701,7 +701,7 @@ CommandQueue::~CommandQueue() {
 #if defined(__arm64ec__)
 __attribute__((noinline))
 #endif
-void STDMETHODCALLTYPE CommandQueue::ExecuteCommandLists(UINT n, ID3D12CommandList *const *lists) {
+__attribute__((noinline)) void STDMETHODCALLTYPE CommandQueue::ExecuteCommandLists(UINT n, ID3D12CommandList *const *lists) {
   if (!n || !lists) return;
   if (FAILED(device()->GetDeviceRemovedReason())) return;
   d3dmtl_stream small[8];
@@ -742,7 +742,7 @@ void STDMETHODCALLTYPE CommandQueue::ExecuteCommandLists(UINT n, ID3D12CommandLi
 #if defined(__arm64ec__)
 __attribute__((noinline))
 #endif
-HRESULT STDMETHODCALLTYPE CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value) {
+__attribute__((noinline)) HRESULT STDMETHODCALLTYPE CommandQueue::Signal(ID3D12Fence *pFence, UINT64 Value) {
   if (!pFence) return E_INVALIDARG;
   if (FAILED(device()->GetDeviceRemovedReason())) return S_OK;
   d3dmtl_queue_event a = {queue_, static_cast<Fence *>(pFence)->handle(), Value};

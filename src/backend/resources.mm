@@ -7,6 +7,7 @@
 #include "atomic64_locks.hpp"
 #include "shared_sync.hpp"
 #include "memory_keeper.hpp"
+#include "rt_pool.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -197,8 +198,13 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   if (!d || !d->mtl) return false;
   static const int cap_pct = [] {
     if (const char *e = getenv("D3D12MTL_VRAM_CAP_PCT")) return std::clamp(atoi(e), 0, 100);
-    if (@available(macOS 27.0, *)) return 0;
-    return 95;
+    if (const char *f = getenv("D3D12MTL_BUDGET_FACTOR")) {
+      const double v = atof(f);
+      if (v <= 0.0) return 0;
+      return std::clamp((int)llround(v * 100.0), 10, 100);
+    }
+    const uint64_t phys = [NSProcessInfo processInfo].physicalMemory;
+    return (phys > 0 && phys <= (20ull << 30)) ? 70 : 85;
   }();
   const uint64_t rec = (uint64_t)d->mtl.recommendedMaxWorkingSetSize;
   const uint64_t cur = (uint64_t)d->mtl.currentAllocatedSize;
@@ -209,6 +215,7 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
     double prev = last_trim.load(std::memory_order_relaxed);
     if (now - prev >= 0.25 && last_trim.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {
       if (under_pressure) d->unpin_residency();
+      rt_pool_drain(d);
       reap_graves(d);
       d->trim_zero_buf(true);
       evict_mem_lib_cache_pressure();
@@ -219,6 +226,7 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   if (!limit) return false;
   if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
 
+  rt_pool_drain(d);
   reap_graves(d);
   d->trim_zero_buf(true);
   evict_mem_lib_cache_pressure();
@@ -582,27 +590,34 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
     }
     placed_fallback("texture", [d->mtl heapTextureSizeAndAlignWithDescriptor:td].size, a->heap_offset, heap.size);
   }
-  if (exceeds_working_set_cap(d, (uint64_t)[d->mtl heapTextureSizeAndAlignWithDescriptor:td].size))
-    return D3DMTL_E_OUTOFMEMORY;
   const bool want_shared = (a->usage & D3DMTL_TEX_USAGE_SHARED) != 0 && !in_heap;
-  if (want_shared) {
-    td.storageMode = MTLStorageModePrivate;
-    t = [d->mtl newSharedTextureWithDescriptor:td];
-    if (!t && added_rt) {
-      usage &= ~MTLTextureUsageRenderTarget;
-      td.usage = usage;
-      t = [d->mtl newSharedTextureWithDescriptor:td];
-    }
-  } else {
-    t = [d->mtl newTextureWithDescriptor:td];
-    if (!t && added_rt) {
-      usage &= ~MTLTextureUsageRenderTarget;
-      td.usage = usage;
-      t = [d->mtl newTextureWithDescriptor:td];
-    }
+  bool from_rt_pool = false;
+  if (!want_shared && !in_heap) {
+    t = rt_pool_acquire(d, td);
+    if (t) from_rt_pool = true;
   }
-  if (!t) return D3DMTL_E_OUTOFMEMORY;
-  d->add(t);
+  if (!from_rt_pool) {
+    if (exceeds_working_set_cap(d, (uint64_t)[d->mtl heapTextureSizeAndAlignWithDescriptor:td].size))
+      return D3DMTL_E_OUTOFMEMORY;
+    if (want_shared) {
+      td.storageMode = MTLStorageModePrivate;
+      t = [d->mtl newSharedTextureWithDescriptor:td];
+      if (!t && added_rt) {
+        usage &= ~MTLTextureUsageRenderTarget;
+        td.usage = usage;
+        t = [d->mtl newSharedTextureWithDescriptor:td];
+      }
+    } else {
+      t = [d->mtl newTextureWithDescriptor:td];
+      if (!t && added_rt) {
+        usage &= ~MTLTextureUsageRenderTarget;
+        td.usage = usage;
+        t = [d->mtl newTextureWithDescriptor:td];
+      }
+    }
+    if (!t) return D3DMTL_E_OUTOFMEMORY;
+    d->add(t);
+  }
   if (a->usage & D3DMTL_TEX_USAGE_D24_DEPTH) note_d24_depth_texture(t);
   if (a->usage & D3DMTL_TEX_USAGE_RGB32) note_rgb32_texture(t);
   if ((usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate) {
@@ -756,10 +771,17 @@ void reap_graves(Device *d) {
       if (w.first->timeline.signaledValue < target) { done = false; break; }
     }
     if (!done) break;
-    d->remove(borrow<id<MTLAllocation>>(gr.h));
+    id<MTLAllocation> alloc_obj = borrow<id<MTLAllocation>>(gr.h);
+    bool recycled = false;
+    if ([alloc_obj conformsToProtocol:@protocol(MTLTexture)]) {
+      recycled = rt_pool_recycle(d, (id<MTLTexture>)alloc_obj);
+    }
+    if (!recycled) {
+      d->remove(alloc_obj);
+      reaped = true;
+    }
     release(gr.h);
     d->graves.pop_front();
-    reaped = true;
   }
   }
   if (reaped) d->commit_residency();

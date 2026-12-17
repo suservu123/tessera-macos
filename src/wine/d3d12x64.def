@@ -16,6 +16,7 @@ EXPORTS
     d3d12mtl_hwnd_flip_acquire
     d3d12mtl_hwnd_flip_release
     d3d12mtl_adapter_info
+    d3d12mtl_wait_vblank
     d3d12mtl_log_line
     d3d12mtl_set_output_color_space
     d3d12mtl_set_reflex_latency
