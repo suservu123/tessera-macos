@@ -156,7 +156,9 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource(ID3D12Heap *heap, UINT64 
     ai = allocation_info(1, desc, nullptr);
     if (ai.SizeInBytes == UINT64_MAX || ai.Alignment == 0) return E_INVALIDARG;
     const UINT64 halign = hd.Alignment ? hd.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    if (halign < ai.Alignment || (offset % ai.Alignment) != 0 || offset > hd.SizeInBytes || ai.SizeInBytes > hd.SizeInBytes - offset)
+    UINT64 eff_size = hd.SizeInBytes;
+    if (!try_align_up(hd.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, &eff_size)) eff_size = hd.SizeInBytes;
+    if (halign < ai.Alignment || (offset % ai.Alignment) != 0 || offset > eff_size || ai.SizeInBytes > eff_size - offset)
       return E_INVALIDARG;
   }
   if (!ppv) return S_FALSE;
@@ -202,7 +204,9 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource1(ID3D12Heap *heap, UINT64
     D3D12_RESOURCE_ALLOCATION_INFO ai = allocation_info_desc1(this, 1, desc, nullptr);
     if (ai.SizeInBytes == UINT64_MAX || ai.Alignment == 0) return E_INVALIDARG;
     const UINT64 halign = hd.Alignment ? hd.Alignment : D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT;
-    if (halign < ai.Alignment || (offset % ai.Alignment) != 0 || offset > hd.SizeInBytes || ai.SizeInBytes > hd.SizeInBytes - offset)
+    UINT64 eff_size = hd.SizeInBytes;
+    if (!try_align_up(hd.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, &eff_size)) eff_size = hd.SizeInBytes;
+    if (halign < ai.Alignment || (offset % ai.Alignment) != 0 || offset > eff_size || ai.SizeInBytes > eff_size - offset)
       return E_INVALIDARG;
     Placement place;
     if (h->mtl_heap()) place = {h->mtl_heap(), offset, h->storage(), nullptr};
@@ -784,7 +788,9 @@ HRESULT STDMETHODCALLTYPE Device::CreatePlacedResource2(ID3D12Heap *heap, UINT64
   } else {
     ai = is_fb ? allocation_info_desc1(this, 1, desc, nullptr) : allocation_info(1, &d, nullptr, castable > 0);
     if (ai.SizeInBytes == UINT64_MAX || ai.Alignment == 0) return E_INVALIDARG;
-    if ((offset % ai.Alignment) != 0 || offset > hd.SizeInBytes || ai.SizeInBytes > hd.SizeInBytes - offset)
+    UINT64 eff_size = hd.SizeInBytes;
+    if (!try_align_up(hd.SizeInBytes, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, &eff_size)) eff_size = hd.SizeInBytes;
+    if ((offset % ai.Alignment) != 0 || offset > eff_size || ai.SizeInBytes > eff_size - offset)
       return E_INVALIDARG;
   }
   Placement place;

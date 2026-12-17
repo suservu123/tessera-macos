@@ -204,7 +204,7 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
       return std::clamp((int)llround(v * 100.0), 10, 100);
     }
     const uint64_t phys = [NSProcessInfo processInfo].physicalMemory;
-    return (phys > 0 && phys <= (20ull << 30)) ? 70 : 85;
+    return (phys > 0 && phys <= (20ull << 30)) ? 80 : 85;
   }();
   const uint64_t rec = (uint64_t)d->mtl.recommendedMaxWorkingSetSize;
   const uint64_t cur = (uint64_t)d->mtl.currentAllocatedSize;
@@ -965,12 +965,13 @@ uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
 }
 
 uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
+  static constexpr NSUInteger kMaxTextureBufferWidth = 268435456u;
   Device *d = dev(a->device);
   id<MTLBuffer> buf = borrow<id<MTLBuffer>>(a->buffer);
   NSUInteger align = [d->mtl minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)a->pixel_format];
   uint64_t base = a->offset & ~(uint64_t)(align - 1);
   uint32_t elem_off = (uint32_t)((a->offset - base) / a->element_size);
-  NSUInteger width = (NSUInteger)a->elements + elem_off;
+  NSUInteger width = std::min<NSUInteger>((NSUInteger)a->elements + elem_off, kMaxTextureBufferWidth);
   const bool rgb32 = (a->flags & D3DMTL_BUF_VIEW_RGB32) != 0;
   bool rgb32_pad16 = false;
   if (elem_off != 0 || rgb32) {
@@ -984,8 +985,8 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
         for (const auto &pv : upgrade) {
           if (!pv.buf || !pv.pool || !pv.element_size) continue;
           NSUInteger pa = [d->mtl minimumTextureBufferAlignmentForPixelFormat:(MTLPixelFormat)pv.pixel_format];
-          const NSUInteger max_pw = (pv.buf.length - pv.base) / pv.element_size;
-          const NSUInteger pneed = pv.elements;
+          const NSUInteger max_pw = std::min<NSUInteger>((pv.buf.length - pv.base) / pv.element_size, kMaxTextureBufferWidth);
+          const NSUInteger pneed = std::min<NSUInteger>(pv.elements, max_pw);
           NSUInteger pk = pneed > 0 ? (pneed + 31) / 32 : 0;
           if (32 * pk > max_pw) pk = max_pw / 32;
           if (!pk || 32 * pk > max_pw) continue;
@@ -1010,8 +1011,8 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
     }
   }
   if (typed_offset_fix() && d->uses_tbo_offset.load(std::memory_order_acquire)) {
-    const NSUInteger max_w = (buf.length - base) / a->element_size;
-    const NSUInteger need = (NSUInteger)a->elements + elem_off;
+    const NSUInteger max_w = std::min<NSUInteger>((buf.length - base) / a->element_size, kMaxTextureBufferWidth);
+    const NSUInteger need = std::min<NSUInteger>((NSUInteger)a->elements + elem_off, max_w);
     if (rgb32) {
       if ((need & 16u) != 0u) {
         width = need;
@@ -1035,6 +1036,8 @@ uint32_t buffer_view_create(d3dmtl_buffer_view_create *a) {
       }
     }
   }
+  if (width > kMaxTextureBufferWidth) width = kMaxTextureBufferWidth;
+  if (width == 0) width = 1;
   MTLTextureDescriptor *td = [MTLTextureDescriptor
       textureBufferDescriptorWithPixelFormat:(MTLPixelFormat)a->pixel_format
                                        width:width

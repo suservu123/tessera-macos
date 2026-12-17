@@ -1935,7 +1935,7 @@ bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, 
     const bool use_fbf = is_ps && allow_a64_fbf && rs != nullptr && a64_fbf();
     const bool use_rov = !use_fbf && is_ps && a64_rov();
     const bool use_hsr = is_ps && writes_no_attachment && a64_hsr();
-    head += "a64emu 7";
+    head += "a64emu 8";
     if (use_fbf) head += " fbf2";
     else if (use_rov) head += " rov";
     else {

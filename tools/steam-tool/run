@@ -864,6 +864,12 @@ for p in sys.argv[1:]:
             elif [ -f "$nvapi" ] && LC_ALL=C grep -q -a "dx12-metal" "$nvapi"; then
                 rm -f "$nvapi"
             fi
+            d3d12core_ours="$R/runtime-d3d12mtl/lib/wine/aarch64-windows/d3d12core.dll"
+            d3d12core_dst="$data/pfx/drive_c/windows/system32/d3d12core.dll"
+            if [ -f "$d3d12core_ours" ]; then
+                mkdir -p "$data/pfx/drive_c/windows/system32"
+                cmp -s "$d3d12core_ours" "$d3d12core_dst" || cp "$d3d12core_ours" "$d3d12core_dst"
+            fi
         fi
         # ANR neural frame generation runtime (used by DLSS/FSR Frame Generation and -dxm-fg).
         if [ "$mode" = dx12 ] && [ -f "$R/anr_runtime_v20/manifest.json" ]; then
@@ -900,7 +906,7 @@ d=open(sys.argv[1],"rb").read(); j=d.find(b"\xbd\x04\xef\xfe")
 ms=struct.unpack_from("<I",d,j+8)[0] if j>=0 else 0
 print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
                         fi
-                        [ "$v" = 5.0 ] || continue
+                        [ "$v" = 5.0 ] || [ "${v%%.*}" = 6 ] || continue
                         cp -p "$ags" "$ags.orig"
                     fi
                     cmp -s "$aours" "$ags" || cp "$aours" "$ags"

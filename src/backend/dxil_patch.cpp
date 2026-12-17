@@ -623,6 +623,8 @@ int rewrite(std::string &ir, std::string &err) {
   std::map<std::string, int> uses;
   std::set<std::string> bases;
   int atomics = 0;
+  bool has_umin = false;
+  bool has_ret_used = false;
   for (const std::string &l : L) {
     std::smatch m;
     if (std::regex_match(l, m, annot_re)) annot_base[m[1]] = m[2];
@@ -632,8 +634,9 @@ int rewrite(std::string &ir, std::string &err) {
   for (const std::string &l : L) {
     std::smatch m;
     if (!std::regex_match(l, m, atomic_re)) continue;
-    if (m[3] != "7") { err = "64-bit atomic op " + m[3].str() + " (only UMax is emulated)"; return -1; }
-    if (uses[m[1]] > 1) { err = "64-bit atomic result is used"; return -1; }
+    if (m[3] != "7" && m[3] != "6") { err = "64-bit atomic op " + m[3].str() + " (only UMin/UMax are emulated)"; return -1; }
+    if (m[3] == "6") has_umin = true;
+    if (uses[m[1]] > 1) has_ret_used = true;
     auto a = annot_base.find(m[2]);
     if (a == annot_base.end()) { err = "64-bit atomic on a handle without annotateHandle"; return -1; }
     if (!base_bind.count(a->second)) { err = "64-bit atomic on a resource not bound by register"; return -1; }
@@ -655,7 +658,7 @@ int rewrite(std::string &ir, std::string &err) {
   const bool use_hsr_attach = (hsr_kind == 2) || (hsr_kind == 1 && env_flag_on("D3D12MTL_A64_HSR_MASKED"));
   g_a64_opts.hsr_enabled = use_hsr_attach;
 
-  if (g_a64_opts.is_ps && g_a64_opts.allow_fbf && env_flag_on("D3D12MTL_A64_FBF")) {
+  if (!has_umin && !has_ret_used && g_a64_opts.is_ps && g_a64_opts.allow_fbf && env_flag_on("D3D12MTL_A64_FBF")) {
     uint32_t fbf_space = 0, fbf_reg = 0;
     if (try_rewrite_fbf(ir, L, annot_base, base_bind, bases, handles, use_hsr_early, &fbf_space, &fbf_reg, nullptr)) {
       g_a64_opts.fbf_enabled = true;
@@ -721,6 +724,12 @@ int rewrite(std::string &ir, std::string &err) {
     }
     if (std::regex_match(l, m, atomic_re) && handles.count(m[2])) {
       std::string p = "%a64e." + std::to_string(k++) + ".", h = m[2], v = m[7];
+      const bool is_min = (m[3] == "6");
+      const bool ret_used = (uses[m[1]] > 1);
+      const char *op_str = is_min ? "6" : "7";
+      const char *cmp_win = is_min ? "ult" : "ugt";
+      const char *cmp_lose = is_min ? "ugt" : "ult";
+      const char *cmp_weq = is_min ? "ule" : "uge";
       offset(p, h, m[4], m[5]);
       out.push_back("  " + p + "hi = add i32 " + p + "lo, 4");
       out.push_back("  " + p + "vh64 = lshr i64 " + v + ", 32");
@@ -732,9 +741,9 @@ int rewrite(std::string &ir, std::string &err) {
                       ", i32 " + p + "lo, i32 undef, i8 3, i32 4)");
         out.push_back("  " + p + "cl = extractvalue %dx.types.ResRet.i32 " + p + "ld, 0");
         out.push_back("  " + p + "ch = extractvalue %dx.types.ResRet.i32 " + p + "ld, 1");
-        out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "ch");
+        out.push_back("  " + p + "gt = icmp " + cmp_win + " i32 " + p + "vh, " + p + "ch");
         out.push_back("  " + p + "eq = icmp eq i32 " + p + "vh, " + p + "ch");
-        out.push_back("  " + p + "lg = icmp ugt i32 " + p + "vl, " + p + "cl");
+        out.push_back("  " + p + "lg = icmp " + cmp_win + " i32 " + p + "vl, " + p + "cl");
         out.push_back("  " + p + "ea = and i1 " + p + "eq, " + p + "lg");
         out.push_back("  " + p + "w = or i1 " + p + "gt, " + p + "ea");
         out.push_back("  br i1 " + p + "w, label %" + blk + "wr, label %" + blk + "z");
@@ -744,21 +753,53 @@ int rewrite(std::string &ir, std::string &err) {
         out.push_back("  br label %" + blk + "z");
         out.push_back(blk + "z:");
         last_block[cur_orig] = blk + "z";
+        if (ret_used) {
+          out.push_back("  " + p + "ch64 = zext i32 " + p + "ch to i64");
+          out.push_back("  " + p + "chs = shl i64 " + p + "ch64, 32");
+          out.push_back("  " + p + "cl64 = zext i32 " + p + "cl to i64");
+          out.push_back("  " + m[1].str() + " = or i64 " + p + "chs, " + p + "cl64");
+        } else {
+          out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
+        }
+      } else if (ret_used) {
+        out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 " + op_str + ", i32 " + p +
+                      "hi, i32 undef, i32 undef, i32 " + p + "vh)");
+        out.push_back("  " + p + "gt = icmp " + cmp_win + " i32 " + p + "vh, " + p + "oh");
+        out.push_back("  " + p + "ge = icmp " + cmp_weq + " i32 " + p + "vh, " + p + "oh");
+        if (is_min) {
+          out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 -1, i32 0");
+          out.push_back("  " + p + "ol = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 2, i32 " + p +
+                        "lo, i32 undef, i32 undef, i32 " + p + "mask)");
+          out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 -1");
+          out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 6, i32 " + p +
+                        "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+        } else {
+          out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
+          out.push_back("  " + p + "ol = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
+                        "lo, i32 undef, i32 undef, i32 " + p + "mask)");
+          out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
+          out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+                        "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+        }
+        out.push_back("  " + p + "oh64 = zext i32 " + p + "oh to i64");
+        out.push_back("  " + p + "ohs = shl i64 " + p + "oh64, 32");
+        out.push_back("  " + p + "ol64 = zext i32 " + p + "ol to i64");
+        out.push_back("  " + m[1].str() + " = or i64 " + p + "ohs, " + p + "ol64");
       } else {
 
         if (earlyz) {
           out.push_back("  " + p + "ld = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h +
                         ", i32 " + p + "hi, i32 undef, i8 1, i32 4)");
           out.push_back("  " + p + "cur = extractvalue %dx.types.ResRet.i32 " + p + "ld, 0");
-          out.push_back("  " + p + "far = icmp ult i32 " + p + "vh, " + p + "cur");
+          out.push_back("  " + p + "far = icmp " + cmp_lose + " i32 " + p + "vh, " + p + "cur");
           out.push_back("  br i1 " + p + "far, label %" + blk + "z, label %" + blk + "a");
           out.push_back(blk + "a:");
         }
-        out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+        out.push_back("  " + p + "oh = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 " + op_str + ", i32 " + p +
                       "hi, i32 undef, i32 undef, i32 " + p + "vh)");
         if (use_sw_xchg) {
 
-          out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
+          out.push_back("  " + p + "gt = icmp " + cmp_win + " i32 " + p + "vh, " + p + "oh");
           out.push_back("  br i1 " + p + "gt, label %" + blk + "t, label %" + blk + "z");
           out.push_back(blk + "t:");
           out.push_back("  " + p + "xc = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 8, i32 " + p +
@@ -767,45 +808,53 @@ int rewrite(std::string &ir, std::string &err) {
           out.push_back(blk + "z:");
           last_block[cur_orig] = blk + "z";
         } else if (use_v2) {
-          out.push_back("  " + p + "lt = icmp ult i32 " + p + "vh, " + p + "oh");
+          out.push_back("  " + p + "lt = icmp " + cmp_lose + " i32 " + p + "vh, " + p + "oh");
           out.push_back("  br i1 " + p + "lt, label %" + blk + "z, label %" + blk + "v");
           out.push_back(blk + "v:");
           out.push_back("  " + p + "ld2 = call %dx.types.ResRet.i32 @dx.op.rawBufferLoad.i32(i32 139, %dx.types.Handle " + h +
                         ", i32 " + p + "hi, i32 undef, i8 1, i32 4)");
           out.push_back("  " + p + "cur2 = extractvalue %dx.types.ResRet.i32 " + p + "ld2, 0");
-          out.push_back("  " + p + "stale = icmp ult i32 " + p + "vh, " + p + "cur2");
+          out.push_back("  " + p + "stale = icmp " + cmp_lose + " i32 " + p + "vh, " + p + "cur2");
           out.push_back("  br i1 " + p + "stale, label %" + blk + "z, label %" + blk + "w");
           out.push_back(blk + "w:");
-          out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
+          out.push_back("  " + p + "gt = icmp " + cmp_win + " i32 " + p + "vh, " + p + "oh");
           out.push_back("  br i1 " + p + "gt, label %" + blk + "t, label %" + blk + "e");
           out.push_back(blk + "t:");
           out.push_back("  " + p + "xc = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 8, i32 " + p +
                         "lo, i32 undef, i32 undef, i32 " + p + "vl)");
           out.push_back("  br label %" + blk + "z");
           out.push_back(blk + "e:");
-          out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+          out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 " + op_str + ", i32 " + p +
                         "lo, i32 undef, i32 undef, i32 " + p + "vl)");
           out.push_back("  br label %" + blk + "z");
           out.push_back(blk + "z:");
           last_block[cur_orig] = blk + "z";
         } else {
-          out.push_back("  " + p + "gt = icmp ugt i32 " + p + "vh, " + p + "oh");
-          out.push_back("  " + p + "ge = icmp uge i32 " + p + "vh, " + p + "oh");
-          out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
-          out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
-                        "lo, i32 undef, i32 undef, i32 " + p + "mask)");
-          out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
-          out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
-                        "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+          out.push_back("  " + p + "gt = icmp " + cmp_win + " i32 " + p + "vh, " + p + "oh");
+          out.push_back("  " + p + "ge = icmp " + cmp_weq + " i32 " + p + "vh, " + p + "oh");
+          if (is_min) {
+            out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 -1, i32 0");
+            out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 2, i32 " + p +
+                          "lo, i32 undef, i32 undef, i32 " + p + "mask)");
+            out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 -1");
+            out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 6, i32 " + p +
+                          "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+          } else {
+            out.push_back("  " + p + "mask = select i1 " + p + "gt, i32 0, i32 -1");
+            out.push_back("  " + p + "and = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 1, i32 " + p +
+                          "lo, i32 undef, i32 undef, i32 " + p + "mask)");
+            out.push_back("  " + p + "nl = select i1 " + p + "ge, i32 " + p + "vl, i32 0");
+            out.push_back("  " + p + "max = call i32 @dx.op.atomicBinOp.i32(i32 78, %dx.types.Handle " + h + ", i32 7, i32 " + p +
+                          "lo, i32 undef, i32 undef, i32 " + p + "nl)");
+          }
           if (earlyz) {
             out.push_back("  br label %" + blk + "z");
             out.push_back(blk + "z:");
             last_block[cur_orig] = blk + "z";
           }
         }
+        out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       }
-
-      out.push_back("  " + m[1].str() + " = add i64 " + v + ", 0");
       continue;
     }
     out.push_back(l);
