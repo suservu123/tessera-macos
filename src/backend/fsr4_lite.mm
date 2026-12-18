@@ -84,6 +84,31 @@ std::string resolve_fsr4_root() {
   return {};
 }
 
+void apply_upscaler_preset_env() {
+  const char *u = getenv("D3D12MTL_UPSCALER");
+  if (!u || !*u) return;
+  if (strcasecmp(u, "fsr4-fast") == 0 || strcasecmp(u, "fsr4_fast") == 0) {
+    setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
+    setenv("FSR4_LOSSY_GRID", "1", 0);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.0", 0);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "0", 0);
+    setenv("FSR4_LOSSY_FAST_HISTORY", "1", 0);
+    setenv("FSR4_RG_H5", "1", 0);
+    setenv("FSR4_RG_D5", "1", 0);
+    setenv("FSR4_RCAS", "0", 0);
+  } else if (strcasecmp(u, "fsr4-turbo") == 0 || strcasecmp(u, "fsr4_turbo") == 0) {
+    setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
+    setenv("FSR4_LOSSY_GRID", "1", 0);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.5", 0);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "2", 0);
+    setenv("FSR4_LOSSY_FAST_HISTORY", "1", 0);
+    setenv("FSR4_LOSSY_SKIP_RULES", "1", 0);
+    setenv("FSR4_RG_H5", "1", 0);
+    setenv("FSR4_RG_D5", "1", 0);
+    setenv("FSR4_RCAS", "0", 0);
+  }
+}
+
 bool ensure_loaded() {
   std::lock_guard<std::mutex> g(api_mutex());
   auto &s = api_state();
@@ -94,10 +119,13 @@ bool ensure_loaded() {
     BERR("FSR 4.1.2 Lite: runtime not found (run tools/install_fsr4_lite.sh)");
     return false;
   }
+  apply_upscaler_preset_env();
   setenv("FSR4_ROOT", s.root.c_str(), 0);
   setenv("FSR4_VERSION", "4.1.2", 0);
   setenv("FSR4_PROFILE", "int8-lite", 0);
   setenv("FSR4_COMPILE", "1", 0);
+  setenv("FSR4_SETTINGS", "none", 0);
+  setenv("FSR4_RCAS", "0", 0);
   const std::string lib_path = s.root + "/libfsr4_live.dylib";
   s.handle = dlopen(lib_path.c_str(), RTLD_LOCAL | RTLD_NOW);
   if (!s.handle) {
@@ -109,7 +137,12 @@ bool ensure_loaded() {
   s.invalidate = (InvalidateOwnerFn)dlsym(s.handle, "fsr4_invalidate_live_owner");
   s.loaded = (s.encode_fence != nullptr || s.encode_v2 != nullptr);
   if (s.loaded) {
-    BLOG("FSR 4.1.2 INT8 Lite runtime loaded from %s", s.root.c_str());
+    BLOG("FSR 4.1.2 INT8 Lite runtime loaded from %s (profile=%s rg=%s div=%s skip=%s)",
+         s.root.c_str(),
+         getenv("FSR4_PROFILE") ? getenv("FSR4_PROFILE") : "int8-lite",
+         getenv("FSR4_LOSSY_GRID") ? getenv("FSR4_LOSSY_GRID") : "0",
+         getenv("FSR4_LOSSY_GRID_DIV") ? getenv("FSR4_LOSSY_GRID_DIV") : "auto",
+         getenv("FSR4_LOSSY_FRAME_SKIP") ? getenv("FSR4_LOSSY_FRAME_SKIP") : "0");
   } else {
     BERR("FSR 4.1.2 Lite: missing entry points in %s", lib_path.c_str());
   }
@@ -121,7 +154,9 @@ bool ensure_loaded() {
 bool fsr4_lite_requested() {
   if (const char *u = getenv("D3D12MTL_UPSCALER"); u && *u) {
     return strcasecmp(u, "fsr4") == 0 || strcasecmp(u, "fsr4-lite") == 0 ||
-           strcasecmp(u, "fsr412") == 0 || strcasecmp(u, "fsr4_lite") == 0;
+           strcasecmp(u, "fsr412") == 0 || strcasecmp(u, "fsr4_lite") == 0 ||
+           strcasecmp(u, "fsr4-fast") == 0 || strcasecmp(u, "fsr4_fast") == 0 ||
+           strcasecmp(u, "fsr4-turbo") == 0 || strcasecmp(u, "fsr4_turbo") == 0;
   }
   return live_value("D3D12MTL_FSR4_LITE", 0.0) > 0.0;
 }

@@ -114,6 +114,38 @@ static M4Fsr4InvalidateFn g_fsr4_invalidate = NULL;
 static bool g_fsr4_tried = false;
 static bool g_fsr4_loaded = false;
 
+static bool is_fsr4_tag(const char *s) {
+  if (!s || !*s) return false;
+  return strcasecmp(s, "fsr4") == 0 || strcasecmp(s, "fsr4-lite") == 0 ||
+         strcasecmp(s, "fsr412") == 0 || strcasecmp(s, "fsr4_lite") == 0 ||
+         strcasecmp(s, "fsr4-fast") == 0 || strcasecmp(s, "fsr4_fast") == 0 ||
+         strcasecmp(s, "fsr4-turbo") == 0 || strcasecmp(s, "fsr4_turbo") == 0;
+}
+
+static void apply_fsr4_preset_tag(const char *s) {
+  if (!s || !*s) return;
+  if (strcasecmp(s, "fsr4-fast") == 0 || strcasecmp(s, "fsr4_fast") == 0) {
+    setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
+    setenv("FSR4_LOSSY_GRID", "1", 0);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.0", 0);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "0", 0);
+    setenv("FSR4_LOSSY_FAST_HISTORY", "1", 0);
+    setenv("FSR4_RG_H5", "1", 0);
+    setenv("FSR4_RG_D5", "1", 0);
+    setenv("FSR4_RCAS", "0", 0);
+  } else if (strcasecmp(s, "fsr4-turbo") == 0 || strcasecmp(s, "fsr4_turbo") == 0) {
+    setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
+    setenv("FSR4_LOSSY_GRID", "1", 0);
+    setenv("FSR4_LOSSY_GRID_DIV", "3.5", 0);
+    setenv("FSR4_LOSSY_FRAME_SKIP", "2", 0);
+    setenv("FSR4_LOSSY_FAST_HISTORY", "1", 0);
+    setenv("FSR4_LOSSY_SKIP_RULES", "1", 0);
+    setenv("FSR4_RG_H5", "1", 0);
+    setenv("FSR4_RG_D5", "1", 0);
+    setenv("FSR4_RCAS", "0", 0);
+  }
+}
+
 static void parse_taa_config(void) {
   if (g_taa_cfg_parsed) return;
   g_taa_cfg_parsed = true;
@@ -122,16 +154,18 @@ static void parse_taa_config(void) {
     g_taa_mode = M4_TAA_MODE_OFF;
   } else if (strcasecmp(e, "probe") == 0) {
     g_taa_mode = M4_TAA_MODE_PROBE;
-  } else if (strcasecmp(e, "fsr4") == 0 || strcasecmp(e, "fsr4-lite") == 0) {
+  } else if (is_fsr4_tag(e)) {
     g_taa_mode = M4_TAA_MODE_FSR4;
+    apply_fsr4_preset_tag(e);
   } else {
     g_taa_mode = M4_TAA_MODE_METALFX;
   }
 
   const char *u = getenv("TESSERA_D3D11_UPSCALER");
   if (!u || !*u) u = getenv("D3D12MTL_UPSCALER");
-  if (u && (strcasecmp(u, "fsr4") == 0 || strcasecmp(u, "fsr4-lite") == 0 || strcasecmp(u, "fsr412") == 0)) {
+  if (is_fsr4_tag(u)) {
     g_taa_scaler_fsr4 = 1;
+    apply_fsr4_preset_tag(u);
     if (g_taa_mode == M4_TAA_MODE_METALFX) g_taa_mode = M4_TAA_MODE_FSR4;
   } else {
     g_taa_scaler_fsr4 = 0;
@@ -227,6 +261,8 @@ static bool ensure_fsr4_loaded(void) {
   setenv("FSR4_VERSION", "4.1.2", 0);
   setenv("FSR4_PROFILE", "int8-lite", 0);
   setenv("FSR4_COMPILE", "1", 0);
+  setenv("FSR4_SETTINGS", "none", 0);
+  setenv("FSR4_RCAS", "0", 0);
   g_fsr4_handle = dlopen(libpath, RTLD_LOCAL | RTLD_NOW);
   if (!g_fsr4_handle) return false;
   g_fsr4_encode_fence = (M4Fsr4EncodeFenceFn)dlsym(g_fsr4_handle, "fsr4_encode_live_frame_with_fence_v2");
