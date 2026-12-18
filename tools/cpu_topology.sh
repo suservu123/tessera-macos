@@ -151,8 +151,8 @@ pin_wine_helpers_once() {
     while read -r pid cmd; do
         [ -n "$pid" ] || continue
         case "$cmd" in
-            *services.exe*|*winedevice.exe*|*plugplay.exe*|*svchost.exe*|*rpcss.exe*|*explorer.exe*|*conhost.exe*|*tabtip.exe*|*start.exe*|*wineboot.exe*)
-                "$tp" -b -p "$pid" >/dev/null 2>&1 || true
+            *plugplay.exe*|*svchost.exe*|*conhost.exe*|*tabtip.exe*)
+                "$tp" -c utility -p "$pid" >/dev/null 2>&1 || true
                 ;;
         esac
     done < <(ps -u "$myuid" -o pid=,args= 2>/dev/null || true)

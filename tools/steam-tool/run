@@ -1307,10 +1307,6 @@ PYEOF
         "$LAUNCH" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
         import_apple_cpu_registry_async "$child"
-        if [ -x "${_cpu_topo:-}" ] && [ "${D3D12MTL_ECORE_HOUSEKEEPING:-1}" != 0 ] && [ "${D3D12METAL_CORES:-auto}" != all ]; then
-            "$_cpu_topo" --pin-helpers "$child" >/dev/null 2>&1 &
-            _ecore_pin_pid=$!
-        fi
         t_start=$SECONDS
         wait "$child"; status=$?
         # auto mode: a D3D12 start that failed quickly falls back to D3D11 next time
