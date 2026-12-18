@@ -114,6 +114,9 @@ verb=${1:-}; shift || true
 #   -dxm-trigger-r2=<effect> / -dxm-trigger-l2=<effect>  adaptive trigger preset (resist|weapon|slope|vibrate|rumble|recoil)
 #   -dxm-tcp-noopt                       connect TCP sockets with macOS TCP_NOOPT (Red Dead Online)
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
+#   -dxm-cores=<auto|all|N>              CPU topology split via cpu_topology.sh: auto gives 100% of P-cores to game
+#                                        workers and offloads background shaders/housekeeping to E-cores (-dxm-all-cores = P+E)
+#   -dxm-pso-qos=<auto|bg|utility|fast>  background PSO compiler QoS tier (default auto: P-core burst on load, E-core in game)
 #   -dxm-vendor-amd                      report an AMD GPU (the saved hardware profile is renamed to match)
 #   -dxm-dx11                            d3d11-d3d10 (Direct3D 11 / 10 -> Metal 4) runtime instead
 #   -dxm-vulkan                          Vulkan -> KosmicKrisp Metal 4 + VK_LAYER_TESSERA_metal4
@@ -963,14 +966,16 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
             export WINEFSYNC=${WINEFSYNC:-1}
             [ "${D3D12METAL_DXMSYNC:-1}" = 1 ] && export WINEDXMSYNC=1
         fi
-        if [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
+        _cpu_topo="$SCRIPT_DIR/cpu_topology.sh"
+        [ -x "$_cpu_topo" ] || _cpu_topo="$SCRIPT_DIR/../cpu_topology.sh"
+        if [ -x "$_cpu_topo" ]; then
+            eval "$("$_cpu_topo" --env --cores "${D3D12METAL_CORES:-auto}")"
+        elif [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
             _cores_opt="${D3D12METAL_CORES:-auto}"
             if [ "$_cores_opt" = "auto" ]; then
-                _pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 0)
-                _ecores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)
-                if [ "${_ecores:-0}" -gt 0 ] && [ "${_pcores:-0}" -ge 8 ]; then
-                    export WINE_CPU_TOPOLOGY=$((_pcores - 2))
-                elif [ "${_ecores:-0}" -gt 0 ] && [ "${_pcores:-0}" -ge 4 ]; then
+                _pcores=$(/usr/sbin/sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 0)
+                _ecores=$(/usr/sbin/sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)
+                if [ "${_ecores:-0}" -gt 0 ] && [ "${_pcores:-0}" -ge 2 ]; then
                     export WINE_CPU_TOPOLOGY=$_pcores
                 fi
             elif [ "$_cores_opt" != "all" ] && [ "$_cores_opt" != "0" ]; then

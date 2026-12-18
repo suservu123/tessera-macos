@@ -5909,7 +5909,10 @@ public:
       }
       pthread_attr_destroy(&attr);
       static std::once_flag atexit_once;
-      std::call_once(atexit_once, [] { std::atexit([] { pso_pool().shutdown(); }); });
+      std::call_once(atexit_once, [] {
+        pso_qos_set_wake_callback([] { pso_pool().notify_qos_change(); });
+        std::atexit([] { pso_pool().shutdown(); });
+      });
     }
     uint32_t in_flight = ++g_pso_in_flight;
     uint32_t pk = g_pso_burst_peak.load(std::memory_order_relaxed);
@@ -5979,6 +5982,10 @@ public:
     idle_cv_.wait(l, [&] { return running_ == 0; });
   }
   unsigned worker_count() const { return num_workers_; }
+  void notify_qos_change() {
+    std::lock_guard<std::mutex> g(m_);
+    cv_.notify_all();
+  }
 private:
   static void *worker_entry(void *arg) {
     static_cast<PsoPool *>(arg)->worker_loop();
@@ -6011,28 +6018,47 @@ private:
   void worker_loop() {
 
     PsoQosTier last_tier = PsoQosTier::Utility;
+    const unsigned ecore_cap = pso_qos_ecore_limit();
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     pthread_setname_np("d3d12mtl.pso");
     for (;;) {
       std::shared_ptr<AsyncPso> job;
+      bool was_urgent = false;
       {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [&] { return stopping_.load(std::memory_order_relaxed) || !urgent_jobs_.empty() || !jobs_.empty(); });
+        cv_.wait(l, [&] {
+          if (stopping_.load(std::memory_order_relaxed)) return true;
+          if (!urgent_jobs_.empty()) return true;
+          if (jobs_.empty()) return false;
+          if (pso_qos_current_tier() == PsoQosTier::Background && bg_running_ >= ecore_cap) return false;
+          return true;
+        });
         if (stopping_.load(std::memory_order_relaxed)) break;
         if (!urgent_jobs_.empty()) {
           job = std::move(urgent_jobs_.front());
           urgent_jobs_.pop_front();
+          was_urgent = true;
         } else {
           job = std::move(jobs_.front());
           jobs_.pop_front();
+          bg_running_++;
         }
         running_++;
       }
-      pso_qos_apply_worker(&last_tier);
+      if (was_urgent) {
+        if (last_tier != PsoQosTier::Burst) {
+          pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+          last_tier = PsoQosTier::Burst;
+        }
+      } else {
+        pso_qos_apply_worker(&last_tier);
+      }
       run_async_job(job);
       {
         std::lock_guard<std::mutex> l(m_);
+        if (!was_urgent && bg_running_ > 0) --bg_running_;
         if (--running_ == 0) idle_cv_.notify_all();
+        if (!jobs_.empty()) cv_.notify_one();
       }
     }
   }
@@ -6048,6 +6074,7 @@ private:
   std::atomic<bool> stopping_{false};
   unsigned num_workers_ = 0;
   uint32_t running_ = 0;
+  uint32_t bg_running_ = 0;
 };
 PsoPool &pso_pool() { static PsoPool &p = *new PsoPool; return p; }
 
@@ -6372,14 +6399,17 @@ void pso_manifest_start_prewarm(id<MTLDevice> mtl, id<MTL4Compiler> plain_compil
   st->prewarm_total.store(records->size(), std::memory_order_relaxed);
   const bool sync_mode = getenv("D3D12MTL_PSO_PREWARM_SYNC") && getenv("D3D12MTL_PSO_PREWARM_SYNC")[0] == '1';
 
-  auto run = [mtl, plain_compiler, st, records, msc_dir]() {
+  auto run = [mtl, plain_compiler, st, records, msc_dir, sync_mode]() {
+    if (!sync_mode) pso_qos_pin_ecore("d3d12mtl.prewarm");
     @autoreleasepool {
       const double t0 = CACurrentMediaTime();
       const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-      const unsigned nworkers = (unsigned)std::min<size_t>(records->size(), std::min(4u, std::max(1u, hw / 2u)));
+      const unsigned cap = sync_mode ? std::min(4u, std::max(1u, hw / 2u)) : pso_qos_ecore_limit();
+      const unsigned nworkers = (unsigned)std::min<size_t>(records->size(), cap);
       std::atomic<size_t> cursor{0};
       std::atomic<uint64_t> compiled{0};
       auto worker = [&]() {
+        if (!sync_mode) pso_qos_pin_ecore("d3d12mtl.prewarm");
         @autoreleasepool {
           for (;;) {
             if (st->prewarm_stop.load(std::memory_order_acquire) ||

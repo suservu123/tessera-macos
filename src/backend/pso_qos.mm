@@ -1,10 +1,13 @@
 #include "pso_qos.hpp"
 #include "backend.hpp"
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <pthread.h>
 #include <pthread/qos.h>
+#include <sys/sysctl.h>
 #import <QuartzCore/QuartzCore.h>
 
 namespace d3d12mtl::backend {
@@ -52,6 +55,7 @@ QosState &state() {
 
 std::atomic<uint8_t> g_tier{(uint8_t)PsoQosTier::Utility};
 std::atomic<int> g_gpu_busy_pct{-1};
+std::atomic<void (*)()> g_wake_cb{nullptr};
 
 void apply_tier(Device *d, PsoQosTier tier, bool want_max_compile, uint32_t in_flight) {
   const uint8_t prev = g_tier.exchange((uint8_t)tier, std::memory_order_acq_rel);
@@ -63,12 +67,16 @@ void apply_tier(Device *d, PsoQosTier tier, bool want_max_compile, uint32_t in_f
     st.max_compile_on = eff_max;
   }
   if (prev != (uint8_t)tier) {
+    if (tier != PsoQosTier::Background) {
+      if (auto cb = g_wake_cb.load(std::memory_order_acquire)) cb();
+    }
     static std::atomic<int> logs{0};
     if (logs.fetch_add(1, std::memory_order_relaxed) < 20) {
       const char *name = tier == PsoQosTier::Burst ? "burst(P-cores)"
                        : tier == PsoQosTier::Background ? "gameplay-bg(E-cores)"
                                                         : "utility";
-      BLOG("pso_qos: -> %s (max_compile=%d, in_flight=%u)", name, eff_max ? 1 : 0, in_flight);
+      BLOG("pso_qos: -> %s (max_compile=%d, ecore_workers=%u, in_flight=%u)",
+           name, eff_max ? 1 : 0, pso_qos_ecore_limit(), in_flight);
     }
   }
 }
@@ -157,6 +165,41 @@ void pso_qos_note_present(Device *d, double now_s) {
   } else {
     apply_tier(d, PsoQosTier::Utility, false, in_flight);
   }
+}
+
+unsigned pso_qos_ecore_limit() {
+  static const unsigned limit = []() -> unsigned {
+    if (const char *e = getenv("D3D12MTL_PSO_ECORE_WORKERS"); e && *e) {
+      int v = atoi(e);
+      if (v >= 1) return (unsigned)std::min(v, 16);
+    }
+    uint32_t ec = 0;
+    size_t sz = sizeof(ec);
+    if (sysctlbyname("hw.perflevel1.physicalcpu", &ec, &sz, nullptr, 0) == 0 && ec >= 1u) {
+      return std::min(ec, 16u);
+    }
+    return 2u;
+  }();
+  return limit;
+}
+
+bool pso_qos_ecore_housekeeping_enabled() {
+  static const bool enabled = []() -> bool {
+    const char *e = getenv("D3D12MTL_ECORE_HOUSEKEEPING");
+    if (!e || !*e) return true;
+    return e[0] != '0';
+  }();
+  return enabled;
+}
+
+void pso_qos_pin_ecore(const char *thread_name) {
+  if (thread_name && *thread_name) pthread_setname_np(thread_name);
+  pthread_set_qos_class_self_np(
+      pso_qos_ecore_housekeeping_enabled() ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0);
+}
+
+void pso_qos_set_wake_callback(void (*cb)()) {
+  g_wake_cb.store(cb, std::memory_order_release);
 }
 
 }

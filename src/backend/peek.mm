@@ -1,6 +1,7 @@
 #import <Metal/Metal.h>
 #include "backend.hpp"
 #include "diag_capture.hpp"
+#include "pso_qos.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -187,6 +188,7 @@ void peek_present() {
     static int frames = 0;
     const int frame = ++frames;
     std::thread([list = std::move(list), dir = cur_dir, tag = cur_tag, use_png = cur_png, frame]() mutable {
+      pso_qos_pin_ecore("tessera.peek_io");
       @autoreleasepool {
         std::string logpath = tag.empty() ? (dir + "/peek" + std::to_string(frame) + ".txt")
                                           : (dir + "/passes_" + tag + ".txt");
@@ -674,6 +676,7 @@ void nan_scan_present(bool sync_flush) {
       nan_report_entries(std::move(list), cur_dir.empty() ? nullptr : cur_dir.c_str(), frame);
     } else {
       std::thread([list = std::move(list), dir = cur_dir, frame]() mutable {
+        pso_qos_pin_ecore("tessera.peek_io");
         nan_report_entries(std::move(list), dir.empty() ? nullptr : dir.c_str(), frame);
       }).detach();
     }

@@ -8,6 +8,7 @@
 #include "diag_capture.hpp"
 #include "backend.hpp"
 #include "present_internal.hpp"
+#include "pso_qos.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -236,6 +237,7 @@ void finalize_session_locked(double now, bool trigger_end_peek) {
 
   std::thread([dir, elapsed, frames, dts = std::move(dts), pp = std::move(pp),
                w, h, hdr10, dev, peak_vram, peak_therm, shots]() mutable {
+    pso_qos_pin_ecore("tessera.diag_io");
     if (!pp.empty()) {
       FILE *pf = fopen((dir + "/gpu_profile.txt").c_str(), "wb");
       if (pf) {
@@ -524,6 +526,7 @@ void diag_submit_frame_buffer(Device *d, id<MTLSharedEvent> ev, uint64_t done_at
                               MTLPixelFormat fmt, uint32_t w, uint32_t h, uint32_t bpr, bool hdr10, std::string path) {
   if (!d || !ev || !buf || path.empty()) return;
   std::thread([d, ev, done_at, buf, fmt, w, h, bpr, hdr10, path = std::move(path)]() {
+    pso_qos_pin_ecore("tessera.diag_io");
     @autoreleasepool {
       if ([ev waitUntilSignaledValue:done_at timeoutMS:2500]) {
         const uint32_t bpp = bytes_per_pixel(fmt);

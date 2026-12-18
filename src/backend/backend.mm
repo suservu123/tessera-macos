@@ -3,6 +3,7 @@
 #include "ps_rootconst_spec.hpp"
 #include "memory_keeper.hpp"
 #include "pso_batch_promote.hpp"
+#include "pso_qos.hpp"
 #include "dead_draw_elide.hpp"
 #include "rt_pool.hpp"
 #include "vblank_sync.hpp"
@@ -12363,7 +12364,7 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
   dispatch_source_t src = dispatch_source_create(
       DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
       DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+      dispatch_get_global_queue(pso_qos_ecore_housekeeping_enabled() ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0));
   if (src) {
     mem_pressure_src = src;
     Device *self = this;
@@ -12397,8 +12398,7 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
   if (!pin_allowed) return;
   heartbeat_stop.store(false, std::memory_order_release);
   heartbeat_thread = std::thread([this, phys_mem] {
-    pthread_setname_np("tessera.residency_hb");
-    pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+    pso_qos_pin_ecore("tessera.residency_hb");
     std::unique_lock<std::mutex> lk(heartbeat_lock);
     while (!heartbeat_stop.load(std::memory_order_acquire)) {
       if (heartbeat_cv.wait_for(lk, std::chrono::seconds(1),

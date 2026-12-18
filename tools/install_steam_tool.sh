@@ -14,8 +14,8 @@ to_os=${TESSERA_TO_OSLIST:-macos}
 install_one() { # <folder> <display name> <mode>
   local dst="$base/$1"
   mkdir -p "$dst"
-  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$src/pe_probes.py" "$src/../cache_gc.py" "$dst/"
-  chmod +x "$dst/run" "$dst/apple_hw.py" "$dst/cache_gc.py"
+  cp "$src/toolmanifest.vdf" "$src/run" "$src/ue_config.sh" "$src/pad_config.sh" "$src/mods_hw.sh" "$src/detect_api.py" "$src/apple_hw.py" "$src/pe_probes.py" "$src/../cache_gc.py" "$src/../cpu_topology.sh" "$dst/"
+  chmod +x "$dst/run" "$dst/apple_hw.py" "$dst/cache_gc.py" "$dst/cpu_topology.sh"
   local rs_bin="$src/../../rust/tessera-tools/target/release/tessera-tools"
   if [ -x "$rs_bin" ]; then
     cp "$rs_bin" "$dst/tessera-tools"
