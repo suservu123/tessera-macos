@@ -1144,7 +1144,7 @@ with open(sys.argv[1], "rb") as f:
           [ -n "${dmc5_auto_dx11:-}" ] && echo "dmc5: auto DX11 Metal 4 (pass -dxm-api=dx12 to override)";
           [ -n "${rdr2_auto_dx12:-}" ] && echo "rdr2: auto DX12 Metal 4 (pass -dxm-api=vulkan to override)";
           [ -n "${grim_auto_x64:-}" ] && echo "grimdawn: auto /x64 (pass -dxm-no-x64 to stay 32-bit)${grim_opt_tuned:+, options.txt tuned (maxResourceThreads/tripleBuffer)}";
-          [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (${dotnet_core_hit:+self-contained .NET Core: $dotnet_core_hit, }PE/runtime: $mscoree_hit)";
+          [ -n "${mscoree_hit:-}" ] && echo "dotnet: mscoree enabled (${dotnet_core_hit:+self-contained .NET Core: $dotnet_core_hit, }${wpf_hit:+WPF SW render: $wpf_hit, }PE/runtime: $mscoree_hit)";
           [ -n "${mc_hit:-}" ] && echo "malloc: MallocSpaceEfficient=1 (fixed-base PE: $mc_hit)";
           [ -n "${DXM_HOOK_BACKEND:-}" ] && echo "upscaler-fg: backend=$DXM_HOOK_BACKEND (${DXM_HOOK_REASON:-auto})";
           [ -n "${D3D12MTL_UPSCALER:-}" ] && echo "upscaler: D3D12MTL_UPSCALER=$D3D12MTL_UPSCALER (runtime=${D3D12MTL_FSR4_RUNTIME:-none})";

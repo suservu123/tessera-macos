@@ -108,6 +108,7 @@ for p in sys.argv[1:]:
         fi
     fi
     dotnet_core_hit=""
+    wpf_hit=""
     local ddir df dbase dlow
     local dotnet_dirs=()
     [ -d "$exe_dir" ] && dotnet_dirs+=("$exe_dir")
@@ -122,8 +123,9 @@ for p in sys.argv[1:]:
             dlow=$(printf '%s' "$dbase" | tr '[:upper:]' '[:lower:]')
             case "$dlow" in
                 coreclr.dll|hostfxr.dll)
-                    dotnet_core_hit="$dbase"
-                    break 2 ;;
+                    [ -n "$dotnet_core_hit" ] || dotnet_core_hit="$dbase" ;;
+                wpfgfx_cor3.dll|wpfgfx_v0400.dll|presentationframework.dll)
+                    [ -n "$wpf_hit" ] || wpf_hit="$dbase" ;;
             esac
         done
     done
@@ -132,6 +134,17 @@ for p in sys.argv[1:]:
         export DOTNET_SYSTEM_GLOBALIZATION_USENLS="${DOTNET_SYSTEM_GLOBALIZATION_USENLS:-1}"
         export DOTNET_EnableWriteXorExecute="${DOTNET_EnableWriteXorExecute:-0}"
         export COMPlus_EnableWriteXorExecute="${COMPlus_EnableWriteXorExecute:-0}"
+    fi
+    # WPF apps create one shared IDirect3DDevice9Ex with separate swap chains per Popup/Window.
+    # mtld3d D3D9 only has one CAMetalLayer per device (ignoring secondary swap chains and dirty rects),
+    # causing WPF Popups (virtual keyboard, dropdowns, tooltips) to flash onto the main window and vanish.
+    # Setting HKCU\Software\Microsoft\Avalon.Graphics\DisableHWAcceleration=1 switches WPF cleanly to
+    # per-HWND GDI software rendering without affecting D3D9/11/12 games launched by the app.
+    if [ -n "$wpf_hit" ] && [ "${D3D12METAL_WPF_SW:-1}" = 1 ]; then
+        local ureg="${compat:-${data:-}}/pfx/user.reg"
+        if [ -f "$ureg" ] && ! grep -q 'Avalon\.Graphics' "$ureg" 2>/dev/null; then
+            printf '\n[Software\\\\Microsoft\\\\Avalon.Graphics] 1700000000\n"DisableHWAcceleration"=dword:00000001\n' >> "$ureg" 2>/dev/null || true
+        fi
     fi
     base_wdo="mscoree,mshtml="
     [ -n "$mscoree_hit" ] && base_wdo="mshtml="
@@ -201,6 +214,10 @@ prepare_apple_cpu_registry() {
             printf '"~MHz"=dword:%s\r\n\r\n' "$cpu_mhz_hex"
             i=$((i + 1))
         done
+        if [ -n "${wpf_hit:-}" ] && [ "${D3D12METAL_WPF_SW:-1}" = 1 ]; then
+            printf '[HKEY_CURRENT_USER\\Software\\Microsoft\\Avalon.Graphics]\r\n'
+            printf '"DisableHWAcceleration"=dword:00000001\r\n\r\n'
+        fi
     } > "$cpu_reg"
     cpu_reg_ready="$cpu_reg"
 }
