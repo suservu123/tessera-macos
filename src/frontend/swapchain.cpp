@@ -139,6 +139,12 @@ public:
     HRESULT vhr = validate_d3d12_present(sync_interval, flags, desc_, fs_.is_fullscreen());
     if (FAILED(vhr)) return vhr;
     if (flags & DXGI_PRESENT_TEST) return S_OK;
+    if (!composition_) {
+      IDXGIFactory *fac = nullptr;
+      GetParent(__uuidof(IDXGIFactory), (void **)&fac);
+      fs_.commit_deferred_fullscreen(fac, desc_.Width, desc_.Height, desc_.Flags);
+      if (fac) fac->Release();
+    }
     if (take_skip_present()) {
       static std::atomic<int> logged{0};
       if (!logged++) D3D12MTL_ERR("DLSS frame generation: Streamline's generated frames are dropped; ANR makes them at present");
@@ -525,6 +531,7 @@ public:
     if (fac) fac->Release();
     return hr;
   }
+  void defer_initial_fullscreen(IDXGIOutput *target) { fs_.defer_initial_fullscreen(target); }
   HRESULT STDMETHODCALLTYPE GetFullscreenState(WINBOOL *fullscreen, IDXGIOutput **target) override {
     return fs_.get_fullscreen_state(fullscreen, target);
   }
@@ -768,8 +775,12 @@ extern "C" HRESULT WINAPI d3d12mtl_create_swapchain_fs(IUnknown *queue, IDXGIFac
   if (FAILED(hr)) { sc->Release(); return hr; }
   sc->set_parent(factory);
   if (fs_desc && !fs_desc->Windowed) {
-    HRESULT fhr = sc->SetFullscreenState(TRUE, nullptr);
-    if (FAILED(fhr)) { sc->Release(); return fhr; }
+    if (FullscreenController::defer_initial_fullscreen_enabled()) {
+      sc->defer_initial_fullscreen(nullptr);
+    } else {
+      HRESULT fhr = sc->SetFullscreenState(TRUE, nullptr);
+      if (FAILED(fhr)) { sc->Release(); return fhr; }
+    }
   }
   *out = sc;
   return S_OK;

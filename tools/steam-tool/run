@@ -33,6 +33,11 @@ for p in "$R/python/bin/python3" /Library/Developer/CommandLineTools/usr/bin/pyt
 done
 TESSERA_TOOLS="$SCRIPT_DIR/tessera-tools"
 [ -x "$TESSERA_TOOLS" ] || TESSERA_TOOLS="$SCRIPT_DIR/../../rust/tessera-tools/target/release/tessera-tools"
+appid=${SteamAppId:-${SteamGameId:-0}}
+data=$R/compatdata/$appid
+for _gconf in "$data/d3d12-metal.conf" "$data/tessera.conf"; do
+    [ -f "$_gconf" ] && . "$_gconf"
+done
 verb=${1:-}; shift || true
 # Launch flags: Steam on macOS cannot start a compatibility tool with "NAME=value %command%"
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
@@ -71,6 +76,11 @@ verb=${1:-}; shift || true
 #   -dxm-crossarch-safe                  enable CROSSARCH_XTAJIT_SAFE_MODE=1 under CrossArchitecture
 #   -dxm-x64-frontend / -dxm-no-x64-frontend  in-JIT x86-64 D3D12 recording frontend (d3d12x64.dll, default on)
 #   -dxm-fast-x87 / -dxm-no-fast-x87     FEX 64-bit hardware x87 float mode for 32-bit/DX8/DX9 games (default auto)
+#   -dxm-fex-fast / -dxm-fex-strict-tso  GE-Proton ARM64 FEX fast TSO (VectorTSO=0, MemcpySetTSO=0, HalfBarrierTSO=1, Multiblock=1, MaxInst=500; default on)
+#   -dxm-heap-delay-free                 delay Wine heap frees for older games with use-after-free bugs (PROTON_HEAP_DELAY_FREE=1)
+#   -dxm-block-hosts=<h1,h2,...>         block telemetry/launcher hostnames in Wine ws2_32 (WINE_BLOCK_HOSTS)
+#   -dxm-defer-fullscreen                defer creation-time DXGI fullscreen transition until first non-test Present (probe swapchain fix)
+#   -dxm-media=<auto|winedmo|gst>        Media Foundation demuxer backend (default auto: FFmpeg winedmo demuxer + Apple VideoToolbox HW decode)
 #   -dxm-cache-max-gb=<N>                auto-trim shader/PSO caches to <N> GB after exit (default 4)
 #   -dxm-audio-quality / -dxm-no-bt-hfp / -dxm-audio-downmix / -dxm-net-qos  Wine audio & socket QoS controls
 #   -dxm-diag[=full]                     toggleable scene diagnostic capture via Option+D / F10 (saves to ~/Desktop/tessera-diag)
@@ -255,6 +265,14 @@ for a in "$@"; do
         -dxm-no-gl-zink) export WINE_USE_EGL=0 ;;
         -dxm-fast-x87) D3D12METAL_FAST_X87=1 ;;
         -dxm-no-fast-x87) D3D12METAL_FAST_X87=0 ;;
+        -dxm-fex-fast) D3D12METAL_FEX_FAST=1 ;;
+        -dxm-fex-strict-tso|-dxm-no-fex-fast) D3D12METAL_FEX_FAST=0 ;;
+        -dxm-heap-delay-free) export PROTON_HEAP_DELAY_FREE=1 WINE_HEAP_DELAY_FREE=1 ;;
+        -dxm-no-heap-delay-free) export PROTON_HEAP_DELAY_FREE=0 WINE_HEAP_DELAY_FREE=0 ;;
+        -dxm-block-hosts=*) export WINE_BLOCK_HOSTS="${WINE_BLOCK_HOSTS:+${WINE_BLOCK_HOSTS},}${a#-dxm-block-hosts=}" ;;
+        -dxm-defer-fullscreen) export D3D12MTL_DEFER_INITIAL_FULLSCREEN=1 ;;
+        -dxm-no-defer-fullscreen) export D3D12MTL_DEFER_INITIAL_FULLSCREEN=0 ;;
+        -dxm-media=*) export WINE_MEDIA_BACKEND=${a#-dxm-media=} ;;
         -dxm-fps=*) export D3D12MTL_FPS_LIMIT=${a#-dxm-fps=} ;;
         -dxm-bg-fps=*) export D3D12MTL_BG_FPS=${a#-dxm-bg-fps=} ;;
         -dxm-chill) export D3D12MTL_FPS_LIMIT=40 D3D12MTL_POWER_PROFILE=eco ;;
@@ -338,7 +356,7 @@ for a in "$@"; do
         -dxm-env:*)
             kv=${a#-dxm-env:}
             case ${kv%%=*} in
-                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_DIAG*|TESSERA_FORCE_*|FEX_*|CROSSARCH_*|XTAJIT_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
+                D3D12MTL_*|D3D12METAL_*|FSR4_*|MTL_*|MTLD3D_*|PROTON_HEAP_DELAY_FREE|WINE_HEAP_DELAY_FREE|WINE_BLOCK_HOSTS|WINE_MEDIA_BACKEND|WINE_FSYNC_*|WINE_DXMSYNC_*|WINEDXMSYNC|WINE_THREAD_INFO_CACHE|WINE_THREAD_PRIO_*|WINE_YIELD_COALESCE|WINE_TCP_NOOPT|WINE_DUALSTACK_IPV4_OPTIONS|WINE_COREAUDIO_*|WINE_SOCKET_*|WINEBUS_*|TESSERA_PAD_*|TESSERA_VK_*|TESSERA_POST_*|TESSERA_HUD_*|TESSERA_D3D11_*|TESSERA_MTLD3D_*|TESSERA_DIAG*|TESSERA_FORCE_*|FEX_*|CROSSARCH_*|XTAJIT_*|TESSERA_LE_*) [ "$kv" != "${kv%%=*}" ] && export "$kv" ;;
                 *) echo "ignored launch flag $a (only D3D12MTL_*, D3D12METAL_*, FSR4_*, MTL_*, WINE_*, WINEBUS_*, TESSERA_*, FEX_*, CROSSARCH_*, XTAJIT_*)" >&2 ;;
             esac ;;
         -dxm-print) dxm_print=1 ;;
@@ -354,8 +372,6 @@ set -- ${args[@]+"${args[@]}"}
 # Lumen's surface cache came out black (shadowed areas pitch black). On again since 2026-12-05 (the user's choice);
 # shadowed areas can still come out too dark there.
 : "${D3D12METAL_LUMEN:=game}"
-appid=${SteamAppId:-${SteamGameId:-0}}
-data=$R/compatdata/$appid
 case $verb in
     getcompatpath) printf '%s\n' "$data"; exit 0 ;;
     waitforexitandrun|run)
@@ -1032,6 +1048,13 @@ with open(sys.argv[1], "rb") as f:
                 export FEX_X87REDUCEDPRECISION=1
             fi
         fi
+        if [ "${D3D12METAL_FEX_FAST:-1}" != 0 ]; then
+            export FEX_VECTORTSOENABLED=${FEX_VECTORTSOENABLED:-0}
+            export FEX_MEMCPYSETTSOENABLED=${FEX_MEMCPYSETTSOENABLED:-0}
+            export FEX_HALFBARRIERTSOENABLED=${FEX_HALFBARRIERTSOENABLED:-1}
+            export FEX_MULTIBLOCK=${FEX_MULTIBLOCK:-1}
+            export FEX_MAXINST=${FEX_MAXINST:-500}
+        fi
         # Control (AppID 870780) & games shipping CoherentGTJS.dll (Chromium/V8 JS JIT) allocate/unmap
         # anonymous executable pages that trigger an OOB read crash (0xc0000005) inside
         # FEXCore::DiskCache::DiskCache::Store(). Disabling anonymous disk caching avoids the crash cleanly.
@@ -1087,6 +1110,10 @@ with open(sys.argv[1], "rb") as f:
           echo "emu: $resolved_emu ($want_emu_dll)${emu_fallback_note}${CROSSARCH_XTAJIT_SAFE_MODE:+ [SAFE_MODE=1]}";
           [ -n "${WINEDLLOVERRIDES:-}" ] && echo "mods: WINEDLLOVERRIDES=$WINEDLLOVERRIDES";
           [ "${FEX_X87REDUCEDPRECISION:-0}" = 1 ] && echo "fex: FEX_X87REDUCEDPRECISION=1";
+          [ "${D3D12METAL_FEX_FAST:-1}" != 0 ] && echo "fex: fast-tso (VectorTSO=${FEX_VECTORTSOENABLED:-0} MemcpySetTSO=${FEX_MEMCPYSETTSOENABLED:-0} HalfBarrierTSO=${FEX_HALFBARRIERTSOENABLED:-1} Multiblock=${FEX_MULTIBLOCK:-1} MaxInst=${FEX_MAXINST:-500})";
+          [ -n "${WINE_BLOCK_HOSTS:-}" ] && echo "net: WINE_BLOCK_HOSTS=$WINE_BLOCK_HOSTS";
+          [ -n "${WINE_MEDIA_BACKEND:-}" ] && echo "media: WINE_MEDIA_BACKEND=$WINE_MEDIA_BACKEND";
+          [ "${PROTON_HEAP_DELAY_FREE:-0}" = 1 ] && echo "mem: PROTON_HEAP_DELAY_FREE=1";
           [ "${fex_no_anon_cache:-0}" = 1 ] && echo "fex: FEX_DISKCACHEANONCACHING=0 (Control/CoherentGTJS DiskCache::Store crash fix)";
           [ -n "${redlauncher_skipped:-}" ] && echo "launcher: auto --launcher-skip for REDprelauncher.exe (pass -dxm-redlauncher to keep REDlauncher)";
           [ -n "${control_bypassed:-}" ] && echo "control: auto-bypass Control.exe -> $control_bypassed (pass -dxm-control-launcher to keep launcher)";
@@ -1100,7 +1127,7 @@ with open(sys.argv[1], "rb") as f:
         if [ "$dxm_print" = 1 ]; then
             { echo "launch flags: mode=$mode api=${detected_api:-forced} emu=$resolved_emu($want_emu_dll) dlss=${D3D12METAL_DLSS:-1} nanite=${D3D12METAL_NANITE:-1} lumen=${D3D12METAL_LUMEN:-0}" \
                    "fast_shadows=${D3D12METAL_FAST_SHADOWS:-0} hud=${D3D12METAL_HUD:-0} capture=${D3D12METAL_CAPTURE:-0}" \
-                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX|CROSSARCH|XTAJIT)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
+                   "retina=${WINE_MAC_RETINA:-0}; env: $(env | grep -E '^(D3D12MTL|D3D12METAL|MTL|WINE_FSYNC|WINE_DXMSYNC|WINEMAC|FSR4|VK|TESSERA_VK|TESSERA_POST|TESSERA_D3D11|FEX|CROSSARCH|XTAJIT)_|^WINEDXMSYNC=|^PROTON_NO_FSYNC|^PROTON_HEAP_DELAY_FREE=|^WINE_HEAP_DELAY_FREE=|^WINE_BLOCK_HOSTS=|^WINE_MEDIA_BACKEND=|^WINEDLLOVERRIDES=|^PROCESSOR_IDENTIFIER=|^MallocSpaceEfficient=' | sort | tr '\n' ' ')"
               echo "game command: $* ${extra[*]+${extra[*]}}"; } >> "$R/logs/steam-tool.log" 2>/dev/null
             exit 0
         fi

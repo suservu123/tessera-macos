@@ -1,5 +1,6 @@
 #pragma once
 #include "dxgi_common.hpp"
+#include <atomic>
 #include <mutex>
 
 namespace d3d12mtl {
@@ -14,6 +15,10 @@ public:
 
   void init(HWND hwnd, bool composition, const DXGI_SWAP_CHAIN_FULLSCREEN_DESC *fs_desc);
   void shutdown();
+
+  static bool defer_initial_fullscreen_enabled();
+  void defer_initial_fullscreen(IDXGIOutput *target);
+  void commit_deferred_fullscreen(IDXGIFactory *factory, UINT buffer_w, UINT buffer_h, UINT flags);
 
   HRESULT set_fullscreen_state(WINBOOL fullscreen, IDXGIOutput *target, IDXGIFactory *factory, UINT buffer_w,
                                UINT buffer_h, UINT flags);
@@ -39,6 +44,8 @@ private:
   bool fullscreen_ = false;
   bool in_transition_ = false;
   bool mode_changed_ = false;
+  std::atomic<bool> deferred_fullscreen_{false};
+  IDXGIOutput *deferred_target_ = nullptr;
   IDXGIOutput *output_ = nullptr;
   HMONITOR monitor_ = nullptr;
   DXGI_SWAP_CHAIN_FULLSCREEN_DESC fs_desc_ = {{0, 0}, DXGI_MODE_SCANLINE_ORDER_UNSPECIFIED,

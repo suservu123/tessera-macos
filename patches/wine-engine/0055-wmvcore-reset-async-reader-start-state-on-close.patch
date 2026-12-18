@@ -1,0 +1,13 @@
+Subject: [PATCH] wmvcore: Reset async reader clock_start on close.
+
+---
+--- a/dlls/wmvcore/async_reader.c
++++ b/dlls/wmvcore/async_reader.c
+@@ -748,6 +748,7 @@ static void async_reader_close(struct async_reader *reader)
+     free(reader->streams);
+     reader->streams = NULL;
+     reader->stream_count = 0;
++    reader->clock_start = 0;
+ 
+     if (reader->allocator)
+         IWMReaderAllocatorEx_Release(reader->allocator);

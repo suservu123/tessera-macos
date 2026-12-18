@@ -86,8 +86,48 @@ void FullscreenController::init(HWND hwnd, bool composition, const DXGI_SWAP_CHA
   }
 }
 
+bool FullscreenController::defer_initial_fullscreen_enabled() {
+  static const bool enabled = [] {
+    char v[16];
+    DWORD n = GetEnvironmentVariableA("D3D12MTL_DEFER_INITIAL_FULLSCREEN", v, sizeof(v));
+    return n > 0 && n < sizeof(v) && v[0] != '0' && v[0] != 'f' && v[0] != 'F';
+  }();
+  return enabled;
+}
+
+void FullscreenController::defer_initial_fullscreen(IDXGIOutput *target) {
+  std::lock_guard<std::recursive_mutex> lk(mu_);
+  if (deferred_target_) {
+    deferred_target_->Release();
+    deferred_target_ = nullptr;
+  }
+  if (target) {
+    target->AddRef();
+    deferred_target_ = target;
+  }
+  deferred_fullscreen_.store(true, std::memory_order_release);
+}
+
+void FullscreenController::commit_deferred_fullscreen(IDXGIFactory *factory, UINT buffer_w, UINT buffer_h, UINT flags) {
+  if (!deferred_fullscreen_.load(std::memory_order_acquire)) return;
+  std::lock_guard<std::recursive_mutex> lk(mu_);
+  if (!deferred_fullscreen_.load(std::memory_order_relaxed)) return;
+  deferred_fullscreen_.store(false, std::memory_order_release);
+  IDXGIOutput *target = deferred_target_;
+  deferred_target_ = nullptr;
+  if (!fullscreen_ && !in_transition_) {
+    enter_fullscreen_locked(target, factory, buffer_w, buffer_h, flags);
+  }
+  if (target) target->Release();
+}
+
 void FullscreenController::shutdown() {
   std::lock_guard<std::recursive_mutex> lk(mu_);
+  deferred_fullscreen_.store(false, std::memory_order_release);
+  if (deferred_target_) {
+    deferred_target_->Release();
+    deferred_target_ = nullptr;
+  }
   if (!fullscreen_) {
     if (output_) {
       output_->Release();
@@ -339,6 +379,11 @@ HRESULT FullscreenController::set_fullscreen_state(WINBOOL fullscreen, IDXGIOutp
   if (target && FAILED(target->GetDesc(&target_desc))) return DXGI_ERROR_INVALID_CALL;
 
   std::lock_guard<std::recursive_mutex> lk(mu_);
+  deferred_fullscreen_.store(false, std::memory_order_release);
+  if (deferred_target_) {
+    deferred_target_->Release();
+    deferred_target_ = nullptr;
+  }
   if (want == fullscreen_) {
     if (!want) return S_OK;
     if (!target) return S_OK;

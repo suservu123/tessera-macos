@@ -1,0 +1,42 @@
+Subject: [PATCH] xinput: Do not block on stale controller read events.
+
+---
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -640,15 +640,22 @@ static void read_controller_state(struct xinput_controller *controller)
+     ULONG i, button_length, value;
+     BOOL ret;
+ 
+-    if (!GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, TRUE))
++    ret = GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, FALSE);
++    if (!ret && GetLastError() == ERROR_IO_INCOMPLETE)
+     {
+-        if (GetLastError() == ERROR_OPERATION_ABORTED) return;
+-        if (GetLastError() == ERROR_ACCESS_DENIED || GetLastError() == ERROR_INVALID_HANDLE ||
+-            GetLastError() == ERROR_DEVICE_NOT_CONNECTED)
++        ResetEvent(controller->hid.read_event);
++        ret = GetOverlappedResult(controller->device, &controller->hid.read_ovl, &read_len, FALSE);
++    }
++    if (!ret)
++    {
++        DWORD error = GetLastError();
++        if (error == ERROR_OPERATION_ABORTED || error == ERROR_IO_INCOMPLETE) return;
++        if (error == ERROR_ACCESS_DENIED || error == ERROR_INVALID_HANDLE ||
++            error == ERROR_DEVICE_NOT_CONNECTED)
+         {
+             controller_destroy(controller, TRUE);
+         }
+-        else ERR("Failed to read input report, GetOverlappedResult failed with error %lu\n", GetLastError());
++        else ERR("Failed to read input report, GetOverlappedResult failed with error %lu\n", error);
+         return;
+     }
+ 
+@@ -834,7 +844,7 @@ static DWORD WINAPI hid_update_thread_proc(void *param)
+     {
+         if (ret == count) while (PeekMessageW(&msg, hwnd, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+         if (ret == WAIT_TIMEOUT) update_controller_list();
+-        if (ret < count - 1) read_controller_state(devices[ret]);
++        if (ret < count - 1 && devices[ret]->device && devices[ret]->enabled) read_controller_state(devices[ret]);
+ 
+         count = 0;
+         timeout = 2000;

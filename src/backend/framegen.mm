@@ -147,8 +147,18 @@ struct AnrState {
 
   void wait_idle() {
     if (worker) dispatch_sync(worker, ^{});
-    if (pq_ev && pq_ev.signaledValue < pq_val && ![pq_ev waitUntilSignaledValue:pq_val timeoutMS:500])
-      BERR("ANR frame generation: present queue did not finish in 0.5 s");
+    if (pq_ev && pq_ev.signaledValue < pq_val) {
+      bool done = false;
+      for (int i = 0; !done && i < 5; i++) {
+        done = [pq_ev waitUntilSignaledValue:pq_val timeoutMS:100];
+      }
+      if (!done) {
+        BERR("ANR frame generation: present queue did not finish in 0.5 s");
+        if (shutting_down.load(std::memory_order_acquire) && pq_ev.signaledValue < pq_val) {
+          pq_ev.signaledValue = pq_val;
+        }
+      }
+    }
   }
 
   void release_gpu(Device *d) {
@@ -1605,6 +1615,8 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
           S->fg_wait_drawable += CACurrentMediaTime() - td0;
         }
         if (!drw) {
+          if (A->shutting_down.load(std::memory_order_acquire) || S->fg_shutting_down.load(std::memory_order_acquire))
+            return A->pq_val;
           const uint64_t sig = ++A->pq_val;
           [A->pq signalEvent:A->pq_ev value:sig];
           return sig;
@@ -1655,6 +1667,16 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
           if (a.first == pa) a.second = sig;
         return sig;
       };
+
+      if (A->shutting_down.load(std::memory_order_acquire) || S->fg_shutting_down.load(std::memory_order_acquire)) {
+        A->set_free_at[set_idx] = A->pq_val;
+        {
+          std::lock_guard<std::mutex> il(ps_ref->inflight_mtx);
+          if (ps_ref->inflight_jobs > 0) ps_ref->inflight_jobs--;
+        }
+        ps_ref->inflight_cv.notify_all();
+        return;
+      }
 
       [A->pq waitForEvent:game_tl value:ready_val];
       double steps[4] = {};
@@ -1731,12 +1753,14 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
   const double t_real0 = CACurrentMediaTime();
   id<CAMetalDrawable> real = [S->layer nextDrawable];
   S->fg_wait_drawable += CACurrentMediaTime() - t_real0;
-  id<MTL4CommandAllocator> alloc2 = q->acquire_allocator();
-  id<MTL4CommandBuffer> cb2 = [d->mtl newCommandBuffer];
-  [cb2 beginCommandBufferWithAllocator:alloc2];
-  if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
-  if (real) blit_to_drawable(S, cb2, src, real);
-  submit(cb2, alloc2, real, step);
+  if (real) {
+    id<MTL4CommandAllocator> alloc2 = q->acquire_allocator();
+    id<MTL4CommandBuffer> cb2 = [d->mtl newCommandBuffer];
+    [cb2 beginCommandBufferWithAllocator:alloc2];
+    if (id<MTLResidencySet> rs = S->layer.residencySet) [cb2 useResidencySet:rs];
+    blit_to_drawable(S, cb2, src, real);
+    submit(cb2, alloc2, real, step);
+  }
   S->presents++;
   fg_count_and_log(S, (uint32_t)eff_mult,
                    use_next ? (eff_mult == 4 ? "DXM-FG 4x" : eff_mult == 3 ? "DXM-FG 3x" : "DXM-FG 2x")

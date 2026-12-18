@@ -163,7 +163,11 @@ public:
     if (desc_.Stereo) create_stereo_tex();
     buffer_tracker_.snapshot(inner_, desc_);
     if (fs_desc && !fs_desc->Windowed && !composition_) {
-      fs_.set_fullscreen_state(TRUE, restrict_output, factory, desc_.Width, desc_.Height, desc_.Flags);
+      if (FullscreenController::defer_initial_fullscreen_enabled()) {
+        fs_.defer_initial_fullscreen(restrict_output);
+      } else {
+        fs_.set_fullscreen_state(TRUE, restrict_output, factory, desc_.Width, desc_.Height, desc_.Flags);
+      }
     }
   }
 
@@ -883,6 +887,12 @@ private:
     HRESULT vhr = validate_present_args(sync_interval, flags, desc_, fs_.is_fullscreen(), false);
     if (FAILED(vhr)) return vhr;
     if (flags & DXGI_PRESENT_TEST) return S_OK;
+    if (!composition_) {
+      IDXGIFactory *fac = nullptr;
+      GetParent(__uuidof(IDXGIFactory), (void **)&fac);
+      fs_.commit_deferred_fullscreen(fac, desc_.Width, desc_.Height, desc_.Flags);
+      if (fac) fac->Release();
+    }
     if (!composition_ && gdi_present_enabled_fast()) blit_to_gdi(flags, params);
     if (composition_ && sync_interval > 0) {
       HDC scr = GetDC(nullptr);

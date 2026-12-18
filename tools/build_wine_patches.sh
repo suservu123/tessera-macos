@@ -77,8 +77,8 @@ fi
 if [ "$DO_ENGINE" = 1 ]; then
     for p in "$REPO"/patches/wine-engine/*.patch; do
         [ -f "$p" ] || continue
-        # 0018/0022/0025/0026/0037/0038/0040 build on mouselook/DualSense patches; skip if --engine-only
-        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]] || [[ "$(basename "$p")" == 0025-* ]] || [[ "$(basename "$p")" == 0026-* ]] || [[ "$(basename "$p")" == 0037-* ]] || [[ "$(basename "$p")" == 0038-* ]] || [[ "$(basename "$p")" == 0040-* ]]; }; then
+        # 0018/0022/0025/0026/0037/0038/0040/0052/0053 build on mouselook/DualSense patches; skip if --engine-only
+        if [ "$DO_DUALSENSE" = 0 ] && { [[ "$(basename "$p")" == 0018-* ]] || [[ "$(basename "$p")" == 0022-* ]] || [[ "$(basename "$p")" == 0025-* ]] || [[ "$(basename "$p")" == 0026-* ]] || [[ "$(basename "$p")" == 0037-* ]] || [[ "$(basename "$p")" == 0038-* ]] || [[ "$(basename "$p")" == 0040-* ]] || [[ "$(basename "$p")" == 0052-* ]] || [[ "$(basename "$p")" == 0053-* ]]; }; then
             continue
         fi
         PATCHES+=("$p")
@@ -168,6 +168,11 @@ if [ "$DO_ENGINE" = 1 ]; then
         dlls/mountmgr.sys/aarch64-windows/mountmgr.sys
         dlls/windows.gaming.input/aarch64-windows/windows.gaming.input.dll
         dlls/windows.networking.connectivity/aarch64-windows/windows.networking.connectivity.dll
+        dlls/ws2_32/aarch64-windows/ws2_32.dll
+        dlls/wmvcore/aarch64-windows/wmvcore.dll
+        dlls/mfsrcsnk/aarch64-windows/mfsrcsnk.dll
+        dlls/mf/aarch64-windows/mf.dll
+        dlls/quartz/aarch64-windows/quartz.dll
     )
 fi
 

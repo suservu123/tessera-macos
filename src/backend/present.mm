@@ -901,9 +901,19 @@ uint32_t swapchain_destroy(d3dmtl_handle_arg *a) {
   S->fg_shutting_down.store(true, std::memory_order_release);
   pq_unwatch(S);
   { SwapChain *e = S; g_present_sc.compare_exchange_strong(e, nullptr); }
-  if (S->pq_ev) [S->pq_ev waitUntilSignaledValue:S->pq_val timeoutMS:2000];
+  if (S->pq_ev) {
+    const uint64_t want = S->pq_val.load(std::memory_order_acquire);
+    bool done = S->pq_ev.signaledValue >= want;
+    for (int i = 0; !done && i < 5 && !S->pq_forced.load(std::memory_order_acquire); i++) {
+      done = [S->pq_ev waitUntilSignaledValue:want timeoutMS:100];
+    }
+    if (!done && S->pq_ev.signaledValue < want) {
+      S->pq_forced.store(true, std::memory_order_release);
+      S->pq_ev.signaledValue = want;
+    }
+  }
   if (S->probe && (S->probe_queue || S->pq)) {
-    if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:2000];
+    if (S->probe_queue) [S->probe_queue->timeline waitUntilSignaledValue:S->probe_done_at timeoutMS:1000];
     const uint8_t *px = (const uint8_t *)S->probe.contents;
     fprintf(stderr, "d3d12mtl present probe: drawable pixel (4,4) of the last frame = B%u G%u R%u A%u\n", px[0], px[1],
             px[2], px[3]);
@@ -1281,7 +1291,13 @@ static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *genera
   if (waited > 0.2)
     BLOG("present: nextDrawable took %.0f ms (%s)%s", waited * 1000, pacing_state_text().c_str(), drawable ? "" : ", none");
   if (!drawable) {
-    BERR("present: no drawable (window hidden or minimized?)");
+    static std::atomic<double> last_no_drw_log{0.0};
+    const double now_nd = CACurrentMediaTime();
+    double prev_nd = last_no_drw_log.load(std::memory_order_relaxed);
+    if (now_nd - prev_nd >= 2.0 && last_no_drw_log.compare_exchange_strong(prev_nd, now_nd)) {
+      BERR("present: no drawable (window hidden, occluded, or backpressured); skipping present");
+    }
+    if (waited < 0.004) usleep(4000);
     return D3DMTL_OK;
   }
 
