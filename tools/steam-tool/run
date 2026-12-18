@@ -879,10 +879,12 @@ for p in sys.argv[1:]:
                             cmp -s "$ours" "$_ngx_dst" || cp "$ours" "$_ngx_dst"
                         fi
                     done
+                fi
+                if [ -f "$game_dir/re_chunk_000.pak" ]; then
                     if [ -f "$ngx" ] && LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
                         rm -f "$ngx"
                     fi
-                elif [ ! -f "$game_dir/re_chunk_000.pak" ] && { [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; }; then
+                elif [ ! -f "$ngx" ] || LC_ALL=C grep -q -a "ngx-metalfx" "$ngx"; then
                     cmp -s "$ours" "$ngx" || cp "$ours" "$ngx"
                 fi
                 export D3D12MTL_VENDOR_ID=${D3D12MTL_VENDOR_ID:-0x10DE} D3D12MTL_NGX_SIGNED_FILE="Z:$signed"
