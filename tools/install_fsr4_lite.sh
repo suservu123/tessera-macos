@@ -833,6 +833,74 @@ kernel void fsr41x_rg_final(
         1,
     )
     rg.write_text(s)
+
+rgh = out / "src/fsr41x/fsr41x_reduced_grid.h"
+s = rgh.read_text()
+if "FSR4_UP_TUNE" not in s:
+    s = s.replace("#include <cstdint>\n#include <string>", "#include <cstdint>\n#include <cstdlib>\n#include <string>", 1)
+    s = s.replace(
+        '''    if (geom.ultraPerformance) {
+        geom.gw = rw;
+        geom.gh = rh;
+        geom.effectiveKu = 1.0f;
+    } else {''',
+        '''    if (geom.ultraPerformance) {
+        geom.gw = rw;
+        geom.gh = rh;
+        const bool manualKu = cfg.filterWidth >= kMinFilterWidth && cfg.filterWidth <= kMaxFilterWidth;
+        const bool upTune = !(std::getenv("FSR4_UP_TUNE") && std::getenv("FSR4_UP_TUNE")[0] == '0');
+        geom.effectiveKu = manualKu ? cfg.filterWidth : (upTune ? 1.15f : 1.0f);
+    } else {''',
+        1,
+    )
+    rgh.write_text(s)
+
+s = rt.read_text()
+if "FSR4_UP_TUNE" not in s:
+    s = s.replace(
+        '''        const bool rcas = options.rcas && options.sharpness > 0;
+        const bool lossy = profile_is_lossy(options.profile);
+        const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
+        const bool exposureStable = p.previousPreExposure>0.f && p.preExposure>=p.previousPreExposure*.8f
+            && p.preExposure<=p.previousPreExposure*1.25f;
+        const uint32_t rgAge = p.reset ? 0u : view.rgFramesSinceReset;
+        const bool rgSkip = fsr41x_rg::should_skip(options.reducedGrid, rgGeom, p.reset, p.rw, p.rh,
+            view.rgPrevRW, view.rgPrevRH, p.uw, p.uh, rgAge, exposureStable);''',
+        '''        const bool upTune = rgGeom.active && rgGeom.ultraPerformance &&
+            !(std::getenv("FSR4_UP_TUNE") && std::getenv("FSR4_UP_TUNE")[0] == '0');
+        float effSharpness = options.sharpness;
+        bool rcas = options.rcas && effSharpness > 0;
+        if (upTune && !rcas && !(std::getenv("FSR4_UP_RCAS") && std::getenv("FSR4_UP_RCAS")[0] == '0')) {
+            const char *us = std::getenv("FSR4_UP_SHARPNESS");
+            effSharpness = (us && *us) ? std::clamp((float)std::atof(us), 0.f, 1.f) : 0.55f;
+            rcas = effSharpness > 0.f;
+        }
+        const bool lossy = profile_is_lossy(options.profile);
+        const bool liteLossy = options.modelLite && options.profile==Profile::Int8LiteLossy;
+        const bool exposureStable = p.previousPreExposure>0.f && p.preExposure>=p.previousPreExposure*.8f
+            && p.preExposure<=p.previousPreExposure*1.25f;
+        const uint32_t rgAge = p.reset ? 0u : view.rgFramesSinceReset;
+        const bool rgSkip = upTune ? false : fsr41x_rg::should_skip(options.reducedGrid, rgGeom, p.reset, p.rw, p.rh,
+            view.rgPrevRW, view.rgPrevRH, p.uw, p.uh, rgAge, exposureStable);''',
+        1,
+    )
+    s = s.replace(
+        '''            const uint32_t mask = rg_function_mask(options.reducedGrid, p, rgSkip, rcas,
+                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);''',
+        '''            fsr41x_rg::Config rgMaskCfg = options.reducedGrid;
+            if (upTune) rgMaskCfg.history5Tap = false;
+            const uint32_t mask = rg_function_mask(rgMaskCfg, p, rgSkip, rcas,
+                rgFinalPreTonemapped, rgGeom.nonLinear, rgSkipParticle);''',
+        1,
+    )
+    s = s.replace(
+        '''        fill_constants(*slot, *session, pNet, sizes, !rgGeom.active && rcas, options.sharpness,
+                       options.pixelFix ? std::clamp(options.pixelFixFloor, 0.f, 1.f) : 0.f);''',
+        '''        fill_constants(*slot, *session, pNet, sizes, !rgGeom.active && rcas, effSharpness,
+                       options.pixelFix ? std::clamp(options.pixelFixFloor, 0.f, 1.f) : 0.f);''',
+        1,
+    )
+    rt.write_text(s)
 PY
 
 say "Compiling hookless arm64 libfsr4_live.dylib"
