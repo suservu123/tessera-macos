@@ -22,11 +22,17 @@ struct D3D11M4IdleResidency {
   BOOL thread_started;
 };
 
+static qos_class_t
+d3d11_housekeeping_qos(void) {
+  const char *e = getenv("D3D12MTL_ECORE_HOUSEKEEPING");
+  return (e && e[0] == '0') ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND;
+}
+
 static void *
 idle_residency_thread_main(void *arg) {
   D3D11M4IdleResidency *hb = (D3D11M4IdleResidency *)arg;
   pthread_setname_np("d3d11.residency_hb");
-  pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+  pthread_set_qos_class_self_np(d3d11_housekeeping_qos(), 0);
   pthread_mutex_lock(&hb->mu);
   while (!atomic_load_explicit(&hb->stop, memory_order_acquire)) {
     struct timespec ts;
@@ -83,7 +89,7 @@ d3d11_m4_idle_residency_start(id<MTLResidencySet> residency, os_unfair_lock *sta
   dispatch_source_t src = dispatch_source_create(
       DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
       DISPATCH_MEMORYPRESSURE_NORMAL | DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
-      dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+      dispatch_get_global_queue(d3d11_housekeeping_qos(), 0));
   if (src) {
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
     hb->mem_pressure_src = src;

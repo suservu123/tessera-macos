@@ -1,4 +1,5 @@
 #include "backend.hpp"
+#include "gpu_guard.hpp"
 #include "depth_copy.hpp"
 #include "rgb32_copy.hpp"
 #include "min_lod_shadow.hpp"
@@ -221,16 +222,16 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
       evict_mem_lib_cache_pressure();
     }
   }
-  if (cap_pct <= 0) return false;
+  if (cap_pct <= 0) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
   const uint64_t limit = rec * (uint64_t)cap_pct / 100ull;
-  if (!limit) return false;
-  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
+  if (!limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
+  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
 
   rt_pool_drain(d);
   reap_graves(d);
   d->trim_zero_buf(true);
   evict_mem_lib_cache_pressure();
-  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return false;
+  if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
   BERR("VRAM cap (%d%% of %.0f MB): rejecting %.1f MB allocation (allocated=%.0f MB)",
        cap_pct, (double)d->mtl.recommendedMaxWorkingSetSize / 1048576.0,
        (double)add_bytes / 1048576.0, (double)d->mtl.currentAllocatedSize / 1048576.0);

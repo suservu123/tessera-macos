@@ -2443,7 +2443,9 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
       NSString *dp = [[NSString stringWithUTF8String:diag_shot_path] retain];
       MTLPixelFormat df = diag_fmt;
       uint32_t dw = diag_w, dh = diag_h, dbpr = diag_bpr;
-      dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+      const char *ec_env = getenv("D3D12MTL_ECORE_HOUSEKEEPING");
+      qos_class_t io_qos = (ec_env && ec_env[0] == '0') ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND;
+      dispatch_async(dispatch_get_global_queue(io_qos, 0), ^{
         dispatch_group_wait(dg, DISPATCH_TIME_FOREVER);
         m4_diag_write_png_from_buf([dp UTF8String], db, df, dw, dh, dbpr);
         [dp release];

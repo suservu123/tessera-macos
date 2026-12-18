@@ -4,6 +4,7 @@
 #include "memory_keeper.hpp"
 #include "pso_batch_promote.hpp"
 #include "pso_qos.hpp"
+#include "gpu_guard.hpp"
 #include "dead_draw_elide.hpp"
 #include "rt_pool.hpp"
 #include "vblank_sync.hpp"
@@ -1163,10 +1164,14 @@ private:
       if (c->flags & D3DMTL_BARRIER_VS_TRANS) pending_vs_trans_ = true;
 
       if (kind_ == Kind::Compute) {
+        static const bool heap_alias_on = !getenv("D3D12MTL_HEAP_ALIAS") || getenv("D3D12MTL_HEAP_ALIAS")[0] != '0';
         const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
-        const bool is_alias = (c->visibility & MTL4VisibilityOptionResourceAlias) != 0;
+        const MTL4VisibilityOptions raw_vis = heap_alias_on
+            ? (MTL4VisibilityOptions)c->visibility
+            : ((MTL4VisibilityOptions)c->visibility & ~MTL4VisibilityOptionResourceAlias);
+        const bool is_alias = (raw_vis & MTL4VisibilityOptionResourceAlias) != 0;
         const bool alias_hits_cmp = is_alias && (((MTLStages)c->before_stages & kComp) != 0);
-        const MTL4VisibilityOptions vis = (MTL4VisibilityOptions)c->visibility | MTL4VisibilityOptionDevice;
+        const MTL4VisibilityOptions vis = raw_vis | MTL4VisibilityOptionDevice;
         const MTLStages q_bb = (cmp_barrier_scope_ && !alias_hits_cmp) ? ((MTLStages)c->before_stages & kComp) : kComp;
 
         if ((!cmp_synced_queue_ && ((MTLStages)c->after_stages & ~kComp) && q_bb) ||
@@ -2188,12 +2193,45 @@ private:
     }
 
     if (c->pad == D3DMTL_QUERY_KIND_TIMESTAMP) {
-      if (c->offset + 8 > b.length || queue_->query_ts_failed) return;
+      if (c->offset + 8 > b.length) return;
       for (auto &r : rq_pending_)
         if (r.src == c->buffer && c->offset >= r.src_offset && c->offset < r.src_offset + (uint64_t)r.count * 8) {
           flush_resolves();
           break;
         }
+      static const bool force_cbtime = []() -> bool {
+        const char *m = getenv("D3D12MTL_TS_MODE");
+        if (m && (!strcmp(m, "cbtime") || !strcmp(m, "completion"))) return true;
+        const char *nc = getenv("D3D12MTL_NO_COUNTER_HEAPS");
+        return nc && nc[0] != '0';
+      }();
+      auto emit_cbtime = [&]() {
+        static const uint64_t freq = [queue_->device->mtl queryTimestampFrequency];
+        const uint64_t now_ticks = (uint64_t)(CACurrentMediaTime() * (double)freq);
+        const uint64_t gpu_end = queue_->last_gpu_end_ticks.load(std::memory_order_relaxed);
+        const uint64_t gpu_dur = queue_->last_gpu_dur_ticks.load(std::memory_order_relaxed);
+        const uint64_t step = std::max<uint64_t>(1ull, gpu_dur / 64ull);
+        uint64_t base = std::max<uint64_t>(gpu_end, now_ticks);
+        uint64_t prev = queue_->cbtime_last_ticks.load(std::memory_order_relaxed);
+        uint64_t val = (base > prev) ? base : (prev + step);
+        while (!queue_->cbtime_last_ticks.compare_exchange_weak(prev, val, std::memory_order_relaxed)) {
+          val = (base > prev) ? base : (prev + step);
+        }
+        void *cpu = nullptr;
+        const uint64_t src_va = up_.alloc(8, 8, &cpu);
+        memcpy(cpu, &val, 8);
+        id<MTLBuffer> src_buf = nil;
+        uint64_t src_off = 0;
+        if (queue_->device->find_buffer(src_va, &src_buf, &src_off) && src_buf) {
+          id<MTL4ComputeCommandEncoder> ce = compute();
+          [ce copyFromBuffer:src_buf sourceOffset:src_off toBuffer:b destinationOffset:c->offset size:8];
+          note_cmp_stage(MTLStageBlit);
+        }
+      };
+      if (force_cbtime || queue_->query_ts_failed) {
+        emit_cbtime();
+        return;
+      }
       const uint64_t dst_va = b.gpuAddress + c->offset;
       if (ts_work_seq_ == last_ts_work_seq_ && last_ts_dst_va_ != 0) {
         if (dst_va != last_ts_dst_va_) {
@@ -2211,8 +2249,10 @@ private:
         NSError *err = nil;
         queue_->query_ts_slice = queue_->device->counter_pool.acquire(queue_->device->mtl, cap, &err);
         if (!queue_->query_ts_slice) {
-          BERR("GPU timestamp counter heap slice failed: %s", err ? err.localizedDescription.UTF8String : "pool full");
+          BERR("GPU timestamp counter heap slice failed: %s; falling back to cbtime",
+               err ? err.localizedDescription.UTF8String : "pool full");
           queue_->query_ts_failed = true;
+          emit_cbtime();
           return;
         }
       }
@@ -8014,6 +8054,9 @@ private:
 
     const bool dprof = tsprof_ && dispatch_prof_;
     if (dprof) ts_mark_enc(enc, "(before a dispatch)");
+    if (!pred_enabled_ && !gpu_guard_check_dispatch_limit(c->x, c->y, c->z, cmp_.pso->name.c_str())) {
+      return;
+    }
     if (pred_enabled_) {
       const uint32_t vals[3] = {c->x, c->y, c->z};
       uint64_t pred_indirect = emit_pred_args(3, vals, true);
@@ -10292,8 +10335,13 @@ struct OpenBatch {
 
 void register_live_queue(Queue *q, bool add) {
   std::lock_guard<std::mutex> g(g_live_queues_lock);
-  if (add) g_live_queues.push_back(q);
-  else g_live_queues.erase(std::remove(g_live_queues.begin(), g_live_queues.end(), q), g_live_queues.end());
+  if (add) {
+    g_live_queues.push_back(q);
+    gpu_guard_register_queue(q);
+  } else {
+    g_live_queues.erase(std::remove(g_live_queues.begin(), g_live_queues.end(), q), g_live_queues.end());
+    gpu_guard_unregister_queue(q);
+  }
 }
 
 std::mutex &g_event_redir_lock = *new std::mutex;
@@ -10879,10 +10927,13 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     g_hud_render_encoders += sum->render_encoders;
     g_hud_barriers += sum->barriers;
   }
-  if (q && q->device && q->device->mtl)
+  if (q && q->device && q->device->mtl) {
     g_hud_vram_bytes.store(q->device->mtl.currentAllocatedSize, std::memory_order_relaxed);
+    gpu_guard_check_wired_before_commit(q->device);
+  }
   const double committed = CACurrentMediaTime();
   const uint64_t commit_id = ++q->commits_issued;
+  gpu_guard_note_commit(q, commit_id, submit);
   trace::add("C %.6f %p %llu %.6f %llu", committed, (void *)q, (unsigned long long)commit_id, encode_start, (unsigned long long)trace::tid());
   std::vector<uint32_t> ts_idx;
   ts_idx.swap(t_ts_pending);
@@ -10899,8 +10950,12 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
     q->commits_done++;
     trace::add("G %.6f %p %llu %.6f", fb.GPUStartTime, (void *)q, (unsigned long long)commit_id, fb.GPUEndTime);
     if (ts_idx.size() >= 2 && ts_heap) pass_profile_add(ts_mtl, ts_heap, ts_base, ts_idx, ts_lbls);
-    if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0)
+    if (fb.GPUEndTime > fb.GPUStartTime && fb.GPUEndTime - fb.GPUStartTime < 10.0) {
       g_hud_gpu_us += (uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * 1e6);
+      static const uint64_t ts_freq = [ts_mtl queryTimestampFrequency];
+      q->last_gpu_end_ticks.store((uint64_t)(fb.GPUEndTime * (double)ts_freq), std::memory_order_relaxed);
+      q->last_gpu_dur_ticks.store((uint64_t)((fb.GPUEndTime - fb.GPUStartTime) * (double)ts_freq), std::memory_order_relaxed);
+    }
 
     {
       static std::mutex &m = *new std::mutex;
@@ -10937,17 +10992,19 @@ MTL4CommitOptions *commit_options_impl(Queue *q, const SubmitSummary *sum = null
       dump_ei(q, submit, submit);
     }
     if (fb.error) flight_dump(q, submit, fb.error, fb.GPUStartTime, fb.GPUEndTime);
-    if (!fb.error || errors++ >= 20) return;
-    std::string what;
-    {
-      std::lock_guard<std::mutex> g(summaries_lock);
-      auto it = summaries.find({q, submit});
-      if (it != summaries.end()) what = it->second;
+    if (fb.error && errors++ < 20) {
+      std::string what;
+      {
+        std::lock_guard<std::mutex> g(summaries_lock);
+        auto it = summaries.find({q, submit});
+        if (it != summaries.end()) what = it->second;
+      }
+      BERR("GPU error on queue %p submit %llu: %s (code %ld), GPU time %.3f s; %s", (void *)q, (unsigned long long)submit,
+           fb.error.localizedDescription.UTF8String, (long)fb.error.code, fb.GPUEndTime - fb.GPUStartTime, what.c_str());
+      dump_ei(q, submit, submit);
+      dump_notes(q, submit);
     }
-    BERR("GPU error on queue %p submit %llu: %s (code %ld), GPU time %.3f s; %s", (void *)q, (unsigned long long)submit,
-         fb.error.localizedDescription.UTF8String, (long)fb.error.code, fb.GPUEndTime - fb.GPUStartTime, what.c_str());
-    dump_ei(q, submit, submit);
-    dump_notes(q, submit);
+    gpu_guard_note_complete(q, commit_id, fb.error);
   }];
   return o;
 }
@@ -11565,11 +11622,16 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
         flush_batched_cbs_locked(q);
     } else {
       flush_batched_cbs_locked(q);
-      MTL4CommitOptions *opts = commit_options_impl(q, &sum);
-      id<MTL4CommandBuffer> cbs[] = {cb};
-      [q->mtl commit:cbs count:1 options:opts];
-      [q->mtl signalEvent:q->timeline value:q->submits];
-      note_mtl_signal(q->timeline, q->submits);
+      if (gpu_guard_tripped()) {
+        q->timeline.signaledValue = q->submits;
+        note_mtl_signal(q->timeline, q->submits);
+      } else {
+        MTL4CommitOptions *opts = commit_options_impl(q, &sum);
+        id<MTL4CommandBuffer> cbs[] = {cb};
+        [q->mtl commit:cbs count:1 options:opts];
+        [q->mtl signalEvent:q->timeline value:q->submits];
+        note_mtl_signal(q->timeline, q->submits);
+      }
     }
   } else {
     flush_batched_cbs_locked(q);
@@ -11722,11 +11784,16 @@ bool flush_batched_cbs_locked(Queue *q) {
     id<MTL4CommandBuffer> cb = ob->replayer.command_buffer();
     [cb endCommandBuffer];
     q->device->commit_residency();
-    MTL4CommitOptions *opts = commit_options_impl(q, &ob->sum);
-    id<MTL4CommandBuffer> cbs[] = {cb};
-    [q->mtl commit:cbs count:1 options:opts];
-    [q->mtl signalEvent:q->timeline value:ob->last_submit_id];
-    note_mtl_signal(q->timeline, ob->last_submit_id);
+    if (gpu_guard_tripped()) {
+      q->timeline.signaledValue = ob->last_submit_id;
+      note_mtl_signal(q->timeline, ob->last_submit_id);
+    } else {
+      MTL4CommitOptions *opts = commit_options_impl(q, &ob->sum);
+      id<MTL4CommandBuffer> cbs[] = {cb};
+      [q->mtl commit:cbs count:1 options:opts];
+      [q->mtl signalEvent:q->timeline value:ob->last_submit_id];
+      note_mtl_signal(q->timeline, ob->last_submit_id);
+    }
     q->release_allocator(ob->alloc, ob->last_submit_id, ob->alloc_peak);
     ob->up.set_done_at(ob->last_submit_id);
     g_cb_batches++;
@@ -11743,10 +11810,15 @@ bool flush_batched_cbs_locked(Queue *q) {
     agg.dispatches = (uint32_t)q->batched_dispatches;
     agg.encoders = (uint32_t)q->batched_encoders;
     q->device->commit_residency();
-    MTL4CommitOptions *opts = commit_options_impl(q, &agg);
-    [q->mtl commit:cbs.data() count:cbs.size() options:opts];
-    [q->mtl signalEvent:q->timeline value:last_id];
-    note_mtl_signal(q->timeline, last_id);
+    if (gpu_guard_tripped()) {
+      q->timeline.signaledValue = last_id;
+      note_mtl_signal(q->timeline, last_id);
+    } else {
+      MTL4CommitOptions *opts = commit_options_impl(q, &agg);
+      [q->mtl commit:cbs.data() count:cbs.size() options:opts];
+      [q->mtl signalEvent:q->timeline value:last_id];
+      note_mtl_signal(q->timeline, last_id);
+    }
     g_cb_batches++;
     g_cb_batched_cbs += cbs.size();
     q->batched_cbs.clear();

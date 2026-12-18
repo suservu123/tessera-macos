@@ -177,7 +177,9 @@ void disk_cache_note_pipelines(DiskPipelineCache *cache, VkPipelineCache app_cac
         cache->last_saved_size = sz;
         std::string path = cache->path;
         auto flag = &cache->flush_in_flight;
-        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        const char *ec_env = getenv("D3D12MTL_ECORE_HOUSEKEEPING");
+        qos_class_t io_qos = (ec_env && ec_env[0] == '0') ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND;
+        dispatch_async(dispatch_get_global_queue(io_qos, 0), ^{
           write_file_atomic(path, buf->data(), buf->size());
           flag->store(false, std::memory_order_release);
         });

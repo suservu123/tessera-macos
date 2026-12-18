@@ -507,20 +507,35 @@ static void attach_present_latency_handler(id<CAMetalDrawable> drawable,
   }];
 }
 
+static bool fps_cap_at_start() {
+  static const bool at_start = []() -> bool {
+    const char *e = getenv("D3D12MTL_FPS_CAP_MODE");
+    if (!e || !*e) return true;
+    return strcmp(e, "present") != 0 && strcmp(e, "ca") != 0;
+  }();
+  return at_start;
+}
+
+static double pacing_effective_fps_limit(SwapChain *S) {
+  double fps_limit = live_value("D3D12MTL_FPS_LIMIT", 0);
+  if (S && !S->probe) {
+    const double guard_cap = g_guard_fps_cap.load(std::memory_order_relaxed);
+    if (guard_cap >= 10.0) {
+      fps_limit = (fps_limit >= 10.0) ? std::min(fps_limit, guard_cap) : guard_cap;
+    }
+  }
+  return fps_limit;
+}
+
 void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_t sync_interval) {
   static const bool pace_log_on =
       (getenv("D3D12MTL_PACE_LOG") && getenv("D3D12MTL_PACE_LOG")[0] == '1') ||
       (getenv("D3D12MTL_PROFILE") && getenv("D3D12MTL_PROFILE")[0] == '1');
   const int ll_mode = pacing_effective_low_latency(S);
   const int pace_mode = (int)live_value("D3D12MTL_FRAME_PACE", 1);
-  double fps_limit = live_value("D3D12MTL_FPS_LIMIT", 0);
-  if (!S->probe) {
-    refresh_power_thermal_state();
-    const double guard_cap = g_guard_fps_cap.load(std::memory_order_relaxed);
-    if (guard_cap >= 10.0) {
-      fps_limit = (fps_limit >= 10.0) ? std::min(fps_limit, guard_cap) : guard_cap;
-    }
-  }
+  if (!S->probe) refresh_power_thermal_state();
+  const double fps_limit = pacing_effective_fps_limit(S);
+  const bool cap_start = fps_cap_at_start();
   const double pace_frac = live_value("D3D12MTL_PACE_FRAC", 0.92);
   const double pace_margin_ms = live_value("D3D12MTL_PACE_MARGIN_MS", 2.5);
 
@@ -559,14 +574,14 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
     if (sync_interval > 0 && ll_mode == 0 && pace_mode > 0 && S->pace_work_ema > (1.0 / 85.0)) {
       min_dur = std::clamp(S->pace_work_ema * pace_frac - pace_margin_ms * 0.001, 0.0, 0.045);
     }
-    if (fps_limit >= 10.0) {
+    if (fps_limit >= 10.0 && !cap_start) {
       const double disp_hz = present_display_refresh_hz(S);
       const bool matches_display = (sync_interval == 1u && disp_hz >= 24.0 && std::fabs(fps_limit - disp_hz) <= 1.5);
       if (!matches_display) {
         min_dur = std::max(min_dur, std::max(0.0, (1.0 / fps_limit) - 0.0015));
       }
     }
-  } else if (fps_limit >= 10.0 && present_fg_allowed()) {
+  } else if (fps_limit >= 10.0 && !cap_start && present_fg_allowed()) {
 
     const double period = 1.0 / fps_limit;
     if (S->fps_cap_next_t <= 0.0 || now - S->fps_cap_next_t > 0.25) {
@@ -658,6 +673,24 @@ void pacing_after_present(SwapChain *S, Queue *q) {
       } else if (game_slept && ll_mode >= 1) {
 
         slept_s = (double)std::min<uint64_t>(S->reflex_pacer.next_sleep_us, 40000ull) * 1e-6;
+      }
+      const double fps_limit = pacing_effective_fps_limit(S);
+      if (fps_limit >= 10.0 && fps_cap_at_start() && present_app_active() && present_fg_allowed() && !S->probe) {
+        const double period = 1.0 / fps_limit;
+        const double cap_now = CACurrentMediaTime();
+        if (S->fps_cap_next_t <= 0.0 || cap_now - S->fps_cap_next_t > 0.25) {
+          S->fps_cap_next_t = cap_now + period;
+        } else {
+          const double wait_s = S->fps_cap_next_t - cap_now;
+          if (wait_s > 0.0002 && wait_s < 0.25) {
+            static mach_timebase_info_data_t tb = [] { mach_timebase_info_data_t t{}; mach_timebase_info(&t); return t; }();
+            const uint64_t wait_ns = (uint64_t)(wait_s * 1e9);
+            const uint64_t ticks = (wait_ns * (uint64_t)tb.denom) / (uint64_t)tb.numer;
+            mach_wait_until(mach_absolute_time() + ticks);
+            S->present_hold_s += wait_s;
+          }
+          S->fps_cap_next_t += period;
+        }
       }
       const double done_t = CACurrentMediaTime();
       S->last_present_end_t = done_t;

@@ -83,7 +83,7 @@ struct CounterHeapSlice {
 };
 
 struct CounterHeapPool {
-  static constexpr uint32_t kMaxHeaps = 8;
+  static constexpr uint32_t kMaxHeaps = 4;
   static constexpr uint32_t kHeapCap = 4096;
   static constexpr uint32_t kSliceUnit = 512;
   static constexpr uint32_t kUnitsPerHeap = kHeapCap / kSliceUnit;
@@ -488,6 +488,7 @@ struct Queue {
   uint32_t trim_tick = 0;
 
   std::atomic<uint64_t> commits_issued{0}, commits_done{0};
+  std::atomic<uint64_t> last_gpu_end_ticks{0}, last_gpu_dur_ticks{0}, cbtime_last_ticks{0};
   std::atomic<bool> waited_since_commit{false};
   std::vector<d3dmtl_write_immediate> wi_carry;
 

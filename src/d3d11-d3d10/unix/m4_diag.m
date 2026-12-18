@@ -168,7 +168,9 @@ static void d11_finalize_locked(double now, const M4DiagCounters *end_c) {
   strlcpy(dev_copy, dev, sizeof(dev_copy));
   NSString *nsDir = [[NSString stringWithUTF8String:dir_copy] retain];
   NSString *nsDev = [[NSString stringWithUTF8String:dev_copy] retain];
-  dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+  const char *ec_env = getenv("D3D12MTL_ECORE_HOUSEKEEPING");
+  qos_class_t io_qos = (ec_env && ec_env[0] == '0') ? QOS_CLASS_UTILITY : QOS_CLASS_BACKGROUND;
+  dispatch_async(dispatch_get_global_queue(io_qos, 0), ^{
     const char *dpath = [nsDir UTF8String];
     char path[1200];
     snprintf(path, sizeof(path), "%s/log_tail.txt", dpath);

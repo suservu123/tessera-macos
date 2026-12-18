@@ -115,8 +115,11 @@ verb=${1:-}; shift || true
 #   -dxm-tcp-noopt                       connect TCP sockets with macOS TCP_NOOPT (Red Dead Online)
 #   -dxm-rumble=N                        rumble curve out = in^N (default 0.6: stronger low/mid rumble; 1 = as sent)
 #   -dxm-cores=<auto|all|N>              CPU topology split via cpu_topology.sh: auto gives 100% of P-cores to game
-#                                        workers and offloads background shaders/housekeeping to E-cores (-dxm-all-cores = P+E)
+#                                        workers and offloads background shaders/housekeeping/Wine helpers to E-cores
 #   -dxm-pso-qos=<auto|bg|utility|fast>  background PSO compiler QoS tier (default auto: P-core burst on load, E-core in game)
+#   -dxm-safe-gpu / -dxm-no-gpu-guard    strict GPU stall watchdog (6 s), cbtime timestamps & dispatch clamp / disable GPU guard
+#   -dxm-ts-mode=<auto|hw|cbtime>        GPU timestamp query mode (hw = capped MTL4CounterHeap, cbtime = completion-time no-heap)
+#   -dxm-fps-cap-mode=<start|present>    FPS cap pacing point: start (frame-start, lowest latency, default) or present
 #   -dxm-vendor-amd                      report an AMD GPU (the saved hardware profile is renamed to match)
 #   -dxm-dx11                            d3d11-d3d10 (Direct3D 11 / 10 -> Metal 4) runtime instead
 #   -dxm-vulkan                          Vulkan -> KosmicKrisp Metal 4 + VK_LAYER_TESSERA_metal4
@@ -189,6 +192,10 @@ for a in "$@"; do
         -dxm-cores=*) D3D12METAL_CORES=${a#-dxm-cores=} ;;
         -dxm-all-cores) D3D12METAL_CORES=all ;;
         -dxm-pso-qos=*) export D3D12MTL_PSO_QOS=${a#-dxm-pso-qos=} ;;
+        -dxm-safe-gpu) export D3D12MTL_GPU_WATCHDOG_S=6 D3D12MTL_TS_MODE=cbtime D3D12MTL_DISPATCH_CLAMP=4194304 D3D12MTL_SELF_MEM_EXIT=1 ;;
+        -dxm-no-gpu-guard) export D3D12MTL_GPU_WATCHDOG_S=0 D3D12MTL_GPU_GUARD_EXIT=0 ;;
+        -dxm-ts-mode=*) export D3D12MTL_TS_MODE=${a#-dxm-ts-mode=} ;;
+        -dxm-fps-cap-mode=*) export D3D12MTL_FPS_CAP_MODE=${a#-dxm-fps-cap-mode=} ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) export D3D12MTL_ANR_FG=3 ;;
@@ -983,6 +990,9 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
             fi
         fi
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
+        [ -f "$STEAMPLAY_LOG" ] && cp -f "$STEAMPLAY_LOG" "${STEAMPLAY_LOG%.log}.prev.log" 2>/dev/null || true
+        export D3D12MTL_EXIT_REASON="${D3D12MTL_EXIT_REASON:-$R/logs/$appid.exit-reason.txt}"
+        rm -f "$D3D12MTL_EXIT_REASON" 2>/dev/null || true
         export TESSERA_DIAG_APPID="$appid"
         if [ -n "${D3D12MTL_DIAG:-}" ] || [ -n "${TESSERA_DIAG:-}" ]; then
             export D3D12MTL_DIAG_DIR="${D3D12MTL_DIAG_DIR:-$HOME/Desktop/tessera-diag}"
@@ -1171,7 +1181,8 @@ PYEOF
                 esac
             fi
         }
-        cleanup() { [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; restore_display_backlight; }
+        _ecore_pin_pid=""
+        cleanup() { [ -n "${_ecore_pin_pid:-}" ] && kill "$_ecore_pin_pid" 2>/dev/null || true; [ -x "$wineserver" ] && WINEPREFIX="$compat/pfx" "$wineserver" -k 2>/dev/null; restore_display_backlight; }
         # V10: stream-safe auto-detection — if OBS/Moonlight/Sunshine is running and user did not
         # explicitly pass -dxm-capture, turn off display capture so screen recorders don't see black frames.
         if [ -z "${D3D12METAL_CAPTURE+x}" ] && pgrep -qiE '^(OBS|obs|Moonlight|sunshine)$' 2>/dev/null; then
@@ -1296,6 +1307,10 @@ PYEOF
         "$LAUNCH" "$@" ${extra[@]+"${extra[@]}"} &
         child=$!
         import_apple_cpu_registry_async "$child"
+        if [ -x "${_cpu_topo:-}" ] && [ "${D3D12MTL_ECORE_HOUSEKEEPING:-1}" != 0 ] && [ "${D3D12METAL_CORES:-auto}" != all ]; then
+            "$_cpu_topo" --pin-helpers "$child" >/dev/null 2>&1 &
+            _ecore_pin_pid=$!
+        fi
         t_start=$SECONDS
         wait "$child"; status=$?
         # auto mode: a D3D12 start that failed quickly falls back to D3D11 next time

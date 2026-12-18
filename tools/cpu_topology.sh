@@ -38,21 +38,24 @@ fi
 MODE="status"
 CORES_ARG="${D3D12METAL_CORES:-auto}"
 PSO_QOS_ARG=""
+WATCH_PID=""
 FORCE=0
 
 usage() {
     cat <<'EOF'
-Usage: cpu_topology.sh [--status | --env | --json] [--cores auto|all|N] [--pso-qos auto|bg|utility|fast] [--force]
+Usage: cpu_topology.sh [--status | --env | --json | --pin-helpers <pid>] [--cores auto|all|N] [--pso-qos auto|bg|utility|fast] [--force]
 
 Automatically detects Apple Silicon P-cores and E-cores:
   - Exposes 100% of P-cores (and 0 E-cores) to Windows game workers via WINE_CPU_TOPOLOGY
   - Assigns the E-core cluster to Tessera background shader compilation, PSO manifest prewarm,
-    memory/residency housekeeping, and diagnostic I/O (QOS_CLASS_BACKGROUND)
+    memory/residency housekeeping, diagnostic I/O (QOS_CLASS_BACKGROUND), and Wine system helpers
 
 Options:
   --status            Print human-readable CPU split summary (default)
   --env               Print shell export statements for `eval "$(cpu_topology.sh --env)"`
   --json              Print machine-readable JSON topology summary
+  --pin-helpers <pid> Pin harmless Wine system helpers (services, winedevice, plugplay, svchost,
+                      rpcss, explorer, conhost) to E-cores via taskpolicy -b while <pid> runs
   --cores <mode>      auto (all P-cores, default), all (P+E), or explicit integer <N>
   --pso-qos <mode>    Override D3D12MTL_PSO_QOS (auto|bg|utility|fast)
   --force             Override pre-existing WINE_CPU_TOPOLOGY / D3D12MTL_* env vars
@@ -65,6 +68,15 @@ while [ $# -gt 0 ]; do
         --status) MODE="status" ;;
         --env) MODE="env" ;;
         --json) MODE="json" ;;
+        --pin-helpers)
+            MODE="pin_helpers"
+            shift
+            WATCH_PID="${1:-}"
+            ;;
+        --pin-helpers=*)
+            MODE="pin_helpers"
+            WATCH_PID="${1#--pin-helpers=}"
+            ;;
         --cores)
             shift
             CORES_ARG="${1:-auto}"
@@ -130,7 +142,38 @@ else
     ECORE_WORKERS=2
 fi
 
+pin_wine_helpers_once() {
+    local tp=/usr/sbin/taskpolicy
+    [ -x "$tp" ] || return 0
+    local myuid
+    myuid=$(id -u)
+    local pid cmd
+    while read -r pid cmd; do
+        [ -n "$pid" ] || continue
+        case "$cmd" in
+            *services.exe*|*winedevice.exe*|*plugplay.exe*|*svchost.exe*|*rpcss.exe*|*explorer.exe*|*conhost.exe*|*tabtip.exe*|*start.exe*|*wineboot.exe*)
+                "$tp" -b -p "$pid" >/dev/null 2>&1 || true
+                ;;
+        esac
+    done < <(ps -u "$myuid" -o pid=,args= 2>/dev/null || true)
+}
+
 case "$MODE" in
+    pin_helpers)
+        [ "$HYBRID" = 1 ] || exit 0
+        [ "${D3D12MTL_ECORE_HOUSEKEEPING:-1}" != 0 ] || exit 0
+        for _delay in 1.5 3.0 6.0; do
+            if [ -n "$WATCH_PID" ] && ! kill -0 "$WATCH_PID" 2>/dev/null; then
+                exit 0
+            fi
+            sleep "$_delay"
+            if [ -n "$WATCH_PID" ] && ! kill -0 "$WATCH_PID" 2>/dev/null; then
+                exit 0
+            fi
+            pin_wine_helpers_once
+        done
+        exit 0
+        ;;
     env)
         if [ "$FORCE" = 1 ] || [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
             if [ -n "$GAME_CORES" ]; then

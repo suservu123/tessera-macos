@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include "present_internal.hpp"
 #include "diag_capture.hpp"
+#include "pso_qos.hpp"
 #include "vblank_sync.hpp"
 #include "../common/flight_recorder.h"
 #include <mach/mach.h>
@@ -788,7 +789,7 @@ static void pq_watch(SwapChain *S) {
   if (started) return;
   started = true;
   std::thread([] {
-    pthread_setname_np("d3d12mtl.present_watchdog");
+    pso_qos_pin_ecore("d3d12mtl.present_watchdog");
     for (;;) {
       usleep(250000);
       std::lock_guard<std::mutex> g(pq_watch_lock());
@@ -880,7 +881,7 @@ static void stall_note_present(SwapChain *S) {
     static const double ms = getenv("D3D12MTL_STALL_MS") ? atof(getenv("D3D12MTL_STALL_MS")) : 6000.0;
     if (ms <= 0) return;
     std::thread([] {
-      pthread_setname_np("d3d12mtl.stall_watchdog");
+      pso_qos_pin_ecore("d3d12mtl.stall_watchdog");
       double dumped_for = 0;
       for (;;) {
         usleep(500000);

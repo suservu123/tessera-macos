@@ -8,6 +8,7 @@
 #include "tbo_lazy.hpp"
 #include "dsv_ro_state.hpp"
 #include "compiler_guard.hpp"
+#include "gpu_guard.hpp"
 #include "dxil_lower_msc.hpp"
 #include "dxil_viewport_idx.hpp"
 #include "dxil_patch_id.hpp"
@@ -1528,6 +1529,17 @@ DxbcConv &dxbc_conv() {
   return c;
 }
 
+static inline uint64_t fnv1a_bytes(const void *data, size_t n, uint64_t seed) {
+  uint64_t h = 14695981039346656037ull ^ seed;
+  if (!data || !n) return h;
+  const uint8_t *p = static_cast<const uint8_t *>(data);
+  for (size_t i = 0; i < n; i++) {
+    h ^= (uint64_t)p[i];
+    h *= 1099511628211ull;
+  }
+  return h ? h : 1ull;
+}
+
 bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std::string &error) {
   if (code && size) {
     unsigned char md[CC_SHA256_DIGEST_LENGTH];
@@ -1554,6 +1566,11 @@ bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std:
       error = "Unsupported DXBC (shader model 5) bytecode: no converter";
       return false;
     }
+    const uint64_t qhash = fnv1a_bytes(code, size, 0x44584243ull);
+    if (gpu_guard_shader_is_refused(qhash)) {
+      error = "quarantined faulting DXBC shader";
+      return false;
+    }
     double t0 = CACurrentMediaTime();
     void *dxil = nullptr;
     uint32_t n = 0;
@@ -1561,12 +1578,14 @@ bool dxbc_to_dxil(const void *code, size_t size, std::vector<uint8_t> *out, std:
     void **vt = *(void ***)conv;
     int32_t hr = -1;
     std::string guard_err;
+    bool faulted = false;
     const bool ok = run_compiler_guarded(
         [&]() -> bool {
           hr = ((DxbcConv::ConvertFn)vt[3])(conv, code, (uint32_t)size, nullptr, &dxil, &n, &diag);
           return true;
         },
-        guard_err, "dxbc_to_dxil");
+        guard_err, "dxbc_to_dxil", &faulted);
+    if (faulted) gpu_guard_shader_record_refused(qhash, "dxbc", guard_err.c_str());
     if (ok) ((DxbcConv::ReleaseFn)vt[2])(conv);
     if (diag) free(diag);
     c.us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6);
@@ -1864,12 +1883,20 @@ bool convert(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShad
              uint32_t rt_sample_count = 1, const FloatBlendEmul *float_zsub = nullptr,
              const uint8_t *rt_out_kinds = nullptr, bool a2c_guard = false,
              IRInputTopology input_topology = IRInputTopologyUndefined, uint32_t msaa_flags = 0) {
-  return run_compiler_guarded([&]() {
+  const uint64_t qhash = fnv1a_bytes(dxil, size, (uint64_t)want ^ 0x4d534353ull);
+  if (gpu_guard_shader_is_refused(qhash)) {
+    error = "quarantined faulting shader";
+    return false;
+  }
+  bool faulted = false;
+  const bool ok = run_compiler_guarded([&]() {
     return convert_inner(d, rs, dxil, size, want, lib, fn, error, threads, vertex_inputs, logic_ops,
                          writes_no_attachment, dual_source, out_a64_hsr, allow_a64_fbf, out_a64_fbf,
                          out_a64_fbf_space, out_a64_fbf_reg, int_rt_mask, out_cache_key, sample_mask,
                          rt_sample_count, float_zsub, rt_out_kinds, a2c_guard, input_topology, msaa_flags);
-  }, error, "MSC shader convert");
+  }, error, "MSC shader convert", &faulted);
+  if (faulted) gpu_guard_shader_record_refused(qhash, "msc", error.c_str());
+  return ok;
 }
 
 bool convert_inner(Device *d, RootSignature *rs, const void *dxil, size_t size, IRShaderStage want, id<MTLLibrary> *lib,
@@ -2826,10 +2853,24 @@ bool compile_gs(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *
                 const void *override_gs = nullptr, size_t override_gs_size = 0,
                 const void *override_ds = nullptr, size_t override_ds_size = 0,
                 const void *override_vs = nullptr, size_t override_vs_size = 0) {
-  return run_compiler_guarded([&]() {
+  uint64_t qhash = 0x47535453ull;
+  if (override_vs && override_vs_size) qhash = fnv1a_bytes(override_vs, override_vs_size, qhash);
+  else if (a && a->vs && a->vs_size) qhash = fnv1a_bytes((const void *)(uintptr_t)a->vs, a->vs_size, qhash);
+  if (override_gs && override_gs_size) qhash = fnv1a_bytes(override_gs, override_gs_size, qhash);
+  else if (a && a->gs && a->gs_size) qhash = fnv1a_bytes((const void *)(uintptr_t)a->gs, a->gs_size, qhash);
+  if (override_ds && override_ds_size) qhash = fnv1a_bytes(override_ds, override_ds_size, qhash);
+  else if (a && a->ds && a->ds_size) qhash = fnv1a_bytes((const void *)(uintptr_t)a->ds, a->ds_size, qhash);
+  if (gpu_guard_shader_is_refused(qhash)) {
+    error = "quarantined faulting GS/Tess shader";
+    return false;
+  }
+  bool faulted = false;
+  const bool ok = run_compiler_guarded([&]() {
     return compile_gs_inner(d, rs, a, out, error, override_gs, override_gs_size, override_ds, override_ds_size,
                             override_vs, override_vs_size);
-  }, error, "MSC GS/Tess compile");
+  }, error, "MSC GS/Tess compile", &faulted);
+  if (faulted) gpu_guard_shader_record_refused(qhash, "gs_tess", error.c_str());
+  return ok;
 }
 
 bool compile_gs_inner(Device *d, RootSignature *rs, const d3dmtl_graphics_pso_create *a, GsCompiled *out, std::string &error,
@@ -6136,7 +6177,8 @@ void reclaim_pso_memory(bool drained) {
   if (!should_relief) return;
   static std::atomic<bool> trim_busy{false};
   if (!trim_busy.exchange(true, std::memory_order_acq_rel)) {
-    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+    dispatch_async(dispatch_get_global_queue(
+        pso_qos_ecore_housekeeping_enabled() ? QOS_CLASS_BACKGROUND : QOS_CLASS_UTILITY, 0), ^{
       if (malloc_zone_t *z = pso_job_zone()) malloc_zone_pressure_relief(z, 0);
       malloc_zone_pressure_relief(nullptr, 0);
       trim_busy.store(false, std::memory_order_release);

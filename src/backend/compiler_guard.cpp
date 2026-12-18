@@ -52,7 +52,9 @@ void install_compiler_guard() {
   });
 }
 
-bool run_compiler_guarded(const std::function<bool()> &fn, std::string &error_out, const char *what) {
+bool run_compiler_guarded(const std::function<bool()> &fn, std::string &error_out, const char *what,
+                          bool *out_faulted) {
+  if (out_faulted) *out_faulted = false;
   install_compiler_guard();
   GuardFrame frame;
   frame.prev = tl_guard_top;
@@ -61,6 +63,7 @@ bool run_compiler_guarded(const std::function<bool()> &fn, std::string &error_ou
   if (sigsetjmp(frame.env, 1) == 0) {
     ok = fn();
   } else {
+    if (out_faulted) *out_faulted = true;
     char buf[160];
     snprintf(buf, sizeof(buf), "%s faulted with signal %d", what ? what : "shader compiler", (int)frame.caught_sig);
     error_out = buf;
