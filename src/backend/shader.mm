@@ -22,6 +22,7 @@
 #include "desc_sidecar_bk.hpp"
 #include "atomic64_locks.hpp"
 #include "dxil_atomic64_full.hpp"
+#include "pso_qos.hpp"
 #include "dxil_desc_sidecar.hpp"
 #include "dxil_sampler_sidecar.hpp"
 #include "dxil_feedback.hpp"
@@ -6009,6 +6010,7 @@ private:
   }
   void worker_loop() {
 
+    PsoQosTier last_tier = PsoQosTier::Utility;
     pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
     pthread_setname_np("d3d12mtl.pso");
     for (;;) {
@@ -6026,6 +6028,7 @@ private:
         }
         running_++;
       }
+      pso_qos_apply_worker(&last_tier);
       run_async_job(job);
       {
         std::lock_guard<std::mutex> l(m_);
@@ -6056,6 +6059,7 @@ Pipeline *start_async(uint64_t dev_handle, std::function<Pipeline *()> create, b
   const uint64_t async_seq = ++g_async_psos;
   uint32_t in_flight = pso_pool().enqueue(st);
   if (in_flight == 0) return st->create ? st->create() : nullptr;
+  pso_qos_note_enqueue(dev(dev_handle), in_flight);
   static const int grace_ms = getenv("D3D12MTL_PSO_GRACE_MS") ? atoi(getenv("D3D12MTL_PSO_GRACE_MS")) : 8;
   const int eff_grace = (in_flight > 1) ? 0 : ((async_seq <= 2 && grace_ms > 0) ? std::max(grace_ms, 500) : grace_ms);
 

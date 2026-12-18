@@ -1,5 +1,6 @@
 #include "backend.hpp"
 #include "present_internal.hpp"
+#include "pso_qos.hpp"
 #include "../common/hud_common.hpp"
 #include <atomic>
 #include <fcntl.h>
@@ -119,6 +120,7 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const double frames = std::max(1.0, real_fps * dt);
   double gpu_busy_pct = st.gpu_us > 0 ? std::min(100.0, ((double)st.gpu_us / 1e6 / dt) * 100.0) : ior_gpu_busy;
   if (gpu_busy_pct < 0.0) gpu_busy_pct = 0.0;
+  pso_qos_note_gpu_busy(gpu_busy_pct);
 
   const uint64_t up = g_hud_up.load(std::memory_order_relaxed);
   const uint32_t up_flags = g_hud_up_flags.load(std::memory_order_relaxed);

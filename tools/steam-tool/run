@@ -183,6 +183,9 @@ for a in "$@"; do
         -dxm-hud|-dxm-hud=min) D3D12METAL_HUD=1; D3D12METAL_HUD_DETAIL=0 ;;
         -dxm-hud-opt|-dxm-hud-full|-dxm-hud=opt|-dxm-hud=full) D3D12METAL_HUD=1; D3D12METAL_HUD_DETAIL=1 ;;
         -dxm-no-hdr) export D3D12MTL_HDR=0 ;;
+        -dxm-cores=*) D3D12METAL_CORES=${a#-dxm-cores=} ;;
+        -dxm-all-cores) D3D12METAL_CORES=all ;;
+        -dxm-pso-qos=*) export D3D12MTL_PSO_QOS=${a#-dxm-pso-qos=} ;;
         -dxm-vendor-amd) export D3D12MTL_VENDOR_ID=0x1002 ;;
         -dxm-anr-fg|-dxm-anr-fg=2|-dxm-anr-fg=2x) export D3D12MTL_ANR_FG=2 ;;
         -dxm-anr-fg=3|-dxm-anr-fg=3x) export D3D12MTL_ANR_FG=3 ;;
@@ -959,6 +962,20 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         else
             export WINEFSYNC=${WINEFSYNC:-1}
             [ "${D3D12METAL_DXMSYNC:-1}" = 1 ] && export WINEDXMSYNC=1
+        fi
+        if [ -z "${WINE_CPU_TOPOLOGY+x}" ]; then
+            _cores_opt="${D3D12METAL_CORES:-auto}"
+            if [ "$_cores_opt" = "auto" ]; then
+                _pcores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo 0)
+                _ecores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo 0)
+                if [ "${_ecores:-0}" -gt 0 ] && [ "${_pcores:-0}" -ge 8 ]; then
+                    export WINE_CPU_TOPOLOGY=$((_pcores - 2))
+                elif [ "${_ecores:-0}" -gt 0 ] && [ "${_pcores:-0}" -ge 4 ]; then
+                    export WINE_CPU_TOPOLOGY=$_pcores
+                fi
+            elif [ "$_cores_opt" != "all" ] && [ "$_cores_opt" != "0" ]; then
+                export WINE_CPU_TOPOLOGY="$_cores_opt"
+            fi
         fi
         export STEAMPLAY_LOG=${STEAMPLAY_LOG:-$R/logs/$appid.log}
         export TESSERA_DIAG_APPID="$appid"

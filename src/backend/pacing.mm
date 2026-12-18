@@ -1,5 +1,6 @@
 #include "present_internal.hpp"
 #include "fps_anomaly.hpp"
+#include "pso_qos.hpp"
 #import <CoreGraphics/CGGeometry.h>
 #import <IOKit/IOKitLib.h>
 #import <IOKit/ps/IOPSKeys.h>
@@ -524,7 +525,10 @@ void pacing_present_drawable(SwapChain *S, id<CAMetalDrawable> drawable, uint32_
   const double pace_margin_ms = live_value("D3D12MTL_PACE_MARGIN_MS", 2.5);
 
   const double now = CACurrentMediaTime();
-  if (!S->probe) fps_anomaly_note_present(S->device, now);
+  if (!S->probe) {
+    fps_anomaly_note_present(S->device, now);
+    pso_qos_note_present(S->device, now);
+  }
   if (S->pace_last > 0.0) {
     const double dt = now - S->pace_last;
     if (dt >= 0.004 && dt <= 0.125) {
