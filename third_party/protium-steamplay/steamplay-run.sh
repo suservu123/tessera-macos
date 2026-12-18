@@ -355,6 +355,12 @@ esac
 # points their exports at lsteamclient
 steam_in_pfx="$prefix/drive_c/Program Files (x86)/Steam"
 mkdir -p "$steam_in_pfx"
+steam_common="$STEAM_ROOT/steamapps/common"
+if [ -d "$steam_common" ]; then
+    [ -e "$prefix/dosdevices/s:" ] || ln -s "$steam_common" "$prefix/dosdevices/s:" 2>/dev/null || true
+    mkdir -p "$steam_in_pfx/steamapps"
+    [ -e "$steam_in_pfx/steamapps/common" ] || ln -s "$steam_common" "$steam_in_pfx/steamapps/common" 2>/dev/null || true
+fi
 for dll in steamclient.dll steamclient64.dll; do
     [ -f "$steam_in_pfx/$dll" ] && continue
     [ -f "$WIN_STEAM_DLLS/$dll" ] || die "no $dll in $WIN_STEAM_DLLS: copy Valve's Windows steamclient.dll and" \
