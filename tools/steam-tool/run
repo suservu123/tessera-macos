@@ -43,16 +43,13 @@ verb=${1:-}; shift || true
 # launch options (OS Error 260), but arguments after %command% work. Flags starting with -dxm-
 # switch features for this launch (they win over d3d12-metal.conf) and are not passed on to the
 # game, e.g. Launch Options: %command% -dxm-nanite -dxm-hud
-#   -dxm-dlss / -dxm-no-dlss             DXM-SR Next + MetalFX behind the game's DLSS on / off (default on)
-#   -dxm-upscaler=<auto|metalfx|fsr4|fsr4-fast|fsr4-turbo>  temporal upscaler backend (D3D12 & D3D11)
-#   -dxm-fsr4-lite                       FSR 4.1.2 INT8 Lite full-grid (~6.0 ms on M1 Pro; highest quality)
-#   -dxm-fsr4-fast                       FSR 4.1.2 Reduced-Grid (div=3.0 + 10-bit history + H5, ~4.0 ms on M1 Pro)
-#   -dxm-fsr4-turbo                      FSR 4.1.2 Reduced-Grid (div=3.5 + FrameSkip=2 + 10-bit history + H5, ~2.5 ms avg)
-#   -dxm-d3d11-taa[=probe|metalfx|fsr4|fsr4-fast|fsr4-turbo]  D3D11 TAA interception with zero-readback CPU CB snapshots
+#   -dxm-dlss / -dxm-no-dlss             FSR 4.1.2 INT8 Lite behind the game's DLSS/FSR on / off (default on: Turbo on M1-M4, Full on M5+)
+#   -dxm-upscaler=<auto|fsr4-turbo|fsr4-fast|fsr4-full|metalfx>  temporal upscaler override (default auto: Turbo on M1-M4, Full on M5+)
+#   -dxm-fsr4-full / -dxm-fsr4-lite      force FSR 4.1.2 INT8 Lite full-grid (default on M5+)
+#   -dxm-fsr4-fast                       force FSR 4.1.2 Reduced-Grid (div=3.0 + 10-bit history + H5, no frame-skip)
+#   -dxm-fsr4-turbo                      force FSR 4.1.2 Reduced-Grid Turbo (div=3.5 + FrameSkip=2 + 10-bit history + H5; default on M1-M4)
+#   -dxm-d3d11-taa[=probe|fsr4|fsr4-turbo|fsr4-fast|fsr4-full|metalfx]  D3D11 TAA interception with zero-readback CPU CB snapshots
 #   -dxm-d3d11-taa-cb=<slot:off[:ndc]>   explicit constant-buffer slot & byte offset for D3D11 TAA jitter extraction
-#   -dxm-sr-next=<0|1|2|3>               DXM-SR model: 3=V4.2 TNR (default), 2=V4.2 Exact, 1=MS2L-C8, 0=legacy v5
-#   -dxm-sr-v5                           use legacy DXM-SR v5 (same as -dxm-sr-next=0)
-#   -dxm-sr-temporal=<0..0.85>           V2 temporal accumulation blend weight (default 0.65)
 #   -dxm-anr-fg[=2x|3x]                  neural 2x/3x frame generation (default built-in DXM-FG Next v3.2; Option+G / F9)
 #   -dxm-fg-engine=<next|anr>            frame gen engine: next=built-in DXM-FG Next v3.2 (default), anr=legacy ANR FG-V.B20
 #   -dxm-no-anr-fg                       bypass frame generation (1x native present; Option+G / F9 toggles live)
@@ -178,9 +175,9 @@ for a in "$@"; do
         -dxm-upscaler=*)
             _up=${a#-dxm-upscaler=}
             export D3D12MTL_UPSCALER="$_up" TESSERA_D3D11_UPSCALER="$_up" ;;
-        -dxm-fsr4-lite|-dxm-fsr4)
-            export D3D12MTL_UPSCALER=fsr4 TESSERA_D3D11_UPSCALER=fsr4 D3D12MTL_FSR4_LITE=1 \
-                   FSR4_PROFILE=int8-lite FSR4_LOSSY_GRID=0 FSR4_RCAS=${FSR4_RCAS:-0} FSR4_SETTINGS=none ;;
+        -dxm-fsr4-full|-dxm-fsr4-lite|-dxm-fsr4)
+            export D3D12MTL_UPSCALER=fsr4-full TESSERA_D3D11_UPSCALER=fsr4-full D3D12MTL_FSR4_LITE=1 \
+                   FSR4_PROFILE=int8-lite FSR4_LOSSY_GRID=0 FSR4_MODEL=auto FSR4_RCAS=${FSR4_RCAS:-0} FSR4_SETTINGS=none ;;
         -dxm-fsr4-fast)
             export D3D12MTL_UPSCALER=fsr4-fast TESSERA_D3D11_UPSCALER=fsr4-fast D3D12MTL_FSR4_LITE=1 \
                    FSR4_PROFILE=int8-lite-lossy FSR4_LOSSY_GRID=1 FSR4_LOSSY_GRID_DIV=${FSR4_LOSSY_GRID_DIV:-3.0} \
@@ -194,7 +191,7 @@ for a in "$@"; do
                    FSR4_RG_H5=1 FSR4_RG_D5=1 FSR4_RCAS=${FSR4_RCAS:-0} FSR4_SETTINGS=none ;;
         -dxm-no-fsr4-lite|-dxm-no-fsr4)
             export D3D12MTL_UPSCALER=metalfx TESSERA_D3D11_UPSCALER=metalfx D3D12MTL_FSR4_LITE=0 ;;
-        -dxm-d3d11-taa) export TESSERA_D3D11_TAA=metalfx ;;
+        -dxm-d3d11-taa) export TESSERA_D3D11_TAA=fsr4 ;;
         -dxm-d3d11-taa=*) export TESSERA_D3D11_TAA=${a#-dxm-d3d11-taa=} ;;
         -dxm-d3d11-taa-cb=*) export TESSERA_D3D11_TAA_JITTER_CB=${a#-dxm-d3d11-taa-cb=} ;;
         -dxm-no-d3d11-taa) export TESSERA_D3D11_TAA=0 ;;
@@ -203,14 +200,6 @@ for a in "$@"; do
         -dxm-no-nvapi) D3D12METAL_NVAPI=0 ;;
         -dxm-no-sharpen) D3D12METAL_SHARPEN=0 ;;
         -dxm-sharpen=*) D3D12METAL_SHARPEN=${a#-dxm-sharpen=} ;;
-        -dxm-no-sr) export D3D12MTL_MFX_SR=0 ;;
-        -dxm-fsr) export D3D12MTL_DXMFSR=1 ;;
-        -dxm-sr-crisp=*) export D3D12MTL_MFX_CRISP=${a#-dxm-sr-crisp=} ;;
-        -dxm-no-nn) export D3D12MTL_MFX_NN=0 ;;
-        -dxm-nn=*) export D3D12MTL_MFX_NN=${a#-dxm-nn=} ;;
-        -dxm-sr-next=*) export D3D12MTL_MFX_NEXT=${a#-dxm-sr-next=} ;;
-        -dxm-sr-v5) export D3D12MTL_MFX_NEXT=0 ;;
-        -dxm-sr-temporal=*) export D3D12MTL_MFX_TEMPORAL=${a#-dxm-sr-temporal=} ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-nanite-edge=*) D3D12METAL_NANITE_EDGE=${a#-dxm-nanite-edge=} ;;

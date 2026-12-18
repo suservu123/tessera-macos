@@ -88,7 +88,7 @@ struct SwapChain {
 
   bool up_active = false;
   id up_sc;
-  id<MTLTexture> up_tex, up_sr;
+  id<MTLTexture> up_tex;
   id<MTLTexture> up_aa;
   id<MTLFence> up_fence;
 };

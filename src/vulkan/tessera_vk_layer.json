@@ -6,7 +6,7 @@
     "library_path": "./libtessera_vk.dylib",
     "api_version": "1.4.367",
     "implementation_version": "1",
-    "description": "Tessera Metal 4 Vulkan Enhancement & Post-Processing Layer (P-Core QoS, Disk Pipeline Cache, FXAA, MetalFX Spatial + DXM-SR, DXM-FG Next / ANR FG 2x/3x, HDR10 PQ->EDR, Watchdog)",
+    "description": "Tessera Metal 4 Vulkan Enhancement & Post-Processing Layer (P-Core QoS, Disk Pipeline Cache, FXAA, MetalFX Spatial, DXM-FG Next / ANR FG 2x/3x, HDR10 PQ->EDR, Watchdog)",
     "functions": {
       "vkNegotiateLoaderLayerInterfaceVersion": "vkNegotiateLoaderLayerInterfaceVersion",
       "vkGetInstanceProcAddr": "vkGetInstanceProcAddr",

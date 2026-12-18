@@ -114,17 +114,46 @@ static M4Fsr4InvalidateFn g_fsr4_invalidate = NULL;
 static bool g_fsr4_tried = false;
 static bool g_fsr4_loaded = false;
 
-static bool is_fsr4_tag(const char *s) {
-  if (!s || !*s) return false;
-  return strcasecmp(s, "fsr4") == 0 || strcasecmp(s, "fsr4-lite") == 0 ||
-         strcasecmp(s, "fsr412") == 0 || strcasecmp(s, "fsr4_lite") == 0 ||
-         strcasecmp(s, "fsr4-fast") == 0 || strcasecmp(s, "fsr4_fast") == 0 ||
-         strcasecmp(s, "fsr4-turbo") == 0 || strcasecmp(s, "fsr4_turbo") == 0;
+static bool m4_is_m5_plus(id<MTLDevice> dev) {
+  if (!dev) return false;
+  if ([dev supportsFamily:(MTLGPUFamily)1011]) return true;
+  NSString *name = dev.name;
+  if (!name) return false;
+  const char *s = name.UTF8String;
+  if (!s) return false;
+  for (const char *p = s; *p; ++p) {
+    if ((p[0] == 'M' || p[0] == 'm') && p[1] >= '5' && p[1] <= '9' &&
+        (p == s || p[-1] == ' ' || p[-1] == '-')) {
+      return true;
+    }
+  }
+  return false;
 }
 
-static void apply_fsr4_preset_tag(const char *s) {
-  if (!s || !*s) return;
-  if (strcasecmp(s, "fsr4-fast") == 0 || strcasecmp(s, "fsr4_fast") == 0) {
+static bool is_metalfx_tag(const char *s) {
+  if (!s || !*s) return false;
+  return strcasecmp(s, "metalfx") == 0 || strcasecmp(s, "mfx") == 0;
+}
+
+static void apply_fsr4_preset_tag(const char *s, id<MTLDevice> dev) {
+  bool want_full = false;
+  bool want_fast = false;
+  bool want_turbo = false;
+  if (s && *s && strcasecmp(s, "auto") != 0 && strcasecmp(s, "fsr4") != 0 && strcasecmp(s, "fsr412") != 0) {
+    if (strcasecmp(s, "fsr4-full") == 0 || strcasecmp(s, "fsr4_full") == 0 ||
+        strcasecmp(s, "fsr4-lite") == 0 || strcasecmp(s, "fsr4_lite") == 0) {
+      want_full = true;
+    } else if (strcasecmp(s, "fsr4-fast") == 0 || strcasecmp(s, "fsr4_fast") == 0) {
+      want_fast = true;
+    } else if (strcasecmp(s, "fsr4-turbo") == 0 || strcasecmp(s, "fsr4_turbo") == 0) {
+      want_turbo = true;
+    }
+  }
+  if (!want_full && !want_fast && !want_turbo) {
+    if (m4_is_m5_plus(dev)) want_full = true;
+    else want_turbo = true;
+  }
+  if (want_fast) {
     setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
     setenv("FSR4_LOSSY_GRID", "1", 0);
     setenv("FSR4_LOSSY_GRID_DIV", "3.0", 0);
@@ -133,7 +162,7 @@ static void apply_fsr4_preset_tag(const char *s) {
     setenv("FSR4_RG_H5", "1", 0);
     setenv("FSR4_RG_D5", "1", 0);
     setenv("FSR4_RCAS", "0", 0);
-  } else if (strcasecmp(s, "fsr4-turbo") == 0 || strcasecmp(s, "fsr4_turbo") == 0) {
+  } else if (want_turbo) {
     setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
     setenv("FSR4_LOSSY_GRID", "1", 0);
     setenv("FSR4_LOSSY_GRID_DIV", "3.5", 0);
@@ -142,6 +171,11 @@ static void apply_fsr4_preset_tag(const char *s) {
     setenv("FSR4_LOSSY_SKIP_RULES", "1", 0);
     setenv("FSR4_RG_H5", "1", 0);
     setenv("FSR4_RG_D5", "1", 0);
+    setenv("FSR4_RCAS", "0", 0);
+  } else {
+    setenv("FSR4_PROFILE", "int8-lite", 0);
+    setenv("FSR4_LOSSY_GRID", "0", 0);
+    setenv("FSR4_MODEL", "auto", 0);
     setenv("FSR4_RCAS", "0", 0);
   }
 }
@@ -154,21 +188,19 @@ static void parse_taa_config(void) {
     g_taa_mode = M4_TAA_MODE_OFF;
   } else if (strcasecmp(e, "probe") == 0) {
     g_taa_mode = M4_TAA_MODE_PROBE;
-  } else if (is_fsr4_tag(e)) {
-    g_taa_mode = M4_TAA_MODE_FSR4;
-    apply_fsr4_preset_tag(e);
-  } else {
+  } else if (is_metalfx_tag(e)) {
     g_taa_mode = M4_TAA_MODE_METALFX;
+  } else {
+    g_taa_mode = M4_TAA_MODE_FSR4;
   }
 
   const char *u = getenv("TESSERA_D3D11_UPSCALER");
   if (!u || !*u) u = getenv("D3D12MTL_UPSCALER");
-  if (is_fsr4_tag(u)) {
-    g_taa_scaler_fsr4 = 1;
-    apply_fsr4_preset_tag(u);
-    if (g_taa_mode == M4_TAA_MODE_METALFX) g_taa_mode = M4_TAA_MODE_FSR4;
-  } else {
+  if (u && (is_metalfx_tag(u) || strcasecmp(u, "off") == 0 || strcmp(u, "0") == 0)) {
     g_taa_scaler_fsr4 = 0;
+  } else {
+    const char *fl = getenv("D3D12MTL_FSR4_LITE");
+    g_taa_scaler_fsr4 = (fl && strcmp(fl, "0") == 0) ? 0 : 1;
   }
 
   const char *jc = getenv("TESSERA_D3D11_TAA_JITTER_CB");
@@ -241,7 +273,7 @@ bool m4_taa_should_augment_texture(const MTLTextureDescriptor *desc) {
   return is_depth_format(desc.pixelFormat) || is_color_format(desc.pixelFormat) || is_mv_format(desc.pixelFormat);
 }
 
-static bool ensure_fsr4_loaded(void) {
+static bool ensure_fsr4_loaded(id<MTLDevice> dev) {
   if (g_fsr4_tried) return g_fsr4_loaded;
   g_fsr4_tried = true;
   const char *root = getenv("D3D12MTL_FSR4_RUNTIME");
@@ -257,6 +289,12 @@ static bool ensure_fsr4_loaded(void) {
   }
   snprintf(libpath, sizeof(libpath), "%s/libfsr4_live.dylib", path);
   if (access(libpath, R_OK) != 0) return false;
+  const char *tag = getenv("TESSERA_D3D11_TAA");
+  if (!tag || !*tag || strcmp(tag, "0") == 0 || strcasecmp(tag, "off") == 0 || strcasecmp(tag, "probe") == 0 || strcasecmp(tag, "1") == 0) {
+    tag = getenv("TESSERA_D3D11_UPSCALER");
+    if (!tag || !*tag) tag = getenv("D3D12MTL_UPSCALER");
+  }
+  apply_fsr4_preset_tag(tag, dev);
   setenv("FSR4_ROOT", path, 0);
   setenv("FSR4_VERSION", "4.1.2", 0);
   setenv("FSR4_PROFILE", "int8-lite", 0);
@@ -270,7 +308,11 @@ static bool ensure_fsr4_loaded(void) {
   g_fsr4_invalidate = (M4Fsr4InvalidateFn)dlsym(g_fsr4_handle, "fsr4_invalidate_live_owner");
   g_fsr4_loaded = (g_fsr4_encode_fence != NULL || g_fsr4_encode_v2 != NULL);
   if (g_fsr4_loaded) {
-    fprintf(stderr, "d3d11-m4: FSR 4.1.2 INT8 Lite loaded from %s\n", path);
+    fprintf(stderr, "d3d11-m4: FSR 4.1.2 INT8 Lite loaded from %s (m5+=%d rg=%s div=%s skip=%s)\n",
+            path, (int)m4_is_m5_plus(dev),
+            getenv("FSR4_LOSSY_GRID") ? getenv("FSR4_LOSSY_GRID") : "0",
+            getenv("FSR4_LOSSY_GRID_DIV") ? getenv("FSR4_LOSSY_GRID_DIV") : "auto",
+            getenv("FSR4_LOSSY_FRAME_SKIP") ? getenv("FSR4_LOSSY_FRAME_SKIP") : "0");
   }
   return g_fsr4_loaded;
 }
@@ -593,7 +635,7 @@ static bool encode_fsr4_internal(id<MTLDevice> dev, id<MTL4CommandBuffer> cb, vo
                                  float jx, float jy, float mvsx, float mvsy,
                                  float pre_exp, bool reset, bool depth_rev, bool jit_mv, bool out_mv, bool auto_exp,
                                  id<MTLFence> fence) {
-  if (!ensure_fsr4_loaded()) return false;
+  if (!ensure_fsr4_loaded(dev)) return false;
   M4Fsr4LiveFrameV2 v2;
   memset(&v2, 0, sizeof(v2));
   v2.structSize = sizeof(v2);

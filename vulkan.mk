@@ -17,8 +17,7 @@ CXXFLAGS := -std=c++20 -O2 -g -fobjc-arc -Wall -Wextra -Wno-unused-parameter -mm
 FW := -framework Metal -framework MetalFX -framework Foundation -framework QuartzCore \
       -framework CoreGraphics -framework Cocoa -framework IOKit
 
-POST_HDRS := src/post/tessera_post.h src/common/hud_common.hpp src/backend/metalfx_cnn.inc src/backend/metalfx_v5_weights.inc \
-             src/backend/metalfx_next_weights.inc src/backend/anr_runtime.hpp \
+POST_HDRS := src/post/tessera_post.h src/common/hud_common.hpp src/backend/anr_runtime.hpp \
              src/backend/dxm_fg_next.hpp src/backend/dxm_fg_next_weights.inc
 VK_HDRS := src/vulkan/vk_mini.h src/vulkan/vk_cache.hpp $(POST_HDRS)
 

@@ -125,11 +125,11 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
   const uint64_t up = g_hud_up.load(std::memory_order_relaxed);
   const uint32_t up_flags = g_hud_up_flags.load(std::memory_order_relaxed);
   const bool upscaling = up && (now - g_hud_up_time.load(std::memory_order_relaxed) < 1.0);
-  const bool cnn_on = (up_flags & 1u) != 0;
   const uint32_t tier_id = (up_flags >> 1) & 3u;
-  const char *tier_label = (tier_id == 1u) ? "DLSS 4"
-                         : (tier_id == 2u) ? "FSR 4.1.2"
-                                           : (cnn_on ? "DXM-SR" : "MetalFX");
+  const char *tier_label = (tier_id == 3u) ? "FSR4 Turbo"
+                         : (tier_id == 2u) ? "FSR4 Full"
+                         : (tier_id == 1u) ? "FSR4 Fast"
+                                           : "MetalFX";
   const unsigned in_w = upscaling ? (unsigned)(up & 0xffff) : width;
   const unsigned in_h = upscaling ? (unsigned)((up >> 16) & 0xffff) : height;
   const unsigned out_w = upscaling ? (unsigned)((up >> 32) & 0xffff) : width;
@@ -224,7 +224,7 @@ void hud_tick(uint32_t width, uint32_t height, uint64_t fg_generated, bool fg_pa
              (double)st.lib_bytes / (1024.0 * 1024.0));
     lines.push_back({"io.github.tessera-macos.mem", "Memory", b});
 
-    const char *sr_name = upscaling ? tier_label : "DXM-SR";
+    const char *sr_name = upscaling ? tier_label : "Upscaler";
     if (upscaling) {
       snprintf(b, sizeof(b), "%s  %ux%u -> %ux%u",
                tessera_hud::upscale_preset_name(in_w, out_w), in_w, in_h, out_w, out_h);

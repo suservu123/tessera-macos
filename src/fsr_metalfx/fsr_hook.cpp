@@ -246,7 +246,7 @@ ffxReturnCode_t handle_upscale_dispatch(FsrContext *ctx, const ffxDispatchDescUp
   static int checked = -1;
   if (checked < 0) {
     checked = is_d3d12mtl(list) ? 1 : 0;
-    log("upscale dispatch: %s", checked ? "d3d12mtl found, routing FSR -> MetalFX/DXM-SR" : "d3d12mtl not found");
+    log("upscale dispatch: %s", checked ? "d3d12mtl found, routing FSR -> FSR 4.1.2 Lite" : "d3d12mtl not found");
   }
   if (!checked) return FFX_API_RETURN_ERROR_RUNTIME_ERROR;
 

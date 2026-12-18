@@ -96,7 +96,11 @@ inline void device_bury(Device *d, id<MTLAllocation> a) {
   if (d && a) d->remove(a);
 }
 
-#include "metalfx_cnn.inc"
+struct PostAaParams {
+  float strength;
+  float crisp;
+  uint32_t pad[2];
+};
 
 NSString *const kPostPresentSource = @R"(
 #include <metal_stdlib>
@@ -259,6 +263,99 @@ kernel void fg_pq_to_scrgb(texture2d<float, access::read> src [[texture(0)]],
 }
 )";
 
+NSString *const kPostFxaaSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct PostAaParams { float strength; float crisp; uint2 pad; };
+static inline float3 aa_sanitize(float3 c) {
+  return select(float3(0.0f), max(c, float3(0.0f)), isfinite(c));
+}
+static inline float aa_luma(float3 c, bool hdr) {
+  float y = dot(aa_sanitize(c), float3(0.299f, 0.587f, 0.114f));
+  return hdr ? y / (1.0f + y) : y;
+}
+static inline float3 aa_rd(texture2d<float, access::sample> src, uint2 gid, int dx, int dy, int W, int H) {
+  return aa_sanitize(src.read(uint2(clamp((int)gid.x + dx, 0, W - 1), clamp((int)gid.y + dy, 0, H - 1))).rgb);
+}
+kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     constant PostAaParams &P [[buffer(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  const int W = (int)dst.get_width(), H = (int)dst.get_height();
+  if ((int)gid.x >= W || (int)gid.y >= H) return;
+  constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+  const bool hdr = P.pad[0] != 0u;
+  const float2 px = 1.0f / float2(W, H);
+  const float2 uv = (float2(gid) + 0.5f) * px;
+  const float3 cM = aa_rd(src, gid, 0, 0, W, H);
+  const float lM = aa_luma(cM, hdr), lN = aa_luma(aa_rd(src, gid, 0, -1, W, H), hdr), lS = aa_luma(aa_rd(src, gid, 0, 1, W, H), hdr);
+  const float lW = aa_luma(aa_rd(src, gid, -1, 0, W, H), hdr), lE = aa_luma(aa_rd(src, gid, 1, 0, W, H), hdr);
+  const float rmax = max(lM, max(max(lN, lS), max(lW, lE)));
+  const float rmin = min(lM, min(min(lN, lS), min(lW, lE)));
+  const float range = rmax - rmin;
+  if (range < max(0.0312f, rmax * 0.125f)) { dst.write(float4(cM, 1.0f), gid); return; }
+  const float lNW = aa_luma(aa_rd(src, gid, -1, -1, W, H), hdr), lNE = aa_luma(aa_rd(src, gid, 1, -1, W, H), hdr);
+  const float lSW = aa_luma(aa_rd(src, gid, -1, 1, W, H), hdr), lSE = aa_luma(aa_rd(src, gid, 1, 1, W, H), hdr);
+  const float lNS = lN + lS, lWE = lW + lE;
+  const float edgeH1 = -2.0f * lM + lNS, edgeV1 = -2.0f * lM + lWE;
+  const float lNESE = lNE + lSE, lNWNE = lNW + lNE, lNWSW = lNW + lSW, lSWSE = lSW + lSE;
+  const float edgeH2 = -2.0f * lE + lNESE, edgeV2 = -2.0f * lN + lNWNE;
+  const float edgeH3 = -2.0f * lW + lNWSW, edgeV3 = -2.0f * lS + lSWSE;
+  const float edgeH = fabs(edgeH3) + fabs(edgeH1) * 2.0f + fabs(edgeH2);
+  const float edgeV = fabs(edgeV3) + fabs(edgeV1) * 2.0f + fabs(edgeV2);
+  const bool horz = edgeH >= edgeV;
+  float lengthSign = horz ? px.y : px.x;
+  float lA = horz ? lN : lW, lB = horz ? lS : lE;
+  const float subpixA = (lNS + lWE) * 2.0f + (lNWSW + lNESE);
+  const float subpixB = subpixA * (1.0f / 12.0f) - lM;
+  const float gradA = lA - lM, gradB = lB - lM;
+  float lAA = lA + lM, lBB = lB + lM;
+  const bool pairA = fabs(gradA) >= fabs(gradB);
+  const float gradient = max(fabs(gradA), fabs(gradB));
+  if (pairA) lengthSign = -lengthSign;
+  const float subpixC = saturate(fabs(subpixB) / range);
+  float2 posB = uv;
+  const float2 offNP = horz ? float2(px.x, 0.0f) : float2(0.0f, px.y);
+  if (horz) posB.y += lengthSign * 0.5f; else posB.x += lengthSign * 0.5f;
+  float2 posN = posB - offNP, posP = posB + offNP;
+  const float subpixF = (-2.0f * subpixC + 3.0f) * subpixC * subpixC;
+  float endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+  float endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+  if (!pairA) lAA = lBB;
+  const float gradScaled = gradient * 0.25f;
+  const float lMM = lM - lAA * 0.5f;
+  const bool lMMneg = lMM < 0.0f;
+  endN -= lAA * 0.5f; endP -= lAA * 0.5f;
+  bool doneN = fabs(endN) >= gradScaled, doneP = fabs(endP) >= gradScaled;
+  if (!doneN) posN -= offNP;
+  if (!doneP) posP += offNP;
+  const float steps[10] = {1.0f, 1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f};
+  for (int i = 0; i < 10 && (!doneN || !doneP); i++) {
+    if (!doneN) endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+    if (!doneP) endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+    if (!doneN) endN -= lAA * 0.5f;
+    if (!doneP) endP -= lAA * 0.5f;
+    doneN = fabs(endN) >= gradScaled;
+    doneP = fabs(endP) >= gradScaled;
+    if (!doneN) posN -= offNP * steps[i];
+    if (!doneP) posP += offNP * steps[i];
+  }
+  float dstN = horz ? uv.x - posN.x : uv.y - posN.y;
+  float dstP = horz ? posP.x - uv.x : posP.y - uv.y;
+  const bool dirN = dstN < dstP;
+  const float endSel = dirN ? endN : endP;
+  const float spanLen = dstP + dstN;
+  const float dstMin = dirN ? dstN : dstP;
+  const bool goodSpan = (endSel < 0.0f) != lMMneg;
+  const float pixelOffset = dstMin * (-1.0f / spanLen) + 0.5f;
+  const float offGood = goodSpan ? pixelOffset : 0.0f;
+  const float offSub = max(offGood, subpixF * subpixF * P.strength);
+  float2 posM = uv;
+  if (horz) posM.y += offSub * lengthSign; else posM.x += offSub * lengthSign;
+  dst.write(float4(aa_sanitize(src.sample(smp, posM, level(0)).rgb), 1.0f), gid);
+}
+)";
+
 std::atomic<bool> g_app_active{true};
 std::atomic<uint32_t> g_post_shader_tasks{0};
 
@@ -270,7 +367,7 @@ struct HudState {
   uint64_t calls = 0, calls_at_last = 0, fg_gen_at_last = 0;
   tessera_hud::Low1Tracker low1;
 
-  void update(const TesseraPostStats &st, bool upscale_on, bool sr_on, bool aa_on,
+  void update(const TesseraPostStats &st, bool upscale_on, bool aa_on,
               int fg_mode, bool fg_next, uint32_t hdr_mode, float edr_hr) {
     calls++;
     const double now = CACurrentMediaTime();
@@ -322,7 +419,7 @@ struct HudState {
       lines.push_back({"io.github.tessera-macos.gpu", "GPU usage", b, gpu_busy_pct > 95.0 ? tessera_hud::kHudOrange : UINT32_MAX});
       if (upscale_on && st.last_input_w && st.last_input_h) {
         snprintf(b, sizeof(b), "%ux%u", st.last_input_w, st.last_input_h);
-        lines.push_back({"io.github.tessera-macos.sr", sr_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
+        lines.push_back({"io.github.tessera-macos.sr", "MetalFX", b, tessera_hud::kHudGreen});
       }
       if (fg_active) {
         snprintf(b, sizeof(b), "%dx", fg_mode >= 3 ? 3 : 2);
@@ -348,11 +445,11 @@ struct HudState {
         snprintf(b, sizeof(b), "%s  %ux%u -> %ux%u",
                  tessera_hud::upscale_preset_name(st.last_input_w, st.last_output_w),
                  st.last_input_w, st.last_input_h, st.last_output_w, st.last_output_h);
-        lines.push_back({"io.github.tessera-macos.sr", sr_on ? "DXM-SR" : "MetalFX", b, tessera_hud::kHudGreen});
+        lines.push_back({"io.github.tessera-macos.sr", "MetalFX", b, tessera_hud::kHudGreen});
       } else {
         if (st.last_output_w && st.last_output_h) snprintf(b, sizeof(b), "Native  %ux%u", st.last_output_w, st.last_output_h);
         else snprintf(b, sizeof(b), "Native");
-        lines.push_back({"io.github.tessera-macos.sr", "DXM-SR", b});
+        lines.push_back({"io.github.tessera-macos.sr", "Upscaler", b});
       }
       if (fg_active) {
         snprintf(b, sizeof(b), "%dx  %.0f -> %.0f fps", fg_mode >= 3 ? 3 : 2, real_fps, real_fps + gen_fps);
@@ -450,8 +547,10 @@ struct TesseraPost {
   MTLPixelFormat pso_sdr_fmt = MTLPixelFormatInvalid;
   id<MTLRenderPipelineState> pso_pq_edr = nil;
   id<MTL4ArgumentTable> present_args = nil;
+  id<MTL4ArgumentTable> aa_args = nil;
+  id<MTLComputePipelineState> pso_aa = nil;
   id<MTLBuffer> hdr_params = nil;
-  id<MTLBuffer> cnn_params = nil;
+  id<MTLBuffer> aa_params = nil;
   id<MTLBuffer> probe_buf = nil;
   bool hdr10_active = false;
   bool scrgb_active = false;
@@ -465,7 +564,6 @@ struct TesseraPost {
   id<MTLTexture> aa_tex = nil;
   id<MTL4FXSpatialScaler> up_sc = nil;
   id<MTLTexture> up_tex = nil;
-  id<MTLTexture> up_sr = nil;
   id<MTLFence> up_fence = nil;
 
   std::unique_ptr<FlowFgState> fg;
@@ -820,9 +918,6 @@ void tessera_post_config_from_env(TesseraPostConfig *cfg) {
     return v ? (float)atof(v) : def;
   };
   cfg->upscale = env_bool("TESSERA_POST_UPSCALE", "TESSERA_VK_UPSCALE", "D3D12MTL_UPSCALE", false);
-  cfg->dxm_sr = env_bool("TESSERA_POST_SR", "TESSERA_VK_SR", "D3D12MTL_MFX_SR", true);
-  cfg->sr_nn_strength = env_float("TESSERA_POST_NN", "TESSERA_VK_NN", "D3D12MTL_MFX_NN", 1.0f);
-  cfg->sr_crisp = env_float("TESSERA_POST_CRISP", "TESSERA_VK_CRISP", "D3D12MTL_MFX_CRISP", 0.5f);
   cfg->aa_amount = env_float("TESSERA_POST_AA", "TESSERA_VK_AA", "D3D12MTL_AA", 0.0f);
   if (env_bool("TESSERA_POST_FG", "TESSERA_VK_FG", "D3D12MTL_FG_FORCE", false)) {
     const char *m = env3("TESSERA_POST_FG_MODE", "TESSERA_VK_FG_MODE", "D3D12MTL_ANR_FG");
@@ -906,15 +1001,19 @@ TesseraPost *tessera_post_create(id<MTLDevice> device, CAMetalLayer *layer, cons
   atd.maxTextureBindCount = 1;
   atd.maxBufferBindCount = 1;
   P->present_args = [device newArgumentTableWithDescriptor:atd error:&err];
+  MTL4ArgumentTableDescriptor *aad = [MTL4ArgumentTableDescriptor new];
+  aad.maxTextureBindCount = 2;
+  aad.maxBufferBindCount = 2;
+  P->aa_args = [device newArgumentTableWithDescriptor:aad error:&err];
   P->hdr_params = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
-  P->cnn_params = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
+  P->aa_params = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
   if (P->cfg.probe_pixel) P->probe_buf = [device newBufferWithLength:32 options:MTLResourceStorageModeShared];
   if (P->hdr_params) {
     float hp[4] = {4.0f, 203.0f, 1.0f, 0.0f};
     memcpy(P->hdr_params.contents, hp, sizeof(hp));
     P->dev.add(P->hdr_params);
   }
-  if (P->cnn_params) P->dev.add(P->cnn_params);
+  if (P->aa_params) P->dev.add(P->aa_params);
   if (P->probe_buf) P->dev.add(P->probe_buf);
   P->dev.commit_residency();
 
@@ -1121,11 +1220,21 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   bool did_aa = false;
 
   if (need_pre_cb) {
-    id<MTL4ArgumentTable> cnn_args = nil;
-    DxmCnnState *cnn = (want_aa || (want_upscale && P->cfg.dxm_sr))
-                           ? dxm_cnn_for(&P->dev, &P->q, src_tex.pixelFormat, target_w, target_h, nullptr, &cnn_args)
-                           : nullptr;
-    if (want_aa && cnn && cnn->pso_aa && cnn_args) {
+    if (want_aa && !P->pso_aa) {
+      NSError *err = nil;
+      MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+      ld.source = kPostFxaaSource;
+      id<MTLLibrary> fxaa_lib = [P->dev.compiler newLibraryWithDescriptor:ld error:&err];
+      if (fxaa_lib) {
+        MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+        fd.library = fxaa_lib;
+        fd.name = @"dxm_fxaa";
+        MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+        cpd.computeFunctionDescriptor = fd;
+        P->pso_aa = [P->dev.compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+      }
+    }
+    if (want_aa && P->pso_aa && P->aa_args && P->aa_params) {
       ensure_private_tex(P->dev, P->aa_tex, src_tex.pixelFormat, src_tex.width, src_tex.height,
                          MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     } else if (src_tex.storageMode != MTLStorageModePrivate) {
@@ -1150,8 +1259,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
         if (P->up_sc) {
           ensure_private_tex(P->dev, P->up_tex, src_tex.pixelFormat, target_w, target_h,
                              P->up_sc.outputTextureUsage | MTLTextureUsageShaderRead);
-          ensure_private_tex(P->dev, P->up_sr, src_tex.pixelFormat, target_w, target_h,
-                             MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
           if (!P->up_fence) P->up_fence = [P->dev.mtl newFence];
         }
       }
@@ -1163,18 +1270,18 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
     [pre_cb beginCommandBufferWithAllocator:pre_alloc];
     if (P->dev.residency) [pre_cb useResidencySet:P->dev.residency];
 
-    if (want_aa && cnn && cnn->pso_aa && cnn_args && P->aa_tex) {
-      DxmCnnParams *pp = (DxmCnnParams *)P->cnn_params.contents;
+    if (want_aa && P->pso_aa && P->aa_args && P->aa_params && P->aa_tex) {
+      PostAaParams *pp = (PostAaParams *)P->aa_params.contents;
       pp->strength = std::min(P->cfg.aa_amount, 1.0f);
       pp->crisp = 0.0f;
       pp->pad[0] = (color_space == TESSERA_CS_HDR10_PQ) ? 2u : (color_space == TESSERA_CS_SCRGB_LINEAR) ? 0u : 1u;
       pp->pad[1] = 0u;
       id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
-      [ce setComputePipelineState:cnn->pso_aa];
-      [cnn_args setTexture:current.gpuResourceID atIndex:0];
-      [cnn_args setTexture:P->aa_tex.gpuResourceID atIndex:1];
-      [cnn_args setAddress:P->cnn_params.gpuAddress atIndex:1];
-      [ce setArgumentTable:cnn_args];
+      [ce setComputePipelineState:P->pso_aa];
+      [P->aa_args setTexture:current.gpuResourceID atIndex:0];
+      [P->aa_args setTexture:P->aa_tex.gpuResourceID atIndex:1];
+      [P->aa_args setAddress:P->aa_params.gpuAddress atIndex:1];
+      [ce setArgumentTable:P->aa_args];
       [ce dispatchThreadgroups:MTLSizeMake((current.width + 15) / 16, (current.height + 15) / 16, 1)
          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
       if (want_upscale && P->up_sc && P->up_tex) {
@@ -1208,34 +1315,6 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
       [P->up_sc encodeToCommandBuffer:pre_cb];
       current = P->up_tex;
       did_upscale = true;
-
-      if (P->cfg.dxm_sr && cnn && cnn_args && P->up_sr) {
-        const bool use_ms2l = P->cfg.sr_nn_strength > 0.0f && cnn->pso_ms2l_spatial && cnn->weights_ms2l;
-        const bool use_v5 = !use_ms2l && P->cfg.sr_nn_strength > 0.0f && cnn->pso_v5_spatial && cnn->weights_v5;
-        id<MTLComputePipelineState> sr_pso = use_ms2l ? cnn->pso_ms2l_spatial
-                                           : use_v5 ? cnn->pso_v5_spatial
-                                           : cnn->pso_v4_spatial;
-        if (sr_pso) {
-          DxmCnnParams *pp = (DxmCnnParams *)((uint8_t *)P->cnn_params.contents + 16);
-          pp->strength = P->cfg.sr_nn_strength;
-          pp->crisp = P->cfg.sr_crisp;
-          pp->pad[0] = (color_space == TESSERA_CS_HDR10_PQ) ? 2u : (color_space == TESSERA_CS_SCRGB_LINEAR) ? 0u : 1u;
-          pp->pad[1] = 0u;
-          id<MTL4ComputeCommandEncoder> ce = [pre_cb computeCommandEncoder];
-          [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-          [ce setComputePipelineState:sr_pso];
-          [cnn_args setTexture:P->up_tex.gpuResourceID atIndex:0];
-          [cnn_args setTexture:P->up_sr.gpuResourceID atIndex:1];
-          if (use_ms2l) [cnn_args setAddress:cnn->weights_ms2l.gpuAddress atIndex:0];
-          else if (use_v5) [cnn_args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
-          [cnn_args setAddress:P->cnn_params.gpuAddress + 16 atIndex:1];
-          [ce setArgumentTable:cnn_args];
-          [ce dispatchThreadgroups:MTLSizeMake((target_w + 15) / 16, (target_h + 15) / 16, 1)
-             threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-          [ce endEncoding];
-          current = P->up_sr;
-        }
-      }
     }
 
     [pre_cb endCommandBuffer];
@@ -1416,7 +1495,7 @@ bool tessera_post_present(TesseraPost *P, id<MTLTexture> src_tex, id<MTLAllocati
   if (P->cfg.hud) {
     const uint32_t hdr_mode = P->hdr10_active ? 2u : (P->scrgb_active ? 1u : 0u);
     const float edr_hr = P->edr_headroom ? P->edr_headroom->load(std::memory_order_relaxed) : 1.0f;
-    P->hud.update(P->stats, did_upscale, P->cfg.dxm_sr, did_aa, P->cfg.fg_mode, P->cfg.fg_use_next, hdr_mode, edr_hr);
+    P->hud.update(P->stats, did_upscale, did_aa, P->cfg.fg_mode, P->cfg.fg_use_next, hdr_mode, edr_hr);
   }
   return true;
 }
@@ -1451,7 +1530,7 @@ void tessera_post_hud_tick_simple(const char *api_label, const char *backend_lab
   if (backend_label && backend_label[0]) h->backend_label = backend_label;
   TesseraPostStats empty{};
   const uint32_t hdr_mode = (cs == TESSERA_CS_HDR10_PQ) ? 2u : (cs == TESSERA_CS_SCRGB_LINEAR) ? 1u : 0u;
-  h->update(empty, false, false, false, 0, true, hdr_mode, 1.0f);
+  h->update(empty, false, false, 0, true, hdr_mode, 1.0f);
 }
 
 static bool tessera_str_contains_ci(const std::string &haystack, const char *needle) {

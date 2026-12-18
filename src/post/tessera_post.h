@@ -20,9 +20,6 @@ typedef enum TesseraColorSpace {
 
 typedef struct TesseraPostConfig {
   bool upscale;
-  bool dxm_sr;
-  float sr_nn_strength;
-  float sr_crisp;
   float aa_amount;
   int fg_mode;
   bool fg_use_next;

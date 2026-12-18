@@ -30,8 +30,10 @@ struct Fsr4LiteFrame {
   bool auto_exposure = false;
 };
 
+bool fsr4_lite_is_m5_plus(id<MTLDevice> dev);
 bool fsr4_lite_requested();
-bool fsr4_lite_available();
+bool fsr4_lite_available(id<MTLDevice> dev = nil);
+uint32_t fsr4_lite_hud_tier();
 bool fsr4_lite_encode(Device *d, id<MTL4CommandBuffer> cb, id<MTLFence> fence, const Fsr4LiteFrame &f);
 void fsr4_lite_invalidate_owner(Device *d, uint64_t owner);
 

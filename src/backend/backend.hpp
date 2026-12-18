@@ -420,8 +420,6 @@ constexpr uint64_t kUploadChunk = 1 << 20;
 bool allocator_fit();
 uint64_t lib_cache_cap();
 
-bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out, uint32_t color_enc = 0);
-
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted;
 void evict_mem_lib_cache_pressure();

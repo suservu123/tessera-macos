@@ -61,6 +61,7 @@ struct Fsr4RuntimeApi {
   InvalidateOwnerFn invalidate = nullptr;
   bool loaded = false;
   bool tried = false;
+  uint32_t hud_tier = 3u;
   std::string root;
 };
 
@@ -84,10 +85,43 @@ std::string resolve_fsr4_root() {
   return {};
 }
 
-void apply_upscaler_preset_env() {
+bool detect_m5_plus(id<MTLDevice> dev) {
+  if (!dev) return false;
+  if ([dev supportsFamily:(MTLGPUFamily)1011]) return true;
+  NSString *name = dev.name;
+  if (!name) return false;
+  const char *s = name.UTF8String;
+  if (!s) return false;
+  for (const char *p = s; *p; ++p) {
+    if ((p[0] == 'M' || p[0] == 'm') && p[1] >= '5' && p[1] <= '9' &&
+        (p == s || p[-1] == ' ' || p[-1] == '-')) {
+      return true;
+    }
+  }
+  return false;
+}
+
+uint32_t apply_upscaler_preset_env(id<MTLDevice> dev) {
   const char *u = getenv("D3D12MTL_UPSCALER");
-  if (!u || !*u) return;
-  if (strcasecmp(u, "fsr4-fast") == 0 || strcasecmp(u, "fsr4_fast") == 0) {
+  bool want_full = false;
+  bool want_fast = false;
+  bool want_turbo = false;
+  if (u && *u && strcasecmp(u, "auto") != 0 && strcasecmp(u, "fsr4") != 0 && strcasecmp(u, "fsr412") != 0) {
+    if (strcasecmp(u, "fsr4-full") == 0 || strcasecmp(u, "fsr4_full") == 0 ||
+        strcasecmp(u, "fsr4-lite") == 0 || strcasecmp(u, "fsr4_lite") == 0) {
+      want_full = true;
+    } else if (strcasecmp(u, "fsr4-fast") == 0 || strcasecmp(u, "fsr4_fast") == 0) {
+      want_fast = true;
+    } else if (strcasecmp(u, "fsr4-turbo") == 0 || strcasecmp(u, "fsr4_turbo") == 0) {
+      want_turbo = true;
+    }
+  }
+  if (!want_full && !want_fast && !want_turbo) {
+    if (detect_m5_plus(dev)) want_full = true;
+    else want_turbo = true;
+  }
+
+  if (want_fast) {
     setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
     setenv("FSR4_LOSSY_GRID", "1", 0);
     setenv("FSR4_LOSSY_GRID_DIV", "3.0", 0);
@@ -96,7 +130,9 @@ void apply_upscaler_preset_env() {
     setenv("FSR4_RG_H5", "1", 0);
     setenv("FSR4_RG_D5", "1", 0);
     setenv("FSR4_RCAS", "0", 0);
-  } else if (strcasecmp(u, "fsr4-turbo") == 0 || strcasecmp(u, "fsr4_turbo") == 0) {
+    return 1u;
+  }
+  if (want_turbo) {
     setenv("FSR4_PROFILE", "int8-lite-lossy", 0);
     setenv("FSR4_LOSSY_GRID", "1", 0);
     setenv("FSR4_LOSSY_GRID_DIV", "3.5", 0);
@@ -106,10 +142,16 @@ void apply_upscaler_preset_env() {
     setenv("FSR4_RG_H5", "1", 0);
     setenv("FSR4_RG_D5", "1", 0);
     setenv("FSR4_RCAS", "0", 0);
+    return 3u;
   }
+  setenv("FSR4_PROFILE", "int8-lite", 0);
+  setenv("FSR4_LOSSY_GRID", "0", 0);
+  setenv("FSR4_MODEL", "auto", 0);
+  setenv("FSR4_RCAS", "0", 0);
+  return 2u;
 }
 
-bool ensure_loaded() {
+bool ensure_loaded(id<MTLDevice> dev) {
   std::lock_guard<std::mutex> g(api_mutex());
   auto &s = api_state();
   if (s.tried) return s.loaded;
@@ -119,7 +161,7 @@ bool ensure_loaded() {
     BERR("FSR 4.1.2 Lite: runtime not found (run tools/install_fsr4_lite.sh)");
     return false;
   }
-  apply_upscaler_preset_env();
+  s.hud_tier = apply_upscaler_preset_env(dev);
   setenv("FSR4_ROOT", s.root.c_str(), 0);
   setenv("FSR4_VERSION", "4.1.2", 0);
   setenv("FSR4_PROFILE", "int8-lite", 0);
@@ -137,8 +179,9 @@ bool ensure_loaded() {
   s.invalidate = (InvalidateOwnerFn)dlsym(s.handle, "fsr4_invalidate_live_owner");
   s.loaded = (s.encode_fence != nullptr || s.encode_v2 != nullptr);
   if (s.loaded) {
-    BLOG("FSR 4.1.2 INT8 Lite runtime loaded from %s (profile=%s rg=%s div=%s skip=%s)",
-         s.root.c_str(),
+    const char *mode_name = (s.hud_tier == 3u) ? "turbo" : (s.hud_tier == 1u) ? "fast" : "full";
+    BLOG("FSR 4.1.2 INT8 Lite (%s, m5+=%d) loaded from %s (profile=%s rg=%s div=%s skip=%s)",
+         mode_name, (int)detect_m5_plus(dev), s.root.c_str(),
          getenv("FSR4_PROFILE") ? getenv("FSR4_PROFILE") : "int8-lite",
          getenv("FSR4_LOSSY_GRID") ? getenv("FSR4_LOSSY_GRID") : "0",
          getenv("FSR4_LOSSY_GRID_DIV") ? getenv("FSR4_LOSSY_GRID_DIV") : "auto",
@@ -151,23 +194,32 @@ bool ensure_loaded() {
 
 }
 
-bool fsr4_lite_requested() {
-  if (const char *u = getenv("D3D12MTL_UPSCALER"); u && *u) {
-    return strcasecmp(u, "fsr4") == 0 || strcasecmp(u, "fsr4-lite") == 0 ||
-           strcasecmp(u, "fsr412") == 0 || strcasecmp(u, "fsr4_lite") == 0 ||
-           strcasecmp(u, "fsr4-fast") == 0 || strcasecmp(u, "fsr4_fast") == 0 ||
-           strcasecmp(u, "fsr4-turbo") == 0 || strcasecmp(u, "fsr4_turbo") == 0;
-  }
-  return live_value("D3D12MTL_FSR4_LITE", 0.0) > 0.0;
+bool fsr4_lite_is_m5_plus(id<MTLDevice> dev) {
+  return detect_m5_plus(dev);
 }
 
-bool fsr4_lite_available() {
-  return ensure_loaded();
+bool fsr4_lite_requested() {
+  if (const char *u = getenv("D3D12MTL_UPSCALER"); u && *u) {
+    if (strcasecmp(u, "metalfx") == 0 || strcasecmp(u, "mfx") == 0 ||
+        strcasecmp(u, "off") == 0 || strcmp(u, "0") == 0) {
+      return false;
+    }
+    return true;
+  }
+  return live_value("D3D12MTL_FSR4_LITE", 1.0) > 0.0;
+}
+
+bool fsr4_lite_available(id<MTLDevice> dev) {
+  return ensure_loaded(dev);
+}
+
+uint32_t fsr4_lite_hud_tier() {
+  return api_state().hud_tier;
 }
 
 bool fsr4_lite_encode(Device *d, id<MTL4CommandBuffer> cb, id<MTLFence> fence, const Fsr4LiteFrame &f) {
   if (!d || !d->mtl || !cb || !f.color || !f.depth || !f.motion || !f.output) return false;
-  if (!ensure_loaded()) return false;
+  if (!ensure_loaded(d->mtl)) return false;
   auto &s = api_state();
 
   Fsr4LiveFrameV2ABI v2 = {};

@@ -413,7 +413,7 @@ int main() {
       CHECK(sr == VK_SUCCESS && st.upscaled_frames >= 4 && st.aa_frames >= 4 &&
             st.last_input_w == 640 && st.last_output_w == 1280 && st.last_output_h == 960 &&
             abs((int)pr - 64) <= 6 && abs((int)pg - 128) <= 6 && abs((int)pb - 191) <= 6,
-            "Test 4: FXAA + MTL4FXSpatialScaler + DXM-SR %ux%u -> %ux%u (up=%llu aa=%llu probe RGBA=%u,%u,%u)",
+            "Test 4: FXAA + MTL4FXSpatialScaler %ux%u -> %ux%u (up=%llu aa=%llu probe RGBA=%u,%u,%u)",
             st.last_input_w, st.last_input_h, st.last_output_w, st.last_output_h,
             (unsigned long long)st.upscaled_frames, (unsigned long long)st.aa_frames, pr, pg, pb);
     }

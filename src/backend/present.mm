@@ -1153,28 +1153,24 @@ bool upscale_prepare(SwapChain *S, id<MTLTexture> src) {
                                                                          : MTLFXSpatialScalerColorProcessingModePerceptual;
     sc = [sd newSpatialScalerWithDevice:d->mtl compiler:d->compiler];
     if (S->up_tex) d->remove(S->up_tex);
-    if (S->up_sr) d->remove(S->up_sr);
     if (S->up_aa) d->remove(S->up_aa);
-    S->up_tex = S->up_sr = S->up_aa = nil;
+    S->up_tex = S->up_aa = nil;
     S->up_sc = sc;
     if (sc) {
       MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:ow height:oh mipmapped:NO];
       td.storageMode = MTLStorageModePrivate;
       td.usage = sc.outputTextureUsage | MTLTextureUsageShaderRead;
       S->up_tex = [d->mtl newTextureWithDescriptor:td];
-      td.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-      S->up_sr = [d->mtl newTextureWithDescriptor:td];
       MTLTextureDescriptor *ad = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat width:src.width height:src.height mipmapped:NO];
       ad.storageMode = MTLStorageModePrivate;
       ad.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
       S->up_aa = [d->mtl newTextureWithDescriptor:ad];
       if (S->up_tex) d->add(S->up_tex);
-      if (S->up_sr) d->add(S->up_sr);
       if (S->up_aa) d->add(S->up_aa);
       d->commit_residency();
       if (!S->up_fence) S->up_fence = [d->mtl newFence];
     }
-    BLOG("upscale: MetalFX spatial + DXM-SR %lux%lu -> %lux%lu (format %lu): %s", (unsigned long)src.width, (unsigned long)src.height,
+    BLOG("upscale: MetalFX spatial %lux%lu -> %lux%lu (format %lu): %s", (unsigned long)src.width, (unsigned long)src.height,
          (unsigned long)ow, (unsigned long)oh, (unsigned long)src.pixelFormat, sc && S->up_tex ? "ok" : "FAILED");
   }
   if (!sc || !S->up_tex) return false;
@@ -1201,14 +1197,8 @@ id<MTLTexture> upscale_encode(SwapChain *S, Queue *q, id<MTL4CommandBuffer> cb, 
   sc.inputContentHeight = src.height;
   sc.fence = S->up_fence;
   [sc encodeToCommandBuffer:cb];
-
-  const MTLPixelFormat pf = S->up_tex.pixelFormat;
-  const uint32_t sr_enc = (pf == MTLPixelFormatRGBA16Float || pf == MTLPixelFormatBGRA8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB)
-                            ? 0u
-                            : swapchain_is_hdr10_pq(S, S->up_tex) ? 2u : 1u;
-  const bool sr = S->up_sr && dxm_sr_encode(S->device, q, cb, S->up_tex, S->up_sr, sr_enc);
-  hud_note_upscale((uint32_t)src.width, (uint32_t)src.height, (uint32_t)S->up_tex.width, (uint32_t)S->up_tex.height, sr);
-  return sr ? S->up_sr : S->up_tex;
+  hud_note_upscale((uint32_t)src.width, (uint32_t)src.height, (uint32_t)S->up_tex.width, (uint32_t)S->up_tex.height, false, 0u);
+  return S->up_tex;
 }
 
 static uint32_t swapchain_present_impl(d3dmtl_swapchain_present *a, bool *generated) {

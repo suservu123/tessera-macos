@@ -1,5 +1,4 @@
 #include "backend.hpp"
-#include "dxmfsr.hpp"
 #include "fsr4_lite.hpp"
 #include "metalfx_async.hpp"
 #include "mv_convert.hpp"
@@ -14,92 +13,177 @@
 #include <utility>
 #include <vector>
 
-using namespace d3d12mtl::backend;
-#include "metalfx_cnn.inc"
-
 namespace d3d12mtl::backend {
 
-bool dxm_sr_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out, uint32_t color_enc) {
-  if (live_value("D3D12MTL_MFX_SR", 1.0) <= 0.0) return false;
-  id<MTL4ArgumentTable> args = nil;
-  DxmCnnState *cnn = dxm_cnn_for(d, q, out.pixelFormat, 0, 0, nullptr, &args);
-  if (!cnn || !args) return false;
-  const float nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-  const int sr_next = (int)live_value("D3D12MTL_MFX_NEXT", 3.0);
-  const bool use_ms2l = nn > 0.0f && sr_next >= 1 && cnn->pso_ms2l && cnn->weights_ms2l;
-  const bool v5 = !use_ms2l && nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
+namespace {
 
+struct DxmAaParams {
+  float strength;
+  float crisp;
+  uint32_t pad[2];
+};
+
+static NSString *const kDxmFxaaSource = @R"(
+#include <metal_stdlib>
+using namespace metal;
+struct DxmAaParams { float strength; float crisp; uint2 pad; };
+static inline float3 sanitize_hdr3(float3 c) {
+  return select(float3(0.0f), max(c, float3(0.0f)), isfinite(c));
+}
+static inline float aa_luma(float3 c, bool hdr) {
+  float y = dot(sanitize_hdr3(c), float3(0.299f, 0.587f, 0.114f));
+  return hdr ? y / (1.0f + y) : y;
+}
+static inline float3 aa_rd(texture2d<float, access::sample> src, uint2 gid, int dx, int dy, int W, int H) {
+  return sanitize_hdr3(src.read(uint2(clamp((int)gid.x + dx, 0, W - 1), clamp((int)gid.y + dy, 0, H - 1))).rgb);
+}
+kernel void dxm_fxaa(texture2d<float, access::sample> src [[texture(0)]],
+                     texture2d<float, access::write> dst [[texture(1)]],
+                     constant DxmAaParams &P [[buffer(1)]],
+                     uint2 gid [[thread_position_in_grid]]) {
+  const int W = (int)dst.get_width(), H = (int)dst.get_height();
+  if ((int)gid.x >= W || (int)gid.y >= H) return;
+  constexpr sampler smp(coord::normalized, address::clamp_to_edge, filter::linear);
+  const bool hdr = P.pad[0] != 0u;
+  const float2 px = 1.0f / float2(W, H);
+  const float2 uv = (float2(gid) + 0.5f) * px;
+  const float3 cM = aa_rd(src, gid, 0, 0, W, H);
+  const float lM = aa_luma(cM, hdr), lN = aa_luma(aa_rd(src, gid, 0, -1, W, H), hdr), lS = aa_luma(aa_rd(src, gid, 0, 1, W, H), hdr);
+  const float lW = aa_luma(aa_rd(src, gid, -1, 0, W, H), hdr), lE = aa_luma(aa_rd(src, gid, 1, 0, W, H), hdr);
+  const float rmax = max(lM, max(max(lN, lS), max(lW, lE)));
+  const float rmin = min(lM, min(min(lN, lS), min(lW, lE)));
+  const float range = rmax - rmin;
+  if (range < max(0.0312f, rmax * 0.125f)) { dst.write(float4(cM, 1.0f), gid); return; }
+  const float lNW = aa_luma(aa_rd(src, gid, -1, -1, W, H), hdr), lNE = aa_luma(aa_rd(src, gid, 1, -1, W, H), hdr);
+  const float lSW = aa_luma(aa_rd(src, gid, -1, 1, W, H), hdr), lSE = aa_luma(aa_rd(src, gid, 1, 1, W, H), hdr);
+  const float lNS = lN + lS, lWE = lW + lE;
+  const float edgeH1 = -2.0f * lM + lNS, edgeV1 = -2.0f * lM + lWE;
+  const float lNESE = lNE + lSE, lNWNE = lNW + lNE, lNWSW = lNW + lSW, lSWSE = lSW + lSE;
+  const float edgeH2 = -2.0f * lE + lNESE, edgeV2 = -2.0f * lN + lNWNE;
+  const float edgeH3 = -2.0f * lW + lNWSW, edgeV3 = -2.0f * lS + lSWSE;
+  const float edgeH = fabs(edgeH3) + fabs(edgeH1) * 2.0f + fabs(edgeH2);
+  const float edgeV = fabs(edgeV3) + fabs(edgeV1) * 2.0f + fabs(edgeV2);
+  const bool horz = edgeH >= edgeV;
+  float lengthSign = horz ? px.y : px.x;
+  float lA = horz ? lN : lW, lB = horz ? lS : lE;
+  const float subpixA = (lNS + lWE) * 2.0f + (lNWSW + lNESE);
+  const float subpixB = subpixA * (1.0f / 12.0f) - lM;
+  const float gradA = lA - lM, gradB = lB - lM;
+  float lAA = lA + lM, lBB = lB + lM;
+  const bool pairA = fabs(gradA) >= fabs(gradB);
+  const float gradient = max(fabs(gradA), fabs(gradB));
+  if (pairA) lengthSign = -lengthSign;
+  const float subpixC = saturate(fabs(subpixB) / range);
+  float2 posB = uv;
+  const float2 offNP = horz ? float2(px.x, 0.0f) : float2(0.0f, px.y);
+  if (horz) posB.y += lengthSign * 0.5f; else posB.x += lengthSign * 0.5f;
+  float2 posN = posB - offNP, posP = posB + offNP;
+  const float subpixF = (-2.0f * subpixC + 3.0f) * subpixC * subpixC;
+  float endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+  float endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+  if (!pairA) lAA = lBB;
+  const float gradScaled = gradient * 0.25f;
+  const float lMM = lM - lAA * 0.5f;
+  const bool lMMneg = lMM < 0.0f;
+  endN -= lAA * 0.5f; endP -= lAA * 0.5f;
+  bool doneN = fabs(endN) >= gradScaled, doneP = fabs(endP) >= gradScaled;
+  if (!doneN) posN -= offNP;
+  if (!doneP) posP += offNP;
+  const float steps[10] = {1.0f, 1.0f, 1.0f, 1.0f, 1.5f, 2.0f, 2.0f, 2.0f, 4.0f, 8.0f};
+  for (int i = 0; i < 10 && (!doneN || !doneP); i++) {
+    if (!doneN) endN = aa_luma(src.sample(smp, posN, level(0)).rgb, hdr);
+    if (!doneP) endP = aa_luma(src.sample(smp, posP, level(0)).rgb, hdr);
+    if (!doneN) endN -= lAA * 0.5f;
+    if (!doneP) endP -= lAA * 0.5f;
+    doneN = fabs(endN) >= gradScaled;
+    doneP = fabs(endP) >= gradScaled;
+    if (!doneN) posN -= offNP * steps[i];
+    if (!doneP) posP += offNP * steps[i];
+  }
+  float dstN = horz ? uv.x - posN.x : uv.y - posN.y;
+  float dstP = horz ? posP.x - uv.x : posP.y - uv.y;
+  const bool dirN = dstN < dstP;
+  const float endSel = dirN ? endN : endP;
+  const float spanLen = dstP + dstN;
+  const float dstMin = dirN ? dstN : dstP;
+  const bool goodSpan = (endSel < 0.0f) != lMMneg;
+  const float pixelOffset = dstMin * (-1.0f / spanLen) + 0.5f;
+  const float offGood = goodSpan ? pixelOffset : 0.0f;
+  const float offSub = max(offGood, subpixF * subpixF * P.strength);
+  float2 posM = uv;
+  if (horz) posM.y += offSub * lengthSign; else posM.x += offSub * lengthSign;
+  dst.write(float4(sanitize_hdr3(src.sample(smp, posM, level(0)).rgb), 1.0f), gid);
+}
+)";
+
+struct FxaaState {
+  id<MTLComputePipelineState> pso = nil;
+  id<MTL4ArgumentTable> args = nil;
+  id<MTLBuffer> buf = nil;
+  uint32_t slot = 0;
+  bool tried = false;
+};
+
+FxaaState *fxaa_for(Device *d) {
   static std::mutex &lock = *new std::mutex;
-  static id<MTLBuffer> buf;
-  static uint32_t slot = 0;
-  uint64_t va;
-  {
-    std::lock_guard<std::mutex> g(lock);
-    if (!buf) {
-      buf = [d->mtl newBufferWithLength:64 * sizeof(DxmCnnParams) options:MTLResourceStorageModeShared];
-      if (!buf) return false;
-      d->add(buf);
+  static auto &states = *new std::unordered_map<void *, FxaaState *>;
+  std::lock_guard<std::mutex> g(lock);
+  auto &st = states[(__bridge void *)d->mtl];
+  if (!st) st = new FxaaState();
+  if (!st->tried) {
+    st->tried = true;
+    NSError *err = nil;
+    MTL4LibraryDescriptor *ld = [MTL4LibraryDescriptor new];
+    ld.source = kDxmFxaaSource;
+    id<MTLLibrary> lib = [d->compiler newLibraryWithDescriptor:ld error:&err];
+    if (lib) {
+      MTL4LibraryFunctionDescriptor *fd = [MTL4LibraryFunctionDescriptor new];
+      fd.library = lib;
+      fd.name = @"dxm_fxaa";
+      MTL4ComputePipelineDescriptor *cpd = [MTL4ComputePipelineDescriptor new];
+      cpd.computeFunctionDescriptor = fd;
+      st->pso = [d->compiler newComputePipelineStateWithDescriptor:cpd compilerTaskOptions:nil error:&err];
+    }
+    MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
+    atd.maxTextureBindCount = 2;
+    atd.maxBufferBindCount = 2;
+    st->args = [d->mtl newArgumentTableWithDescriptor:atd error:&err];
+    st->buf = [d->mtl newBufferWithLength:64 * sizeof(DxmAaParams) options:MTLResourceStorageModeShared];
+    if (st->buf) {
+      d->add(st->buf);
       d->commit_residency();
     }
-    DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
-    pp->strength = nn;
-    pp->crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
-    pp->pad[0] = color_enc;
-    pp->pad[1] = 0;
-    va = buf.gpuAddress + slot * sizeof(DxmCnnParams);
-    slot = (slot + 1) % 64;
   }
-  id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
-  [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-  const bool spatial_enc = color_enc != 0u;
-  id<MTLComputePipelineState> pso = use_ms2l ? (spatial_enc && cnn->pso_ms2l_spatial ? cnn->pso_ms2l_spatial : cnn->pso_ms2l)
-                                  : v5       ? (spatial_enc && cnn->pso_v5_spatial ? cnn->pso_v5_spatial : cnn->pso_v5)
-                                             : (spatial_enc && cnn->pso_v4_spatial ? cnn->pso_v4_spatial : cnn->pso_v4);
-  [ce setComputePipelineState:pso];
-  [args setTexture:in.gpuResourceID atIndex:0];
-  [args setTexture:out.gpuResourceID atIndex:1];
-  if (use_ms2l) [args setAddress:cnn->weights_ms2l.gpuAddress atIndex:0];
-  else if (v5) [args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
-  [args setAddress:va atIndex:1];
-  [ce setArgumentTable:args];
-  [ce dispatchThreadgroups:MTLSizeMake((out.width + 15) / 16, (out.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-  [ce endEncoding];
-  return true;
+  return (st->pso && st->args && st->buf) ? st : nullptr;
+}
+
 }
 
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out) {
+  (void)q;
   const double amount = live_value("D3D12MTL_AA", 0.0);
-  if (amount <= 0.0) return false;
-  id<MTL4ArgumentTable> args = nil;
-  DxmCnnState *cnn = dxm_cnn_for(d, q, in.pixelFormat, 0, 0, nullptr, &args);
-  if (!cnn || !args || !cnn->pso_aa) return false;
+  if (amount <= 0.0 || !d || !cb || !in || !out) return false;
+  FxaaState *st = fxaa_for(d);
+  if (!st) return false;
   static std::mutex &lock = *new std::mutex;
-  static id<MTLBuffer> buf;
-  static uint32_t slot = 0;
-  uint64_t va;
+  uint64_t va = 0;
   {
     std::lock_guard<std::mutex> g(lock);
-    if (!buf) {
-      buf = [d->mtl newBufferWithLength:64 * sizeof(DxmCnnParams) options:MTLResourceStorageModeShared];
-      if (!buf) return false;
-      d->add(buf);
-      d->commit_residency();
-    }
-    DxmCnnParams *pp = (DxmCnnParams *)buf.contents + slot;
+    DxmAaParams *pp = (DxmAaParams *)st->buf.contents + st->slot;
     pp->strength = (float)std::min(amount, 1.0);
-    pp->crisp = 0;
+    pp->crisp = 0.0f;
     pp->pad[0] = in.pixelFormat == MTLPixelFormatRGBA16Float ? 1u : 0u;
-    pp->pad[1] = 0;
-    va = buf.gpuAddress + slot * sizeof(DxmCnnParams);
-    slot = (slot + 1) % 64;
+    pp->pad[1] = 0u;
+    va = st->buf.gpuAddress + st->slot * sizeof(DxmAaParams);
+    st->slot = (st->slot + 1u) % 64u;
   }
   id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
   [ce barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-  [ce setComputePipelineState:cnn->pso_aa];
-  [args setTexture:in.gpuResourceID atIndex:0];
-  [args setTexture:out.gpuResourceID atIndex:1];
-  [args setAddress:va atIndex:1];
-  [ce setArgumentTable:args];
+  [ce setComputePipelineState:st->pso];
+  [st->args setTexture:in.gpuResourceID atIndex:0];
+  [st->args setTexture:out.gpuResourceID atIndex:1];
+  [st->args setAddress:va atIndex:1];
+  [ce setArgumentTable:st->args];
   [ce dispatchThreadgroups:MTLSizeMake((in.width + 15) / 16, (in.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
   [ce endEncoding];
   return true;
@@ -107,7 +191,6 @@ bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture>
 
 static bool use_m3_mfx_bridge(Device *d) {
   if (const char *e = getenv("D3D12MTL_MFX_M3_BRIDGE")) return e[0] != '0';
-
   return d && d->apple_family == 9;
 }
 
@@ -117,6 +200,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     void (^signal_fence)(id<MTLFence> fence),
     void (^mark_ts)(const char *label),
     void (^run_m3_bridge)(void (^encode_m3)(id<MTLCommandBuffer>))) {
+  (void)alloc_upload;
   MetalfxReplayResult res = {};
   id<MTL4CommandBuffer> cb = io_cb ? *io_cb : nil;
   if (!cb) return res;
@@ -190,97 +274,21 @@ MetalfxReplayResult metalfx_encode_upscale(
          reactive ? reactive.pixelFormat : MTLPixelFormatInvalid, output.pixelFormat,
          max_in_w, max_in_h, out_w, out_h, auto_exposure,
          disp_mv, (c->flags & D3DMTL_MFX_JITTERED_MV) != 0};
-  const int sr_next = (int)live_value("D3D12MTL_MFX_NEXT", 3.0);
   const NSUInteger in_w = std::min<NSUInteger>(c->render_w ? c->render_w : max_in_w, max_in_w);
   const NSUInteger in_h = std::min<NSUInteger>(c->render_h ? c->render_h : max_in_h, max_in_h);
-  const float scale_ratio = (float)out_w / (float)std::max<NSUInteger>(1, in_w);
-
-  const bool is_native_dlaa = (in_w == out_w && in_h == out_h);
-  const bool want_m3_bridge = run_m3_bridge != nil && use_m3_mfx_bridge(d);
-  const bool want_fsr4_lite = !want_m3_bridge && fsr4_lite_requested();
-  const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0 &&
-                     (!want_fsr4_lite || live_value("D3D12MTL_FSR4_WITH_SR", 0.0) > 0.0) &&
-                     (!is_native_dlaa || live_value("D3D12MTL_MFX_DLAA_SR", 0.0) > 0.0);
-  float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
-  float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
-  if (scale_ratio < 1.45f) {
-    const float gain = 0.35f + 0.65f * std::clamp((scale_ratio - 1.0f) / 0.45f, 0.0f, 1.0f);
-    sr_crisp *= gain;
-    sr_nn *= gain;
-  }
-  DxmCnnState::Scratch *cnn_sc = nullptr;
-  id<MTL4ArgumentTable> cnn_args = nil;
-  DxmCnnState *cnn = sr_on
-                         ? dxm_cnn_for(d, q, output.pixelFormat, out_w, out_h, &cnn_sc, &cnn_args)
-                         : nullptr;
 
   static std::mutex &lock = *new std::mutex;
   static auto &m3_scalers = *new std::vector<std::pair<Key, id<MTLFXTemporalScaler>>>;
-
   static id<MTLFence> fences[4];
   static uint32_t fence_slot = 0;
   static id<MTLFence> pre_fences[4];
   static uint32_t pre_fence_slot = 0;
 
-  bool used_m3_bridge = false;
-  id<MTLFence> cur_fence = nil;
-  bool cur_fence_signaled = false;
-  id<MTLTexture> mfx_color = color;
-  NSUInteger mfx_color_ox = color_off_x;
-  NSUInteger mfx_color_oy = color_off_y;
-
-  const bool want_pre_dedith =
-      sr_on && !is_native_dlaa && scale_ratio > 1.15f &&
-      live_value("D3D12MTL_SR_DEDITH", 1.0) > 0.0 &&
-      cnn && cnn_sc && cnn_args && cnn->pso_v2_dedith &&
-      dxm_v2_ensure_lr_clean(d, cnn_sc, key.cf, color.width, color.height);
-  if (want_pre_dedith) {
-    id<MTLFence> pre_fence = nil;
-    {
-      std::lock_guard<std::mutex> g(lock);
-      for (int fi = 0; fi < 4; fi++) {
-        if (!pre_fences[fi]) pre_fences[fi] = [d->mtl newFence];
-        if (!fences[fi]) fences[fi] = [d->mtl newFence];
-      }
-      pre_fence = pre_fences[pre_fence_slot++ & 3u];
-      if (!want_m3_bridge) cur_fence = fences[fence_slot++ & 3u];
-    }
-    signal_fence(pre_fence);
-    id<MTL4ComputeCommandEncoder> pre = [cb computeCommandEncoder];
-    [pre barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-    [pre waitForFence:pre_fence beforeEncoderStages:MTLStageDispatch];
-    DxmSrV2DedithParams *dp = nullptr;
-    uint64_t dp_va = alloc_upload(sizeof(DxmSrV2DedithParams), 16, (void **)&dp);
-    dp->in_w = (uint32_t)in_w;
-    dp->in_h = (uint32_t)in_h;
-    dp->off_x = (uint32_t)color_off_x;
-    dp->off_y = (uint32_t)color_off_y;
-    [pre setComputePipelineState:cnn->pso_v2_dedith];
-    [cnn_args setTexture:color.gpuResourceID atIndex:0];
-    [cnn_args setTexture:cnn_sc->v2_lr_clean.gpuResourceID atIndex:1];
-    [cnn_args setAddress:dp_va atIndex:1];
-    [pre setArgumentTable:cnn_args];
-    [pre dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
-          threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    if (!want_m3_bridge) {
-      [pre updateFence:cur_fence afterEncoderStages:MTLStageDispatch];
-      cur_fence_signaled = true;
-    } else {
-      [pre barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
-    }
-    [pre endEncoding];
-    res.extra_encoders++;
-    mfx_color = cnn_sc->v2_lr_clean;
-    mfx_color_ox = 0;
-    mfx_color_oy = 0;
-  }
-
-  auto configure_scaler_common = [&](id<MTLFXTemporalScalerBase> s, id<MTLTexture> target_out,
-                                     NSUInteger target_out_x, NSUInteger target_out_y) {
-    s.colorTexture = mfx_color;
+  auto configure_scaler_common = [&](id<MTLFXTemporalScalerBase> s) {
+    s.colorTexture = color;
     s.depthTexture = depth;
     s.motionTexture = motion;
-    s.outputTexture = target_out;
+    s.outputTexture = output;
     s.exposureTexture = auto_exposure ? nil : exposure;
     if (key.rf != MTLPixelFormatInvalid) s.reactiveMaskTexture = reactive;
     s.inputContentWidth = in_w;
@@ -293,8 +301,8 @@ MetalfxReplayResult metalfx_encode_upscale(
     s.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
     s.depthReversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
     if (@available(macOS 27.0, *)) {
-      s.colorContentOffsetX = mfx_color_ox;
-      s.colorContentOffsetY = mfx_color_oy;
+      s.colorContentOffsetX = color_off_x;
+      s.colorContentOffsetY = color_off_y;
       s.depthContentOffsetX = depth_off_x;
       s.depthContentOffsetY = depth_off_y;
       s.motionContentOffsetX = mv_off_x;
@@ -303,8 +311,8 @@ MetalfxReplayResult metalfx_encode_upscale(
         s.reactiveMaskContentOffsetX = reactive_off_x;
         s.reactiveMaskContentOffsetY = reactive_off_y;
       }
-      s.outputOffsetX = target_out_x;
-      s.outputOffsetY = target_out_y;
+      s.outputOffsetX = out_off_x;
+      s.outputOffsetY = out_off_y;
     }
   };
 
@@ -333,11 +341,6 @@ MetalfxReplayResult metalfx_encode_upscale(
     return td;
   };
 
-  id<MTLTexture> cur_mfx = (cnn && cnn_sc) ? cnn_sc->mfx_out[cnn_sc->mfx_slot % 3u] : nil;
-  id<MTLTexture> mfx_dst = cur_mfx ? cur_mfx : output;
-  const NSUInteger mfx_dst_ox = cur_mfx ? 0 : out_off_x;
-  const NSUInteger mfx_dst_oy = cur_mfx ? 0 : out_off_y;
-
   const uint64_t fsr_owner = [&]() -> uint64_t {
     uint64_t h = 14695981039346656037ull;
     auto mix = [&](uint64_t v) {
@@ -355,14 +358,13 @@ MetalfxReplayResult metalfx_encode_upscale(
   }();
 
   bool used_fsr4_lite = false;
-  bool used_dxmfsr = false;
-  if (want_fsr4_lite) {
+  if (fsr4_lite_requested()) {
     Fsr4LiteFrame f4;
     f4.owner = fsr_owner;
-    f4.color = mfx_color;
+    f4.color = color;
     f4.depth = depth;
     f4.motion = motion;
-    f4.output = mfx_dst;
+    f4.output = output;
     f4.exposure = auto_exposure ? nil : exposure;
     f4.in_w = (uint32_t)in_w;
     f4.in_h = (uint32_t)in_h;
@@ -370,14 +372,14 @@ MetalfxReplayResult metalfx_encode_upscale(
     f4.out_h = (uint32_t)out_h;
     f4.max_in_w = (uint32_t)max_in_w;
     f4.max_in_h = (uint32_t)max_in_h;
-    f4.col_ox = (uint32_t)mfx_color_ox;
-    f4.col_oy = (uint32_t)mfx_color_oy;
+    f4.col_ox = (uint32_t)color_off_x;
+    f4.col_oy = (uint32_t)color_off_y;
     f4.dep_ox = (uint32_t)depth_off_x;
     f4.dep_oy = (uint32_t)depth_off_y;
     f4.mv_ox = (uint32_t)mv_off_x;
     f4.mv_oy = (uint32_t)mv_off_y;
-    f4.out_ox = (uint32_t)mfx_dst_ox;
-    f4.out_oy = (uint32_t)mfx_dst_oy;
+    f4.out_ox = (uint32_t)out_off_x;
+    f4.out_oy = (uint32_t)out_off_y;
     f4.jitter_x = c->jitter_x;
     f4.jitter_y = c->jitter_y;
     f4.mv_scale_x = c->mv_scale_x;
@@ -389,7 +391,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     f4.output_res_mv = key.dmv;
     f4.auto_exposure = key.ae;
     id<MTLFence> pre_f = nil;
-    if (!cur_fence_signaled) {
+    {
       std::lock_guard<std::mutex> g(lock);
       for (int fi = 0; fi < 4; fi++)
         if (!pre_fences[fi]) pre_fences[fi] = [d->mtl newFence];
@@ -401,58 +403,8 @@ MetalfxReplayResult metalfx_encode_upscale(
   }
   if (!used_fsr4_lite) fsr4_lite_invalidate_owner(d, fsr_owner);
 
-  if (!want_m3_bridge && !used_fsr4_lite && live_value("D3D12MTL_DXMFSR", 1.0) > 0.0) {
-    DxmFsrFrame ff;
-    ff.owner = fsr_owner;
-    ff.color = mfx_color;
-    ff.depth = depth;
-    ff.motion = motion;
-    ff.dst = mfx_dst;
-    ff.exposure = auto_exposure ? nil : exposure;
-    ff.in_w = in_w;
-    ff.in_h = in_h;
-    ff.out_w = out_w;
-    ff.out_h = out_h;
-    ff.max_in_w = max_in_w;
-    ff.max_in_h = max_in_h;
-    ff.col_ox = mfx_color_ox;
-    ff.col_oy = mfx_color_oy;
-    ff.dep_ox = depth_off_x;
-    ff.dep_oy = depth_off_y;
-    ff.mv_ox = mv_off_x;
-    ff.mv_oy = mv_off_y;
-    ff.mv_w = disp_mv ? out_w : in_w;
-    ff.mv_h = disp_mv ? out_h : in_h;
-    ff.out_ox = mfx_dst_ox;
-    ff.out_oy = mfx_dst_oy;
-    ff.jitter_x = c->jitter_x;
-    ff.jitter_y = c->jitter_y;
-    ff.mv_scale_x = c->mv_scale_x;
-    ff.mv_scale_y = c->mv_scale_y;
-    ff.pre_exposure = c->pre_exposure;
-    ff.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
-    ff.depth_reversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
-    ff.jittered_mv = key.jmv;
-    ff.output_res_mv = key.dmv;
-    ff.auto_exposure = key.ae;
-    ff.sr_follows = (cnn && cnn_sc && cur_mfx != nil);
-    id<MTLFence> (^prepare_fsr_cb)(void) = ^id<MTLFence>(void) {
-      if (cur_fence_signaled) return nil;
-      id<MTLFence> pre_fence = nil;
-      {
-        std::lock_guard<std::mutex> g(lock);
-        for (int fi = 0; fi < 4; fi++)
-          if (!pre_fences[fi]) pre_fences[fi] = [d->mtl newFence];
-        pre_fence = pre_fences[pre_fence_slot++ & 3u];
-      }
-      signal_fence(pre_fence);
-      return pre_fence;
-    };
-    used_dxmfsr = dxmfsr_encode(d, cb, cnn_args, alloc_upload, prepare_fsr_cb, ff);
-    if (used_dxmfsr) res.extra_encoders++;
-  }
-  if (!used_dxmfsr) dxmfsr_invalidate_owner(d, fsr_owner);
-
+  bool used_m3_bridge = false;
+  const bool want_m3_bridge = !used_fsr4_lite && run_m3_bridge != nil && use_m3_mfx_bridge(d);
   if (want_m3_bridge) {
     id<MTLFXTemporalScaler> m3_sc = nil;
     {
@@ -478,7 +430,7 @@ MetalfxReplayResult metalfx_encode_upscale(
       }
     }
     if (m3_sc) {
-      configure_scaler_common(m3_sc, mfx_dst, mfx_dst_ox, mfx_dst_oy);
+      configure_scaler_common(m3_sc);
       m3_sc.fence = nil;
       run_m3_bridge(^(id<MTLCommandBuffer> cb3) {
         [m3_sc encodeToCommandBuffer:cb3];
@@ -488,7 +440,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     }
   }
 
-  if (!used_m3_bridge && !used_dxmfsr && !used_fsr4_lite) {
+  if (!used_fsr4_lite && !used_m3_bridge) {
     MfxAsyncKey akey{(uint64_t)key.cf, (uint64_t)key.df, (uint64_t)key.mf, (uint64_t)key.rf, (uint64_t)key.of,
                      (uint64_t)key.iw, (uint64_t)key.ih, (uint64_t)key.ow, (uint64_t)key.oh,
                      key.ae, key.dmv, key.jmv};
@@ -497,31 +449,30 @@ MetalfxReplayResult metalfx_encode_upscale(
       if (!allow_reactive) td.reactiveMaskTextureEnabled = NO;
       return td;
     });
+    id<MTLFence> cur_fence = nil;
     {
       std::lock_guard<std::mutex> g(lock);
-      if (!cur_fence_signaled) {
-        for (int fi = 0; fi < 4; fi++)
-          if (!fences[fi]) fences[fi] = [d->mtl newFence];
-        cur_fence = fences[fence_slot++ & 3u];
-      }
+      for (int fi = 0; fi < 4; fi++)
+        if (!fences[fi]) fences[fi] = [d->mtl newFence];
+      cur_fence = fences[fence_slot++ & 3u];
     }
     if (acq.temporal) {
       if (acq.reactive_dropped) {
         reactive = nil;
         key.rf = MTLPixelFormatInvalid;
       }
-      configure_scaler_common(acq.temporal, mfx_dst, mfx_dst_ox, mfx_dst_oy);
+      configure_scaler_common(acq.temporal);
       if (acq.first_temporal_frame) acq.temporal.reset = YES;
       acq.temporal.fence = cur_fence;
-      if (!cur_fence_signaled) signal_fence(cur_fence);
+      signal_fence(cur_fence);
       [acq.temporal encodeToCommandBuffer:cb];
     } else if (acq.spatial_fallback) {
-      acq.spatial_fallback.colorTexture = mfx_color;
-      acq.spatial_fallback.outputTexture = mfx_dst;
+      acq.spatial_fallback.colorTexture = color;
+      acq.spatial_fallback.outputTexture = output;
       acq.spatial_fallback.inputContentWidth = in_w;
       acq.spatial_fallback.inputContentHeight = in_h;
       acq.spatial_fallback.fence = cur_fence;
-      if (!cur_fence_signaled) signal_fence(cur_fence);
+      signal_fence(cur_fence);
       [acq.spatial_fallback encodeToCommandBuffer:cb];
     } else {
       return res;
@@ -529,152 +480,11 @@ MetalfxReplayResult metalfx_encode_upscale(
   }
   if (fg_capture_enabled())
     fg_capture_record_upscale(d, q, cb, c, depth, motion, in_w, in_h, out_w, out_h);
-  if (mark_ts) mark_ts(used_fsr4_lite ? "FSR 4.1.2 Lite upscale" : (used_dxmfsr ? "DXM-FSR upscale" : (used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale")));
+  if (mark_ts) mark_ts(used_fsr4_lite ? "FSR 4.1.2 Lite upscale" : (used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale"));
   res.encoded = true;
-  if (!used_dxmfsr && !used_fsr4_lite) res.extra_encoders += 1;
-  if (cnn && cnn_sc && cur_mfx) {
-    const bool use_v2 = sr_nn > 0.0f && sr_next >= 2 && cnn->pso_v2_ctx && cnn->pso_v2_tnr &&
-                        cnn->weights_v2_ctx && cnn->weights_v2_tnr && cnn_sc->v2_ctx &&
-                        cnn_sc->v2_hist[0] && cnn_sc->v2_hist[1];
-    const bool use_ms2l = !use_v2 && sr_nn > 0.0f && sr_next == 1 && cnn->pso_ms2l && cnn->weights_ms2l;
-    const bool use_v5 = !use_v2 && !use_ms2l && sr_nn > 0.0f && cnn->pso_v5 && cnn->weights_v5;
-
-    id<MTL4ComputeCommandEncoder> after = [cb computeCommandEncoder];
-    [after barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageDispatch | MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-    if (!used_m3_bridge && cur_fence)
-      [after waitForFence:cur_fence beforeEncoderStages:MTLStageDispatch];
-
-    if (use_v2) {
-      const bool reset = (c->flags & D3DMTL_MFX_RESET) != 0;
-      if (reset) {
-        cnn_sc->v2_has_hist = false;
-        cnn_sc->v2_has_ctx = false;
-      }
-      const bool v2_dr = live_value("D3D12MTL_SR_V2_DR", 0.0) > 0.0;
-      const bool run_ctx = !v2_dr || (sr_next == 2) || !cnn_sc->v2_has_ctx || ((cnn_sc->v2_frame_idx & 1u) == 0u);
-      const float cur_pre_exp = (c->pre_exposure > 1e-4f && std::isfinite(c->pre_exposure)) ? c->pre_exposure : 1.0f;
-      if (reset || !cnn_sc->v2_has_hist) {
-        cnn_sc->v2_last_pre_exposure = cur_pre_exp;
-      }
-      const float hist_exp_ratio = std::clamp(cur_pre_exp / std::max(cnn_sc->v2_last_pre_exposure, 1e-4f), 0.125f, 8.0f);
-      const uint32_t cur_h = cnn_sc->v2_hist_idx & 1u;
-      const uint32_t prv_h = cur_h ^ 1u;
-      id<MTLTexture> hist_dst = cnn_sc->v2_hist[cur_h];
-      id<MTLTexture> hist_prv = cnn_sc->v2_has_hist ? cnn_sc->v2_hist[prv_h] : cur_mfx;
-
-      const NSUInteger mv_w = disp_mv ? out_w : std::max<NSUInteger>(1, in_w);
-      const NSUInteger mv_h = disp_mv ? out_h : std::max<NSUInteger>(1, in_h);
-
-      DxmSrV2Params *vp = nullptr;
-      uint64_t vp_va = alloc_upload(sizeof(DxmSrV2Params), 16, (void **)&vp);
-      const float temp_gain = scale_ratio < 1.45f
-                                  ? (0.45f + 0.55f * std::clamp((scale_ratio - 1.0f) / 0.45f, 0.0f, 1.0f))
-                                  : 1.0f;
-      vp->strength = sr_nn;
-      vp->temporal_weight = (float)live_value("D3D12MTL_MFX_TEMPORAL", 0.65) * temp_gain;
-      vp->denoise_weight = 1.0f;
-      vp->chroma_weight = 0.85f;
-      vp->mv_scale_x = c->mv_scale_x / (float)mv_w;
-      vp->mv_scale_y = c->mv_scale_y / (float)mv_h;
-      vp->scale_norm = std::clamp((scale_ratio - 1.0f) * 0.5f, 0.0f, 1.0f);
-      vp->mv_dim = (motion && (mv_w < motion.width || mv_h < motion.height))
-                       ? (uint32_t)((mv_w & 0xFFFFu) | ((mv_h & 0xFFFFu) << 16u))
-                       : 0u;
-      vp->color_enc = 0u;
-      const bool has_reactive = reactive != nil && (reactive.usage & MTLTextureUsageShaderRead) != 0;
-      vp->flags = (cnn_sc->v2_has_hist ? kDxmSrV2FlagHistoryValid : 0u) |
-                  (motion ? kDxmSrV2FlagHasMotion : 0u) |
-                  ((v2_dr && sr_next >= 3) ? kDxmSrV2FlagDeepReuse : 0u) |
-                  kDxmSrV2FlagSpecGuard |
-                  (has_reactive ? kDxmSrV2FlagHasReactive : 0u) |
-                  (!run_ctx ? kDxmSrV2FlagCtxReused : 0u);
-      vp->hist_exp_ratio = hist_exp_ratio;
-      vp->pad1 = 0u;
-
-      if (run_ctx) {
-        [after setComputePipelineState:cnn->pso_v2_ctx];
-        [cnn_args setTexture:cur_mfx.gpuResourceID atIndex:0];
-        [cnn_args setTexture:cnn_sc->v2_ctx.gpuResourceID atIndex:1];
-        [cnn_args setAddress:cnn->weights_v2_ctx.gpuAddress atIndex:0];
-        [cnn_args setAddress:vp_va atIndex:1];
-        [after setArgumentTable:cnn_args];
-        [after dispatchThreadgroups:MTLSizeMake((cnn_sc->v2_ctx.width + 15) / 16, (cnn_sc->v2_ctx.height + 15) / 16, 1)
-              threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-        [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageDispatch visibilityOptions:MTL4VisibilityOptionDevice];
-        cnn_sc->v2_has_ctx = true;
-      }
-
-      const bool direct_write = (out_off_x == 0 && out_off_y == 0) && (output.usage & MTLTextureUsageShaderWrite) != 0;
-      id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
-
-      [after setComputePipelineState:cnn->pso_v2_tnr];
-      [cnn_args setTexture:cur_mfx.gpuResourceID atIndex:0];
-      [cnn_args setTexture:hist_prv.gpuResourceID atIndex:1];
-      [cnn_args setTexture:(motion ? motion : cur_mfx).gpuResourceID atIndex:2];
-      [cnn_args setTexture:cnn_sc->v2_ctx.gpuResourceID atIndex:3];
-      [cnn_args setTexture:dst_tex.gpuResourceID atIndex:4];
-      [cnn_args setTexture:hist_dst.gpuResourceID atIndex:5];
-      [cnn_args setTexture:(has_reactive ? reactive : cur_mfx).gpuResourceID atIndex:6];
-      [cnn_args setAddress:cnn->weights_v2_tnr.gpuAddress atIndex:0];
-      [cnn_args setAddress:vp_va atIndex:1];
-      [after setArgumentTable:cnn_args];
-      [after dispatchThreadgroups:MTLSizeMake((out_w + 15) / 16, (out_h + 15) / 16, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      if (!direct_write) {
-        [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-        [after copyFromTexture:cnn_sc->cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(out_w, out_h, 1)
-                     toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(out_off_x, out_off_y, 0)];
-      }
-      [after barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
-      [after endEncoding];
-
-      cnn_sc->v2_hist_idx ^= 1u;
-      cnn_sc->v2_has_hist = true;
-      cnn_sc->v2_last_pre_exposure = cur_pre_exp;
-      cnn_sc->v2_frame_idx++;
-      cnn_sc->mfx_slot++;
-      if (mark_ts) mark_ts(run_ctx ? "DXM-SR-v2-TNR" : "DXM-SR-v2-DeepReuse");
-    } else {
-
-      cnn_sc->v2_has_hist = false;
-      cnn_sc->v2_has_ctx = false;
-
-      DxmCnnParams *pp = nullptr;
-      uint64_t p_va = alloc_upload(sizeof(DxmCnnParams), 16, (void **)&pp);
-      pp->strength = sr_nn;
-      pp->crisp = sr_crisp;
-      pp->pad[0] = 0u;
-      pp->pad[1] = scale_ratio >= 1.95f ? 1u : 0u;
-
-      const bool direct_write = (out_off_x == 0 && out_off_y == 0) && (output.usage & MTLTextureUsageShaderWrite) != 0;
-      id<MTLTexture> dst_tex = direct_write ? output : cnn_sc->cnn_out;
-
-      id<MTLComputePipelineState> pso = use_ms2l ? cnn->pso_ms2l : (use_v5 ? cnn->pso_v5 : cnn->pso_v4);
-      [after setComputePipelineState:pso];
-      [cnn_args setTexture:cur_mfx.gpuResourceID atIndex:0];
-      [cnn_args setTexture:dst_tex.gpuResourceID atIndex:1];
-      if (use_ms2l) [cnn_args setAddress:cnn->weights_ms2l.gpuAddress atIndex:0];
-      else if (use_v5) [cnn_args setAddress:cnn->weights_v5.gpuAddress atIndex:0];
-      [cnn_args setAddress:p_va atIndex:1];
-      [after setArgumentTable:cnn_args];
-      [after dispatchThreadgroups:MTLSizeMake((out_w + 15) / 16, (out_h + 15) / 16, 1)
-            threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-      if (!direct_write) {
-        [after barrierAfterEncoderStages:MTLStageDispatch beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
-        [after copyFromTexture:cnn_sc->cnn_out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                    sourceSize:MTLSizeMake(out_w, out_h, 1)
-                     toTexture:output destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(out_off_x, out_off_y, 0)];
-      }
-      [after barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:MTL4VisibilityOptionDevice];
-      [after endEncoding];
-      cnn_sc->mfx_slot++;
-      if (mark_ts) mark_ts(use_ms2l ? "DXM-SR-MS2L-C8" : (use_v5 ? "DXM-SR-v5" : "DXM-SR-v4"));
-    }
-    res.extra_encoders++;
-  }
+  if (!used_fsr4_lite) res.extra_encoders += 1;
   hud_note_upscale((uint32_t)in_w, (uint32_t)in_h, (uint32_t)out_w, (uint32_t)out_h,
-                   cnn != nullptr && cnn_sc != nullptr);
+                   false, used_fsr4_lite ? fsr4_lite_hud_tier() : 0u);
   return res;
 }
 
