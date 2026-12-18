@@ -825,7 +825,8 @@ static void stall_dump(SwapChain *S, double idle) {
          S->latency_marks.empty() ? 0ull : (unsigned long long)S->latency_marks.front());
   if (Device *d = S->device) {
     if (d->zero_event)
-      BERR("STALL: zero_event %llu of zero_serial %llu", (unsigned long long)d->zero_event.signaledValue, (unsigned long long)d->zero_serial);
+      BERR("STALL: zero_event %llu of zero_serial %llu", (unsigned long long)d->zero_event.signaledValue,
+           (unsigned long long)d->zero_serial.load(std::memory_order_relaxed));
     if (d->mfx_m3_event)
       BERR("STALL: mfx_m3_event %llu of %llu", (unsigned long long)d->mfx_m3_event.signaledValue, (unsigned long long)d->mfx_m3_seq);
     if (d->rt_m3_event)

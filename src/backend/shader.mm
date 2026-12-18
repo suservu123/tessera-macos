@@ -1254,6 +1254,7 @@ auto compile_pso_with_state(id<MTL4Compiler> plain_compiler, const std::shared_p
         if (r != nil) {
           uint64_t n = st->captured.fetch_add(1, std::memory_order_relaxed) + 1;
           st->dirty.fetch_add(1, std::memory_order_release);
+          st->last_compile_t.store(CACurrentMediaTime(), std::memory_order_relaxed);
           if (n >= st->max_psos && st->capture_enabled.exchange(false, std::memory_order_acq_rel))
             BLOG("MTL4Archive capture cap reached (%llu PSOs); switching remaining pipelines to plain MTL4Compiler",
                  (unsigned long long)st->max_psos);
@@ -1755,9 +1756,13 @@ static uint8_t compute_int_rt_mask(const d3dmtl_graphics_pso_create *a) {
 }
 
 static MTL4CompilerTaskOptions *pso_task_options(Device *d) {
-  if (!d || !d->pso_archive_state || !d->pso_archive_state->archive) return nil;
+  if (!d || !d->pso_archive_state) return nil;
+  id<MTL4Archive> base = d->pso_archive_state->archive;
+  id<MTL4Archive> delta = d->pso_archive_state->delta_archive;
+  if (!base && !delta) return nil;
   MTL4CompilerTaskOptions *opts = [MTL4CompilerTaskOptions new];
-  opts.lookupArchives = @[d->pso_archive_state->archive];
+  if (base && delta) opts.lookupArchives = @[delta, base];
+  else opts.lookupArchives = @[base ? base : delta];
   return opts;
 }
 
@@ -1794,11 +1799,10 @@ void mem_lib_put(const std::string &key, MemLib &&ml, size_t bytes) {
 
 }
 
-void evict_mem_lib_cache_pressure() {
+void evict_mem_lib_cache_pressure(uint64_t keep_bytes) {
   std::lock_guard<std::mutex> g(mem_lib_lock());
-  constexpr uint64_t kPressureCap = 8ull << 20;
   size_t evicted = 0;
-  while (g_mem_lib_bytes > kPressureCap && mem_lib_order().size() > 1) {
+  while (g_mem_lib_bytes > keep_bytes && mem_lib_order().size() > 1) {
     auto &f = mem_lib_order().front();
     mem_lib_cache().erase(f.first);
     g_mem_lib_bytes -= f.second;

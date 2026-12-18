@@ -209,17 +209,19 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   }();
   const uint64_t rec = (uint64_t)d->mtl.recommendedMaxWorkingSetSize;
   const uint64_t cur = (uint64_t)d->mtl.currentAllocatedSize;
-  const bool under_pressure = d->mem_pressure.load(std::memory_order_acquire) >= 1u;
-  if (under_pressure || (rec && cur + add_bytes > (rec * 70ull / 100ull))) {
+  const uint32_t pressure = d->mem_pressure.load(std::memory_order_acquire);
+  const bool under_pressure = pressure >= 1u;
+  if (under_pressure || (rec && cur + add_bytes > (rec * 75ull / 100ull))) {
     static std::atomic<double> last_trim{0.0};
     const double now = CACurrentMediaTime();
+    const double cooldown = pressure >= 2u ? 1.5 : 3.0;
     double prev = last_trim.load(std::memory_order_relaxed);
-    if (now - prev >= 0.25 && last_trim.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {
+    if (now - prev >= cooldown && last_trim.compare_exchange_weak(prev, now, std::memory_order_relaxed)) {
       if (under_pressure) d->unpin_residency();
-      rt_pool_drain(d);
-      reap_graves(d);
+      if (pressure >= 2u || (rec && cur + add_bytes > (rec * 75ull / 100ull))) rt_pool_drain(d, false);
+      reap_graves(d, false);
       d->trim_zero_buf(true);
-      evict_mem_lib_cache_pressure();
+      evict_mem_lib_cache_pressure(pressure >= 2u ? (12ull << 20) : (24ull << 20));
     }
   }
   if (cap_pct <= 0) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
@@ -227,10 +229,10 @@ static bool exceeds_working_set_cap(Device *d, uint64_t add_bytes) {
   if (!limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
   if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
 
-  rt_pool_drain(d);
-  reap_graves(d);
+  rt_pool_drain(d, true);
+  reap_graves(d, true);
   d->trim_zero_buf(true);
-  evict_mem_lib_cache_pressure();
+  evict_mem_lib_cache_pressure(8ull << 20);
   if ((uint64_t)d->mtl.currentAllocatedSize + add_bytes <= limit) return gpu_guard_exceeds_footprint_cap(d, add_bytes);
   BERR("VRAM cap (%d%% of %.0f MB): rejecting %.1f MB allocation (allocated=%.0f MB)",
        cap_pct, (double)d->mtl.recommendedMaxWorkingSetSize / 1048576.0,
@@ -481,6 +483,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
         if (compact) {
           std::lock_guard<std::mutex> g(d->zero_lock);
           d->a64_init_pending.push_back({buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), size});
+          d->zero_has_pending.store(true, std::memory_order_release);
         }
         atomic64_register_shadow(d, t, buf, (uint32_t)pitch, (uint32_t)(pitch * a->height), a->width, a->height, 1u, false);
         populate_emulated_sparse_tiling(td);
@@ -515,6 +518,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
           {
             std::lock_guard<std::mutex> g(d->zero_lock);
             d->a64_init_pending.push_back({buf, (uint32_t)row_pitch, (uint32_t)slice_pitch, size});
+            d->zero_has_pending.store(true, std::memory_order_release);
           }
           populate_emulated_sparse_tiling(td);
           a->resource_id = t.gpuResourceID._impl;
@@ -653,6 +657,7 @@ uint32_t texture_create(d3dmtl_texture_create *a) {
   if ((usage & MTLTextureUsageRenderTarget) && td.storageMode == MTLStorageModePrivate) {
     std::lock_guard<std::mutex> g(d->zero_lock);
     d->zero_pending.push_back(t);
+    d->zero_has_pending.store(true, std::memory_order_release);
   }
   a->resource_id = t.gpuResourceID._impl;
   a->texture = retain(t);
@@ -727,7 +732,8 @@ static uint32_t texture_subresource_io(d3dmtl_texture_subresource_io *a, bool wr
         if (zt == tex) { pending = true; break; }
       }
     }
-    if (pending) flush_zero_pending(d);
+    const uint64_t zser = d->zero_serial.load(std::memory_order_acquire);
+    if (pending || (d->zero_event && zser && d->zero_event.signaledValue < zser)) flush_zero_pending(d);
   }
   const NSUInteger align = std::max<NSUInteger>(bsz, 256);
   const NSUInteger stage_bpr = (min_bpr + align - 1) & ~(align - 1);
@@ -788,33 +794,41 @@ static uint32_t texture_subresource_io(d3dmtl_texture_subresource_io *a, bool wr
 uint32_t texture_write_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, true); }
 uint32_t texture_read_subresource(d3dmtl_texture_subresource_io *a) { return texture_subresource_io(a, false); }
 
-void reap_graves(Device *d) {
+void reap_graves(Device *d, bool sync_release) {
   bool reaped = false;
+  std::vector<d3dmtl_handle> to_release;
   {
-  std::lock_guard<std::mutex> g(d->grave_lock);
-  while (!d->graves.empty()) {
-    const Device::Grave &gr = d->graves.front();
-    bool done = true;
-    for (auto &w : gr.wait) {
-      if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue;
-      uint64_t target = std::min<uint64_t>(w.second, w.first->submits);
-      if (w.first->timeline.signaledValue < target) { done = false; break; }
+    std::lock_guard<std::mutex> g(d->grave_lock);
+    while (!d->graves.empty()) {
+      const Device::Grave &gr = d->graves.front();
+      bool done = true;
+      for (auto &w : gr.wait) {
+        if (std::find(d->queues.begin(), d->queues.end(), w.first) == d->queues.end()) continue;
+        uint64_t target = std::min<uint64_t>(w.second, w.first->submits);
+        if (w.first->timeline.signaledValue < target) { done = false; break; }
+      }
+      if (!done) break;
+      id<MTLAllocation> alloc_obj = borrow<id<MTLAllocation>>(gr.h);
+      bool recycled = false;
+      if ([alloc_obj conformsToProtocol:@protocol(MTLTexture)]) {
+        recycled = rt_pool_recycle(d, (id<MTLTexture>)alloc_obj);
+      }
+      if (!recycled) {
+        d->remove(alloc_obj);
+        reaped = true;
+      }
+      to_release.push_back(gr.h);
+      d->graves.pop_front();
     }
-    if (!done) break;
-    id<MTLAllocation> alloc_obj = borrow<id<MTLAllocation>>(gr.h);
-    bool recycled = false;
-    if ([alloc_obj conformsToProtocol:@protocol(MTLTexture)]) {
-      recycled = rt_pool_recycle(d, (id<MTLTexture>)alloc_obj);
-    }
-    if (!recycled) {
-      d->remove(alloc_obj);
-      reaped = true;
-    }
-    release(gr.h);
-    d->graves.pop_front();
-  }
   }
   if (reaped) d->commit_residency();
+  if (!to_release.empty()) {
+    if (sync_release) {
+      for (d3dmtl_handle h : to_release) release(h);
+    } else {
+      async_release_handles(std::move(to_release));
+    }
+  }
   view_pool_reap(d);
 }
 
@@ -911,6 +925,8 @@ uint32_t resource_destroy(d3dmtl_resource_destroy *a) {
         std::lock_guard<std::mutex> zg(d->zero_lock);
         auto &zp = d->zero_pending;
         zp.erase(std::remove(zp.begin(), zp.end(), t), zp.end());
+        if (zp.empty() && d->a64_init_pending.empty())
+          d->zero_has_pending.store(false, std::memory_order_release);
       }
       forget_d24_depth_texture(t);
       forget_rgb32_texture(t);

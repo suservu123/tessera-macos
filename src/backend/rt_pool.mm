@@ -159,13 +159,20 @@ bool rt_pool_recycle(Device *d, id<MTLTexture> tex) {
     pool->recycles++;
   }
   if (!evicted.empty()) {
-    for (id<MTLTexture> et : evicted) d->remove(et);
+    std::vector<id> drop;
+    drop.reserve(evicted.size());
+    for (id<MTLTexture> et : evicted) {
+      d->remove(et);
+      drop.push_back(et);
+    }
     d->commit_residency();
+    evicted.clear();
+    async_release_objc(std::move(drop));
   }
   return true;
 }
 
-void rt_pool_drain(Device *d) {
+void rt_pool_drain(Device *d, bool sync_release) {
   auto pool = pool_for(d, false);
   if (!pool) return;
   std::vector<id<MTLTexture>> evicted;
@@ -177,8 +184,17 @@ void rt_pool_drain(Device *d) {
     pool->total_bytes = 0;
   }
   if (!evicted.empty()) {
-    for (id<MTLTexture> et : evicted) d->remove(et);
+    std::vector<id> drop;
+    if (!sync_release) drop.reserve(evicted.size());
+    for (id<MTLTexture> et : evicted) {
+      d->remove(et);
+      if (!sync_release) drop.push_back(et);
+    }
     d->commit_residency();
+    if (!sync_release) {
+      evicted.clear();
+      async_release_objc(std::move(drop));
+    }
   }
 }
 

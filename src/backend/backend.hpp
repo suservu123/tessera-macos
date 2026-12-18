@@ -55,9 +55,12 @@ struct QueueMutex {
 struct PsoArchiveState {
   id<MTL4Compiler> archive_compiler = nil;
   id<MTL4Archive> archive = nil;
+  id<MTL4Archive> delta_archive = nil;
   id<MTL4PipelineDataSetSerializer> serializer = nil;
   std::string path;
+  std::string delta_path;
   std::string manifest_path;
+  uint64_t base_file_size = 0;
   std::mutex flush_lock;
   std::mutex manifest_lock;
   std::unordered_set<uint64_t> manifest_hashes;
@@ -67,11 +70,13 @@ struct PsoArchiveState {
   std::atomic<bool> serializer_alive{false};
   std::atomic<bool> serializer_poisoned{false};
   std::atomic<bool> prewarm_stop{false};
+  std::atomic<bool> async_flush_queued{false};
   std::atomic<uint64_t> captured{0};
   std::atomic<uint64_t> dirty{0};
   std::atomic<uint64_t> prewarm_compiled{0};
   std::atomic<uint64_t> prewarm_total{0};
   std::atomic<double> last_flush{0.0};
+  std::atomic<double> last_compile_t{0.0};
   uint64_t max_psos = 16384;
 };
 struct CounterHeapSlice {
@@ -223,11 +228,18 @@ struct Device {
   std::vector<id<MTLTexture>> zero_pending;
   struct A64HeaderInit { id<MTLBuffer> buf; uint32_t pitch; uint32_t slice_pitch; uint64_t size; };
   std::vector<A64HeaderInit> a64_init_pending;
-  id<MTLBuffer> a64_hdr_scratch;
+  std::atomic<bool> zero_has_pending{false};
+  std::mutex zero_submit_lock;
+  struct ZeroSlot {
+    id<MTL4CommandAllocator> alloc = nil;
+    id<MTLBuffer> hdr_scratch = nil;
+    uint64_t done_at = 0;
+  };
+  static constexpr size_t kZeroSlots = 4;
+  ZeroSlot zero_slots[kZeroSlots] = {};
   id<MTL4CommandQueue> zero_queue;
-  id<MTL4CommandAllocator> zero_alloc;
   id<MTLSharedEvent> zero_event;
-  uint64_t zero_serial = 0;
+  std::atomic<uint64_t> zero_serial{0};
 
   std::mutex hsr_depth_lock;
   std::unordered_map<uint64_t, id<MTLTexture>> hsr_depth_pool;
@@ -422,8 +434,11 @@ uint64_t lib_cache_cap();
 
 bool dxm_aa_encode(Device *d, Queue *q, id<MTL4CommandBuffer> cb, id<MTLTexture> in, id<MTLTexture> out);
 extern std::atomic<uint64_t> g_mem_lib_bytes, g_mem_lib_evicted;
-void evict_mem_lib_cache_pressure();
+void evict_mem_lib_cache_pressure(uint64_t keep_bytes = (8ull << 20));
 void reclaim_pso_memory(bool drained);
+dispatch_queue_t reclaim_dispatch_queue();
+void async_release_objc(std::vector<id> &&objs);
+void async_release_handles(std::vector<d3dmtl_handle> &&handles);
 void pso_pool_drain_device(Device *d);
 void dxr_device_cleanup(Device *d);
 void demote_pcore_overrides();
@@ -519,6 +534,7 @@ struct Queue {
   id<MTLComputePipelineState> ia_rewrite_indices;
   id<MTLComputePipelineState> rt_write_header, rt_convert_instances;
   std::atomic<bool> sparse_dirty{false};
+  std::atomic<bool> pressure_trim{false};
   id<MTL4ArgumentTable> aux_args;
   id<MTL4ArgumentTable> db_emu_args;
 
@@ -544,16 +560,24 @@ struct Queue {
   void invalidate_allocators_for_sparse_unmap() {
     sparse_unmap_submits = std::max(sparse_unmap_submits, submits);
     const uint64_t completed = timeline.signaledValue;
+    std::vector<id> drop;
     for (size_t i = allocators.size(); i-- > 0;) {
-      if (allocators[i].done_at <= completed) allocators.erase(allocators.begin() + i);
+      if (allocators[i].done_at <= completed) {
+        if (allocators[i].alloc) drop.push_back(allocators[i].alloc);
+        allocators.erase(allocators.begin() + i);
+      }
     }
+    if (!drop.empty()) async_release_objc(std::move(drop));
   }
 
   id<MTL4CommandAllocator> acquire_allocator(uint64_t bytes = 0, uint64_t *out_peak = nullptr) {
     uint64_t completed = timeline.signaledValue;
+    std::vector<id> drop;
     for (size_t i = allocators.size(); i-- > 0;) {
-      if (allocators[i].done_at <= completed && allocators[i].done_at <= sparse_unmap_submits)
+      if (allocators[i].done_at <= completed && allocators[i].done_at <= sparse_unmap_submits) {
+        if (allocators[i].alloc) drop.push_back(allocators[i].alloc);
         allocators.erase(allocators.begin() + i);
+      }
     }
     const uint64_t cap = allocator_cap();
     if (allocator_fit()) {
@@ -584,6 +608,7 @@ struct Queue {
           }
         }
       }
+      if (!drop.empty()) async_release_objc(std::move(drop));
       const size_t pick = (bytes == 0) ? best_small : (best_fit != SIZE_MAX ? best_fit : best_grow);
       if (pick != SIZE_MAX) {
         id<MTL4CommandAllocator> a = allocators[pick].alloc;
@@ -603,24 +628,31 @@ struct Queue {
         allocators.erase(allocators.begin() + i);
         if (cap && a.allocatedSize > cap) {
           g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
+          if (a) drop.push_back(a);
           continue;
         }
+        if (!drop.empty()) async_release_objc(std::move(drop));
         if (out_peak) *out_peak = bytes > pk ? bytes : pk;
         [a reset];
         return a;
       }
       i++;
     }
+    if (!drop.empty()) async_release_objc(std::move(drop));
     if (out_peak) *out_peak = bytes;
     return [device->mtl newCommandAllocator];
   }
 
   id<MTL4CommandAllocator> acquire_batch_allocator() {
     uint64_t completed = timeline.signaledValue;
+    std::vector<id> drop;
     for (size_t i = allocators.size(); i-- > 0;) {
-      if (allocators[i].done_at <= completed && allocators[i].done_at <= sparse_unmap_submits)
+      if (allocators[i].done_at <= completed && allocators[i].done_at <= sparse_unmap_submits) {
+        if (allocators[i].alloc) drop.push_back(allocators[i].alloc);
         allocators.erase(allocators.begin() + i);
+      }
     }
+    if (!drop.empty()) async_release_objc(std::move(drop));
     const uint64_t cap = allocator_cap();
     size_t best = SIZE_MAX;
     double best_ts = -1.0;
@@ -649,6 +681,7 @@ struct Queue {
     const uint64_t idle_budget = pressure >= 1u ? (4ull << 20) : (32ull << 20);
     size_t kept_warm = 0;
     bool removed_any = false;
+    std::vector<id> drop;
     for (size_t i = chunks.size(); i-- > 0;) {
       if (chunks[i].done_at > completed) continue;
       uint64_t len = chunks[i].buf.length;
@@ -656,6 +689,7 @@ struct Queue {
       if (len > kUploadChunk || idle + len > idle_budget || (cold && kept_warm >= 1)) {
         device->remove(chunks[i].buf);
         device->unregister_buffer(chunks[i].buf);
+        if (chunks[i].buf) drop.push_back(chunks[i].buf);
         chunks.erase(chunks.begin() + i);
         removed_any = true;
       } else {
@@ -670,6 +704,7 @@ struct Queue {
     if (cap) {
       for (size_t i = allocators.size(); i-- > 0;) {
         if (allocators[i].done_at <= completed && allocators[i].alloc.allocatedSize > cap) {
+          if (allocators[i].alloc) drop.push_back(allocators[i].alloc);
           allocators.erase(allocators.begin() + i);
           g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
         }
@@ -698,13 +733,19 @@ struct Queue {
         if (victim == SIZE_MAX) break;
         total_bytes -= victim_sz;
         idle_cnt--;
+        if (allocators[victim].alloc) drop.push_back(allocators[victim].alloc);
         allocators.erase(allocators.begin() + victim);
         g_allocators_dropped.fetch_add(1, std::memory_order_relaxed);
       }
     } else if (allocators.size() > 64) {
-      for (size_t i = allocators.size(); i-- > 0 && allocators.size() > 64;)
-        if (allocators[i].done_at <= completed) allocators.erase(allocators.begin() + i);
+      for (size_t i = allocators.size(); i-- > 0 && allocators.size() > 64;) {
+        if (allocators[i].done_at <= completed) {
+          if (allocators[i].alloc) drop.push_back(allocators[i].alloc);
+          allocators.erase(allocators.begin() + i);
+        }
+      }
     }
+    if (!drop.empty()) async_release_objc(std::move(drop));
   }
 
   void throttle(uint64_t ahead = 64) {
@@ -959,7 +1000,7 @@ uint32_t texture_create(d3dmtl_texture_create *a);
 uint32_t texture_write_subresource(d3dmtl_texture_subresource_io *a);
 uint32_t texture_read_subresource(d3dmtl_texture_subresource_io *a);
 void flush_zero_pending(Device *d);
-void reap_graves(Device *d);
+void reap_graves(Device *d, bool sync_release = false);
 uint32_t update_tile_mappings(d3dmtl_tile_mapping_update *a);
 uint32_t copy_tile_mappings(d3dmtl_tile_mapping_copy *a);
 uint32_t resource_destroy(d3dmtl_resource_destroy *a);

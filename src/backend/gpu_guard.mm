@@ -26,9 +26,6 @@
 
 namespace d3d12mtl::backend {
 
-void evict_mem_lib_cache_pressure();
-void reclaim_pso_memory(bool drained);
-
 namespace {
 
 struct QueueWatch {

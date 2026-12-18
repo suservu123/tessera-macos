@@ -1003,6 +1003,7 @@ print("%d.%d"%(ms>>16,ms&0xffff))' "$ags" 2>/dev/null)
         # quarter of the pixels of 3456x2234. D3D12METAL_RETINA=1 in d3d12-metal.conf gives games
         # the real pixels instead (Protium's own default on HiDPI screens).
         export WINE_MAC_RETINA=${WINE_MAC_RETINA:-${D3D12METAL_RETINA:-0}}
+        export WINE_THREAD_PRIO_COALESCE_US=${WINE_THREAD_PRIO_COALESCE_US:-20000}
         if [ "${PROTON_NO_FSYNC:-0}" = 1 ]; then
             export WINEFSYNC=0 WINEDXMSYNC=0
         else

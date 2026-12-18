@@ -9836,11 +9836,24 @@ uint32_t device_create(d3dmtl_device_create *a) {
         if (const char *e = getenv("D3D12MTL_PSO_MANIFEST_MAX")) st->max_manifest = strtoull(e, nullptr, 10);
         pso_manifest_load_existing(st);
         if (!st->path.empty()) {
-          NSURL *url = [NSURL fileURLWithPath:@(st->path.c_str())];
-          if ([[NSFileManager defaultManager] fileExistsAtPath:url.path]) {
+          if (st->path.size() > 6 && st->path.compare(st->path.size() - 6, 6, ".mtlar") == 0)
+            st->delta_path = st->path.substr(0, st->path.size() - 6) + "_delta.mtlar";
+          else
+            st->delta_path = st->path + "_delta.mtlar";
+          struct stat base_sb = {};
+          if (stat(st->path.c_str(), &base_sb) == 0 && base_sb.st_size > 0) {
+            st->base_file_size = (uint64_t)base_sb.st_size;
+            NSURL *url = [NSURL fileURLWithPath:@(st->path.c_str())];
             NSError *ignore = nil;
             st->archive = [mtl newArchiveWithURL:url error:&ignore];
             if (st->archive) BLOG("MTL4Archive loaded: %s", st->path.c_str());
+          }
+          struct stat delta_sb = {};
+          if (stat(st->delta_path.c_str(), &delta_sb) == 0 && delta_sb.st_size > 0) {
+            NSURL *durl = [NSURL fileURLWithPath:@(st->delta_path.c_str())];
+            NSError *dignore = nil;
+            st->delta_archive = [mtl newArchiveWithURL:durl error:&dignore];
+            if (st->delta_archive) BLOG("MTL4Archive delta loaded: %s", st->delta_path.c_str());
           }
           if (st->max_psos > 0) {
             MTL4PipelineDataSetSerializerDescriptor *sd = [MTL4PipelineDataSetSerializerDescriptor new];
@@ -11152,45 +11165,75 @@ static void prune_already_cleared_zero_pending(Device *d, const d3dmtl_stream *s
                               cleared.count((__bridge const void *)t) != 0;
                      }),
       d->zero_pending.end());
+  if (d->zero_pending.empty() && d->a64_init_pending.empty())
+    d->zero_has_pending.store(false, std::memory_order_release);
 }
 
 void zero_new_textures(Device *d, Queue *q) {
-  std::lock_guard<std::mutex> g(d->zero_lock);
-  if (d->zero_pending.empty() && d->a64_init_pending.empty()) {
-
-    if (q && d->zero_event && q->zero_waited < d->zero_serial) {
-      if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
-      else q->pending_waits.push_back({d->zero_event, d->zero_serial});
-      q->zero_waited = d->zero_serial;
+  std::lock_guard<std::mutex> sg(d->zero_submit_lock);
+  std::vector<id<MTLTexture>> list;
+  std::vector<Device::A64HeaderInit> a64_list;
+  {
+    std::lock_guard<std::mutex> g(d->zero_lock);
+    list.swap(d->zero_pending);
+    a64_list.swap(d->a64_init_pending);
+    d->zero_has_pending.store(false, std::memory_order_release);
+  }
+  if (list.empty() && a64_list.empty()) {
+    const uint64_t cur_serial = d->zero_serial.load(std::memory_order_acquire);
+    if (q && d->zero_event && q->zero_waited < cur_serial) {
+      if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:cur_serial];
+      else q->pending_waits.push_back({d->zero_event, cur_serial});
+      q->zero_waited = cur_serial;
+    } else if (!q && d->zero_event && cur_serial && d->zero_event.signaledValue < cur_serial) {
+      if (![d->zero_event waitUntilSignaledValue:cur_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
     }
     return;
   }
   double t0 = CACurrentMediaTime();
   struct Timer { double t0; ~Timer() { g_zero_wait_us += (uint64_t)((CACurrentMediaTime() - t0) * 1e6); g_zero_flushes++; } } timer{t0};
-  std::vector<id<MTLTexture>> list;
-  list.swap(d->zero_pending);
-  std::vector<Device::A64HeaderInit> a64_list;
-  a64_list.swap(d->a64_init_pending);
   if (!d->zero_queue) {
     d->zero_queue = [d->mtl newMTL4CommandQueue];
     [d->zero_queue addResidencySet:d->residency];
-    d->zero_alloc = [d->mtl newCommandAllocator];
     d->zero_event = [d->mtl newSharedEvent];
-  } else if (d->zero_serial) {
-
-    if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
   }
-  d->zero_alloc = recycle_allocator(d->mtl, d->zero_alloc);
+  const uint64_t completed = d->zero_event.signaledValue;
+  size_t slot_idx = Device::kZeroSlots;
+  size_t oldest_idx = 0;
+  for (size_t i = 0; i < Device::kZeroSlots; i++) {
+    if (d->zero_slots[i].done_at <= completed) {
+      slot_idx = i;
+      break;
+    }
+    if (d->zero_slots[i].done_at < d->zero_slots[oldest_idx].done_at) oldest_idx = i;
+  }
+  if (slot_idx == Device::kZeroSlots) {
+    slot_idx = oldest_idx;
+    if (![d->zero_event waitUntilSignaledValue:d->zero_slots[slot_idx].done_at timeoutMS:10000])
+      BERR("zeroing new textures timed out");
+  }
+  auto &slot = d->zero_slots[slot_idx];
+  if (!slot.alloc) {
+    slot.alloc = [d->mtl newCommandAllocator];
+  } else {
+    id<MTL4CommandAllocator> prev_alloc = slot.alloc;
+    slot.alloc = recycle_allocator(d->mtl, prev_alloc);
+    if (slot.alloc != prev_alloc && prev_alloc) async_release_objc(std::vector<id>{prev_alloc});
+  }
   id<MTL4CommandBuffer> cb = [d->mtl newCommandBuffer];
-  [cb beginCommandBufferWithAllocator:d->zero_alloc];
+  [cb beginCommandBufferWithAllocator:slot.alloc];
   if (!a64_list.empty()) {
     const size_t need = a64_list.size() * 16;
-    if (!d->a64_hdr_scratch || d->a64_hdr_scratch.length < need) {
-      d->a64_hdr_scratch = [d->mtl newBufferWithLength:std::max<size_t>(need, 4096)
-                                              options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-      d->add(d->a64_hdr_scratch);
+    if (!slot.hdr_scratch || slot.hdr_scratch.length < need) {
+      if (slot.hdr_scratch) {
+        d->remove(slot.hdr_scratch);
+        async_release_objc(std::vector<id>{slot.hdr_scratch});
+      }
+      slot.hdr_scratch = [d->mtl newBufferWithLength:std::max<size_t>(need, 4096)
+                                            options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+      d->add(slot.hdr_scratch);
     }
-    uint32_t *hdr = static_cast<uint32_t *>(d->a64_hdr_scratch.contents);
+    uint32_t *hdr = static_cast<uint32_t *>(slot.hdr_scratch.contents);
     id<MTL4ComputeCommandEncoder> enc = [cb computeCommandEncoder];
     for (size_t i = 0; i < a64_list.size(); i++) {
       hdr[i * 4 + 0] = a64_list[i].pitch;
@@ -11198,7 +11241,7 @@ void zero_new_textures(Device *d, Queue *q) {
       hdr[i * 4 + 2] = 0;
       hdr[i * 4 + 3] = 0;
 
-      [enc copyFromBuffer:d->a64_hdr_scratch sourceOffset:i * 16 toBuffer:a64_list[i].buf destinationOffset:0 size:16];
+      [enc copyFromBuffer:slot.hdr_scratch sourceOffset:i * 16 toBuffer:a64_list[i].buf destinationOffset:0 size:16];
       if (a64_list[i].size > 16) [enc fillBuffer:a64_list[i].buf range:NSMakeRange(16, a64_list[i].size - 16) value:0];
     }
     [enc endEncoding];
@@ -11238,16 +11281,18 @@ void zero_new_textures(Device *d, Queue *q) {
   }
   [cb endCommandBuffer];
   d->commit_residency();
+  const uint64_t next_serial = d->zero_serial.fetch_add(1, std::memory_order_acq_rel) + 1;
   id<MTL4CommandBuffer> cbs[] = {cb};
   [d->zero_queue commit:cbs count:1];
-  [d->zero_queue signalEvent:d->zero_event value:++d->zero_serial];
-  note_mtl_signal(d->zero_event, d->zero_serial);
+  [d->zero_queue signalEvent:d->zero_event value:next_serial];
+  note_mtl_signal(d->zero_event, next_serial);
+  slot.done_at = next_serial;
   if (q) {
-    if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:d->zero_serial];
-    else q->pending_waits.push_back({d->zero_event, d->zero_serial});
-    q->zero_waited = d->zero_serial;
+    if (q->deferred.empty()) [q->mtl waitForEvent:d->zero_event value:next_serial];
+    else q->pending_waits.push_back({d->zero_event, next_serial});
+    q->zero_waited = next_serial;
   } else {
-    if (![d->zero_event waitUntilSignaledValue:d->zero_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
+    if (![d->zero_event waitUntilSignaledValue:next_serial timeoutMS:10000]) BERR("zeroing new textures timed out");
   }
 }
 
@@ -11515,9 +11560,8 @@ static void sweep_game_threads_to_pcores() {
 }
 
 static bool needs_zero_textures(Device *d, Queue *q) {
-  std::lock_guard<std::mutex> g(d->zero_lock);
-  return !d->zero_pending.empty() || !d->a64_init_pending.empty() ||
-         (d->zero_event && q->zero_waited < d->zero_serial);
+  if (d->zero_has_pending.load(std::memory_order_acquire)) return true;
+  return d->zero_event && q->zero_waited < d->zero_serial.load(std::memory_order_acquire);
 }
 
 uint32_t queue_submit(d3dmtl_queue_submit *a) {
@@ -11609,7 +11653,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
       flush_batched_cbs_locked(q);
       g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
     }
-    if ((++q->trim_tick & 15u) == 0u || q->allocators.size() > 96 || q->chunks.size() > 64) {
+    if (q->pressure_trim.exchange(false, std::memory_order_acq_rel) ||
+        (++q->trim_tick & 15u) == 0u || q->allocators.size() > 96 || q->chunks.size() > 64) {
       q->trim_chunks();
       reap_graves(q->device);
     }
@@ -11726,7 +11771,8 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     g_deferred_items.fetch_add(1, std::memory_order_release);
   }
   g_commit_us += (uint64_t)((CACurrentMediaTime() - tc) * 1e6);
-  if ((++q->trim_tick & 15u) == 0u || q->allocators.size() > 96 || q->chunks.size() > 64) {
+  if (q->pressure_trim.exchange(false, std::memory_order_acq_rel) ||
+      (++q->trim_tick & 15u) == 0u || q->allocators.size() > 96 || q->chunks.size() > 64) {
     q->trim_chunks();
     reap_graves(q->device);
   }
@@ -12420,12 +12466,41 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
   }
 }
 
+dispatch_queue_t d3d12mtl::backend::reclaim_dispatch_queue() {
+  static dispatch_queue_t q = []() {
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    return dispatch_queue_create("d3d12mtl.reclaim", attr);
+  }();
+  return q;
+}
+
+void d3d12mtl::backend::async_release_objc(std::vector<id> &&objs) {
+  if (objs.empty()) return;
+  auto bag = std::make_shared<std::vector<id>>(std::move(objs));
+  dispatch_async(reclaim_dispatch_queue(), ^{
+    @autoreleasepool {
+      bag->clear();
+    }
+  });
+}
+
+void d3d12mtl::backend::async_release_handles(std::vector<d3dmtl_handle> &&handles) {
+  if (handles.empty()) return;
+  auto bag = std::make_shared<std::vector<d3dmtl_handle>>(std::move(handles));
+  dispatch_async(reclaim_dispatch_queue(), ^{
+    @autoreleasepool {
+      for (d3dmtl_handle h : *bag) release(h);
+      bag->clear();
+    }
+  });
+}
+
 std::shared_mutex &d3d12mtl::backend::pso_compiler_rwlock() {
   static std::shared_mutex &m = *new std::shared_mutex;
   return m;
 }
 
-void d3d12mtl::backend::flush_pso_archive_state(const std::shared_ptr<PsoArchiveState> &st, bool force) {
+static void flush_pso_archive_state_impl(const std::shared_ptr<PsoArchiveState> &st, bool force) {
   if (!st) return;
   if (!st->manifest_path.empty()) {
     bool do_manifest = force;
@@ -12448,8 +12523,10 @@ void d3d12mtl::backend::flush_pso_archive_state(const std::shared_ptr<PsoArchive
     if (dirty == 0) return;
     if (!force) {
       if (dirty < 128 || pso_in_flight() != 0) return;
+      const double last_c = st->last_compile_t.load(std::memory_order_relaxed);
+      if (last_c > 0.0 && (now - last_c) < 5.0) return;
       double prev = st->last_flush.load(std::memory_order_relaxed);
-      if (now - prev < 30.0) return;
+      if (now - prev < 45.0) return;
       if (!wl.try_lock()) return;
       if (!st->last_flush.compare_exchange_strong(prev, now, std::memory_order_relaxed))
         return;
@@ -12476,9 +12553,18 @@ void d3d12mtl::backend::flush_pso_archive_state(const std::shared_ptr<PsoArchive
       @try {
         NSError *err = nil;
         if ([ser serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
-          if (rename(tmp.c_str(), st->path.c_str()) == 0) {
+          struct stat tsb = {};
+          const uint64_t new_sz = (stat(tmp.c_str(), &tsb) == 0 && tsb.st_size > 0) ? (uint64_t)tsb.st_size : 0;
+          const bool replace_base = (st->base_file_size == 0 || new_sz >= st->base_file_size || st->delta_path.empty());
+          const std::string &dst = replace_base ? st->path : st->delta_path;
+          if (rename(tmp.c_str(), dst.c_str()) == 0) {
             st->dirty.store(0, std::memory_order_release);
-            BLOG("MTL4Archive flushed (%llu new PSOs): %s", (unsigned long long)cur_dirty, st->path.c_str());
+            if (replace_base) {
+              st->base_file_size = new_sz;
+              if (!st->delta_path.empty()) unlink(st->delta_path.c_str());
+            }
+            BLOG("MTL4Archive flushed (%llu new PSOs, %s): %s", (unsigned long long)cur_dirty,
+                 replace_base ? "base" : "delta", dst.c_str());
           } else {
             unlink(tmp.c_str());
           }
@@ -12492,12 +12578,41 @@ void d3d12mtl::backend::flush_pso_archive_state(const std::shared_ptr<PsoArchive
       }
     }
     if (!st->capture_enabled.load(std::memory_order_acquire)) {
-
       st->archive_compiler = nil;
       st->serializer = nil;
       st->serializer_alive.store(false, std::memory_order_release);
     }
   }
+}
+
+void d3d12mtl::backend::flush_pso_archive_state(const std::shared_ptr<PsoArchiveState> &st, bool force) {
+  if (!st) return;
+  if (force) {
+    flush_pso_archive_state_impl(st, true);
+    return;
+  }
+  bool need = false;
+  if (!st->manifest_path.empty()) {
+    std::lock_guard<std::mutex> mg(st->manifest_lock);
+    if (st->manifest_pending.size() >= 64) need = true;
+  }
+  if (!need && !st->path.empty() && st->serializer_alive.load(std::memory_order_acquire)) {
+    const bool capture_on = st->capture_enabled.load(std::memory_order_acquire);
+    if (!capture_on) {
+      need = true;
+    } else if (st->dirty.load(std::memory_order_acquire) >= 128 && pso_in_flight() == 0) {
+      const double now = CACurrentMediaTime();
+      const double last_c = st->last_compile_t.load(std::memory_order_relaxed);
+      const double prev = st->last_flush.load(std::memory_order_relaxed);
+      if ((last_c == 0.0 || (now - last_c) >= 5.0) && (now - prev) >= 45.0) need = true;
+    }
+  }
+  if (!need) return;
+  if (st->async_flush_queued.exchange(true, std::memory_order_acq_rel)) return;
+  dispatch_async(reclaim_dispatch_queue(), ^{
+    flush_pso_archive_state_impl(st, false);
+    st->async_flush_queued.store(false, std::memory_order_release);
+  });
 }
 
 void d3d12mtl::backend::Device::flush_pso_archive(bool force) {
@@ -12534,11 +12649,15 @@ void d3d12mtl::backend::Device::start_residency_heartbeat() {
           std::lock_guard<std::mutex> lg(g_live_queues_lock);
           for (Queue *q : g_live_queues) {
             if (q->device != self) continue;
-            std::lock_guard<QueueMutex> ql(q->lock);
-            q->trim_chunks();
+            if (q->lock.try_lock()) {
+              q->trim_chunks();
+              q->lock.unlock();
+            } else {
+              q->pressure_trim.store(true, std::memory_order_release);
+            }
           }
         }
-        evict_mem_lib_cache_pressure();
+        evict_mem_lib_cache_pressure(lvl >= 2u ? (12ull << 20) : (24ull << 20));
         reclaim_pso_memory(lvl >= 2u);
       }
     });
