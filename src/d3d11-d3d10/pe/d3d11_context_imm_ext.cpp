@@ -64,60 +64,70 @@ public:
     return MTLD3D11ImmediateContext::Map(pResource, Subresource, MapType, MapFlags, pMappedResource);
   }
 
+  void BackoffQuerySpin(uint64_t cur_seq) {
+    if (last_event_poll_seq_ != cur_seq) {
+      last_event_poll_seq_ = cur_seq;
+      event_poll_count_ = 0;
+    }
+    const uint32_t polls = ++event_poll_count_;
+    if (polls >= 4u) {
+      using NtDelayExecutionFn = LONG(NTAPI *)(BOOLEAN, PLARGE_INTEGER);
+      static const NtDelayExecutionFn nt_delay = []() -> NtDelayExecutionFn {
+        HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+        return ntdll ? (NtDelayExecutionFn)GetProcAddress(ntdll, "NtDelayExecution") : nullptr;
+      }();
+      if (nt_delay) {
+        LARGE_INTEGER li;
+        li.QuadPart = -2500;
+        nt_delay(FALSE, &li);
+      } else {
+        Sleep(1);
+      }
+    }
+  }
+
   HRESULT STDMETHODCALLTYPE GetData(ID3D11Asynchronous *pAsync, void *pData, UINT DataSize,
                                     UINT GetDataFlags) override {
     if (pAsync && (!DataSize || pData)) {
-      D3D11_QUERY_DESC desc = {};
-      ((ID3D11Query *)pAsync)->GetDesc(&desc);
-      if (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT) {
-        if (DataSize && DataSize != pAsync->GetDataSize())
-          return E_INVALIDARG;
-        const EventState st =
-            static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId());
-        if (st == EventState::Invalid)
-          return DXGI_ERROR_INVALID_CALL;
-        if (desc.Query == D3D11_QUERY_EVENT) {
-          if (pData)
-            *static_cast<BOOL *>(pData) = (st == EventState::Signaled) ? TRUE : FALSE;
-        } else {
-          if (pData)
-            *static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData) = {1'000'000'000, FALSE};
-        }
-        if (st == EventState::Signaled) {
-          last_getdata_flush_seq_ = ~0ull;
-          event_poll_count_ = 0;
-          return S_OK;
-        }
-        const uint64_t cur_seq = cmd_queue.CurrentSeqId();
-        if (last_event_poll_seq_ != cur_seq) {
-          last_event_poll_seq_ = cur_seq;
-          event_poll_count_ = 0;
-        }
-        if ((!(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) || st == EventState::Stall) &&
-            last_getdata_flush_seq_ != cur_seq) {
-          cmd_queue.CurrentFrameStatistics().event_stall++;
-          Flush();
-          last_getdata_flush_seq_ = cmd_queue.CurrentSeqId();
-          last_event_poll_seq_ = last_getdata_flush_seq_;
-        }
-        const uint32_t polls = ++event_poll_count_;
-        if (polls >= 32u) {
-          using NtDelayExecutionFn = LONG(NTAPI *)(BOOLEAN, PLARGE_INTEGER);
-          static const NtDelayExecutionFn nt_delay = []() -> NtDelayExecutionFn {
-            HMODULE ntdll = GetModuleHandleA("ntdll.dll");
-            return ntdll ? (NtDelayExecutionFn)GetProcAddress(ntdll, "NtDelayExecution") : nullptr;
-          }();
-          if (nt_delay) {
-            LARGE_INTEGER li;
-            li.QuadPart = -2500;
-            nt_delay(FALSE, &li);
+      ID3D11Query *q = nullptr;
+      if (SUCCEEDED(pAsync->QueryInterface(__uuidof(ID3D11Query), reinterpret_cast<void **>(&q))) && q) {
+        D3D11_QUERY_DESC desc = {};
+        q->GetDesc(&desc);
+        q->Release();
+        if (desc.Query == D3D11_QUERY_EVENT || desc.Query == D3D11_QUERY_TIMESTAMP_DISJOINT) {
+          if (DataSize && DataSize != pAsync->GetDataSize())
+            return E_INVALIDARG;
+          const EventState st =
+              static_cast<MTLD3D11EventQuery *>(pAsync)->CheckEventState(cmd_queue.SignaledEventSeqId());
+          if (st == EventState::Invalid)
+            return DXGI_ERROR_INVALID_CALL;
+          if (desc.Query == D3D11_QUERY_EVENT) {
+            if (pData)
+              *static_cast<BOOL *>(pData) = (st == EventState::Signaled) ? TRUE : FALSE;
           } else {
-            Sleep(1);
+            if (pData)
+              *static_cast<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT *>(pData) = {1'000'000'000, FALSE};
           }
-        } else if (polls >= 16u) {
-          Sleep(0);
+          if (st == EventState::Signaled) {
+            last_getdata_flush_seq_ = ~0ull;
+            event_poll_count_ = 0;
+            return S_OK;
+          }
+          const uint64_t cur_seq = cmd_queue.CurrentSeqId();
+          if ((!(GetDataFlags & D3D11_ASYNC_GETDATA_DONOTFLUSH) || st == EventState::Stall) &&
+              last_getdata_flush_seq_ != cur_seq) {
+            cmd_queue.CurrentFrameStatistics().event_stall++;
+            Flush();
+            last_getdata_flush_seq_ = cmd_queue.CurrentSeqId();
+            last_event_poll_seq_ = last_getdata_flush_seq_;
+            event_poll_count_ = 0;
+            return S_FALSE;
+          }
+          if (last_getdata_flush_seq_ == cur_seq || st == EventState::Stall) {
+            BackoffQuerySpin(cur_seq);
+          }
+          return S_FALSE;
         }
-        return S_FALSE;
       }
     }
     UINT eff_flags = GetDataFlags;
@@ -126,10 +136,17 @@ public:
       eff_flags |= D3D11_ASYNC_GETDATA_DONOTFLUSH;
     }
     HRESULT hr = MTLD3D11ImmediateContext::GetData(pAsync, pData, DataSize, eff_flags);
-    if (hr == S_FALSE && !(eff_flags & D3D11_ASYNC_GETDATA_DONOTFLUSH)) {
-      last_getdata_flush_seq_ = cmd_queue.CurrentSeqId();
+    if (hr == S_FALSE) {
+      if (!(eff_flags & D3D11_ASYNC_GETDATA_DONOTFLUSH)) {
+        last_getdata_flush_seq_ = cmd_queue.CurrentSeqId();
+        last_event_poll_seq_ = last_getdata_flush_seq_;
+        event_poll_count_ = 0;
+      } else if (last_getdata_flush_seq_ == cur_seq) {
+        BackoffQuerySpin(cur_seq);
+      }
     } else if (hr == S_OK) {
       last_getdata_flush_seq_ = ~0ull;
+      event_poll_count_ = 0;
     }
     return hr;
   }

@@ -7,14 +7,6 @@ namespace dxmt {
 
 int32_t
 MTLQueryDXGIFormat(WMT::Device device, uint32_t format, MTL_DXGI_FORMAT_DESC &description) {
-  if (format == DXGI_FORMAT_NV12) {
-    description.PixelFormat = WMTPixelFormatR8Unorm;
-    description.AttributeFormat = WMTAttributeFormatInvalid;
-    description.BytesPerTexel = 1;
-    description.PlanarCount = 2;
-    description.Flag = 0;
-    return S_OK;
-  }
   if (format == DXGI_FORMAT_R32G32B32_TYPELESS) {
     description.PixelFormat = WMTPixelFormatRGBA32Uint;
     description.AttributeFormat = WMTAttributeFormatInvalid;

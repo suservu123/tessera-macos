@@ -12,6 +12,8 @@
 #include <string.h>
 #include <unistd.h>
 #include <math.h>
+#include <sys/stat.h>
+#include <sys/sysctl.h>
 
 #define WINEMETAL_API
 #include "../winemetal_thunks.h"
@@ -127,6 +129,19 @@ typedef struct {
   size_t pending_evicts_n, pending_evicts_cap;
   id *deferred_releases;
   size_t deferred_releases_n, deferred_releases_cap;
+  id<MTL4Archive> pso_archive;
+  id<MTL4Archive> pso_delta_archive;
+  id<MTL4PipelineDataSetSerializer> pso_serializer;
+  id<MTL4Compiler> pso_archive_compiler;
+  NSString *pso_archive_path;
+  NSString *pso_delta_path;
+  uint64_t pso_base_size;
+  _Atomic uint64_t pso_dirty;
+  _Atomic uint32_t pso_in_flight;
+  _Atomic uint32_t pso_flush_queued;
+  _Atomic uint64_t pso_last_compile_ms;
+  _Atomic uint64_t pso_last_flush_ms;
+  os_unfair_lock pso_flush_lock;
 }
 @end
 
@@ -157,6 +172,12 @@ typedef struct {
     [deferred_releases[i] release];
   free(deferred_releases);
   [residency release];
+  [pso_archive_compiler release];
+  [pso_serializer release];
+  [pso_delta_archive release];
+  [pso_archive release];
+  [pso_archive_path release];
+  [pso_delta_path release];
   [compiler release];
   [device release];
   [super dealloc];
@@ -557,6 +578,141 @@ d3d11_m4_idle_flush_cb(void *ctx) {
   d3d11_m4_commit_global_residency((D3D11M4State *)ctx, YES);
 }
 
+static dispatch_queue_t
+d3d11_m4_archive_queue(void) {
+  static dispatch_queue_t q = NULL;
+  static dispatch_once_t once;
+  dispatch_once(&once, ^{
+    dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0);
+    q = dispatch_queue_create("tessera.d3d11.archive", attr);
+  });
+  return q;
+}
+
+static uint64_t
+d3d11_m4_now_ms(void) {
+  return (uint64_t)(CACurrentMediaTime() * 1000.0);
+}
+
+static void
+d3d11_m4_flush_pso_archive(D3D11M4State *s, BOOL force) {
+  if (!s || !s->pso_serializer || !s->pso_archive_path)
+    return;
+  uint64_t dirty = atomic_load_explicit(&s->pso_dirty, memory_order_acquire);
+  if (dirty == 0)
+    return;
+  if (!force) {
+    if (dirty < 16 || atomic_load_explicit(&s->pso_in_flight, memory_order_acquire) != 0)
+      return;
+    uint64_t now = d3d11_m4_now_ms();
+    uint64_t last_c = atomic_load_explicit(&s->pso_last_compile_ms, memory_order_relaxed);
+    uint64_t last_f = atomic_load_explicit(&s->pso_last_flush_ms, memory_order_relaxed);
+    if (last_c && now > last_c && (now - last_c) < 3000)
+      return;
+    if (last_f && now > last_f && (now - last_f) < 30000)
+      return;
+  }
+  os_unfair_lock_lock(&s->pso_flush_lock);
+  dirty = atomic_load_explicit(&s->pso_dirty, memory_order_acquire);
+  if (dirty > 0 && s->pso_serializer && s->pso_archive_path) {
+    @autoreleasepool {
+      NSString *tmpPath = [NSString stringWithFormat:@"%@.tmp.%ld", s->pso_archive_path, (long)getpid()];
+      NSURL *tmpUrl = [NSURL fileURLWithPath:tmpPath];
+      NSError *err = nil;
+      if ([s->pso_serializer serializeAsArchiveAndFlushToURL:tmpUrl error:&err]) {
+        struct stat sb = {};
+        uint64_t new_sz = (stat(tmpPath.UTF8String, &sb) == 0 && sb.st_size > 0) ? (uint64_t)sb.st_size : 0;
+        BOOL replace_base = (s->pso_base_size == 0 || new_sz >= s->pso_base_size || !s->pso_delta_path);
+        NSString *dst = replace_base ? s->pso_archive_path : s->pso_delta_path;
+        if (rename(tmpPath.UTF8String, dst.UTF8String) == 0) {
+          atomic_store_explicit(&s->pso_dirty, 0, memory_order_release);
+          atomic_store_explicit(&s->pso_last_flush_ms, d3d11_m4_now_ms(), memory_order_relaxed);
+          if (replace_base) {
+            s->pso_base_size = new_sz;
+            if (s->pso_delta_path)
+              unlink(s->pso_delta_path.UTF8String);
+          }
+        } else {
+          unlink(tmpPath.UTF8String);
+        }
+      } else {
+        unlink(tmpPath.UTF8String);
+      }
+    }
+  }
+  os_unfair_lock_unlock(&s->pso_flush_lock);
+}
+
+static D3D11M4State *g_atexit_archive_state = nil;
+static void
+d3d11_m4_atexit_flush_archive(void) {
+  if (g_atexit_archive_state)
+    d3d11_m4_flush_pso_archive(g_atexit_archive_state, YES);
+}
+
+static void
+d3d11_m4_init_pso_archive(D3D11M4State *s, id<MTLDevice> device) {
+  s->pso_flush_lock = OS_UNFAIR_LOCK_INIT;
+  const char *no_arc = getenv("TESSERA_D3D11_PSO_ARCHIVE");
+  if (no_arc && no_arc[0] == '0')
+    return;
+  const char *home = getenv("HOME");
+  if (!home || !*home)
+    return;
+  const char *appid = getenv("SteamAppId");
+  if (!appid || !*appid)
+    appid = getenv("SteamGameId");
+  if (!appid || !*appid)
+    appid = getprogname();
+  if (!appid || !*appid)
+    return;
+  unsigned fam = 7;
+  for (int n = 12; n >= 1; n--) {
+    if ([device supportsFamily:(MTLGPUFamily)(MTLGPUFamilyApple1 + n - 1)]) {
+      fam = (unsigned)n;
+      break;
+    }
+  }
+  char os_ver[64] = "macos";
+  size_t os_len = sizeof(os_ver) - 1;
+  if (sysctlbyname("kern.osversion", os_ver, &os_len, NULL, 0) != 0)
+    snprintf(os_ver, sizeof(os_ver), "macos");
+  os_ver[sizeof(os_ver) - 1] = 0;
+  NSString *dir = [NSString stringWithFormat:@"%s/Library/Caches/d3d12mtl/d3d11_archives", home];
+  [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+  s->pso_archive_path = [[NSString stringWithFormat:@"%@/pso_%s_a%u_%s.mtlar", dir, appid, fam, os_ver] retain];
+  s->pso_delta_path = [[NSString stringWithFormat:@"%@/pso_%s_a%u_%s_delta.mtlar", dir, appid, fam, os_ver] retain];
+  struct stat sb = {};
+  if (stat(s->pso_archive_path.UTF8String, &sb) == 0 && sb.st_size > 0) {
+    s->pso_base_size = (uint64_t)sb.st_size;
+    NSError *ignore = nil;
+    s->pso_archive = [device newArchiveWithURL:[NSURL fileURLWithPath:s->pso_archive_path] error:&ignore];
+  }
+  struct stat dsb = {};
+  if (stat(s->pso_delta_path.UTF8String, &dsb) == 0 && dsb.st_size > 0) {
+    NSError *ignore = nil;
+    s->pso_delta_archive = [device newArchiveWithURL:[NSURL fileURLWithPath:s->pso_delta_path] error:&ignore];
+  }
+  MTL4PipelineDataSetSerializerDescriptor *sd = [[MTL4PipelineDataSetSerializerDescriptor alloc] init];
+  sd.configuration = MTL4PipelineDataSetSerializerConfigurationCaptureBinaries;
+  s->pso_serializer = [device newPipelineDataSetSerializerWithDescriptor:sd];
+  [sd release];
+  if (s->pso_serializer) {
+    MTL4CompilerDescriptor *acd = [[MTL4CompilerDescriptor alloc] init];
+    acd.pipelineDataSetSerializer = s->pso_serializer;
+    NSError *aerr = nil;
+    s->pso_archive_compiler = [device newCompilerWithDescriptor:acd error:&aerr];
+    [acd release];
+    if (!s->pso_archive_compiler) {
+      [s->pso_serializer release];
+      s->pso_serializer = nil;
+    } else if (!g_atexit_archive_state) {
+      g_atexit_archive_state = s;
+      atexit(d3d11_m4_atexit_flush_archive);
+    }
+  }
+}
+
 static D3D11M4State *
 d3d11_m4_state(id<MTLDevice> device) {
   os_unfair_lock_lock(&g_lock);
@@ -568,6 +724,9 @@ d3d11_m4_state(id<MTLDevice> device) {
   D3D11M4State *s = [g_states objectForKey:(id)device];
   if (!s) {
     tessera_cleanup_metal_archive_usage_db();
+    const char *mc = getenv("TESSERA_D3D11_MAX_COMPILE");
+    if (!(mc && mc[0] == '0'))
+      device.shouldMaximizeConcurrentCompilation = YES;
     s = [[D3D11M4State alloc] init];
     s->device = [device retain];
     s->lock = OS_UNFAIR_LOCK_INIT;
@@ -576,6 +735,7 @@ d3d11_m4_state(id<MTLDevice> device) {
     NSError *err = nil;
     s->compiler = [device newCompilerWithDescriptor:cd error:&err];
     [cd release];
+    d3d11_m4_init_pso_archive(s, device);
     MTLResidencySetDescriptor *rd = [[MTLResidencySetDescriptor alloc] init];
     rd.initialCapacity = 1024;
     err = nil;
@@ -4107,9 +4267,14 @@ static id
 m4_compile(id<MTLDevice> device, obj_handle_t serialize_to, const void *lookups, uint8_t nlookups, bool fail_on_miss,
            MTL4PipelineDescriptor *desc, int kind, NSError **err) {
   D3D11M4State *state = d3d11_m4_state(device);
+  BOOL use_auto_archive = NO;
   id<MTL4Compiler> compiler = state->compiler;
-  if (serialize_to && d3d11_m4_is_archive((id)serialize_to) && ((D3D11M4Archive *)serialize_to)->compiler)
+  if (serialize_to && d3d11_m4_is_archive((id)serialize_to) && ((D3D11M4Archive *)serialize_to)->compiler) {
     compiler = ((D3D11M4Archive *)serialize_to)->compiler;
+  } else if (!fail_on_miss && state->pso_archive_compiler) {
+    compiler = state->pso_archive_compiler;
+    use_auto_archive = YES;
+  }
   NSMutableArray *archives = nil;
   const obj_handle_t *handles = lookups;
   for (unsigned i = 0; handles && i < nlookups; i++) {
@@ -4118,6 +4283,14 @@ m4_compile(id<MTLDevice> device, obj_handle_t serialize_to, const void *lookups,
     if (!archives)
       archives = [NSMutableArray array];
     [archives addObject:((D3D11M4Archive *)handles[i])->archive];
+  }
+  if ((!archives || !archives.count) && (state->pso_delta_archive || state->pso_archive)) {
+    if (!archives)
+      archives = [NSMutableArray array];
+    if (state->pso_delta_archive)
+      [archives addObject:state->pso_delta_archive];
+    if (state->pso_archive)
+      [archives addObject:state->pso_archive];
   }
   id pso = nil;
   if (fail_on_miss) {
@@ -4136,12 +4309,28 @@ m4_compile(id<MTLDevice> device, obj_handle_t serialize_to, const void *lookups,
       opts = [[[MTL4CompilerTaskOptions alloc] init] autorelease];
       opts.lookupArchives = archives;
     }
+    atomic_fetch_add_explicit(&state->pso_in_flight, 1, memory_order_acq_rel);
     tessera_post_shader_task_add(1);
     pso = kind == 0 ? (id)[compiler newComputePipelineStateWithDescriptor:(MTL4ComputePipelineDescriptor *)desc
                                                   compilerTaskOptions:opts
                                                                 error:err]
                     : (id)[compiler newRenderPipelineStateWithDescriptor:desc compilerTaskOptions:opts error:err];
     tessera_post_shader_task_sub(1);
+    uint32_t rem = atomic_fetch_sub_explicit(&state->pso_in_flight, 1, memory_order_acq_rel) - 1;
+    if (pso && use_auto_archive) {
+      uint64_t dirty = atomic_fetch_add_explicit(&state->pso_dirty, 1, memory_order_acq_rel) + 1;
+      atomic_store_explicit(&state->pso_last_compile_ms, d3d11_m4_now_ms(), memory_order_relaxed);
+      if (dirty >= 16 && rem == 0 &&
+          atomic_exchange_explicit(&state->pso_flush_queued, 1, memory_order_acq_rel) == 0) {
+        [state retain];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3500LL * NSEC_PER_MSEC)),
+                       d3d11_m4_archive_queue(), ^{
+          d3d11_m4_flush_pso_archive(state, NO);
+          atomic_store_explicit(&state->pso_flush_queued, 0, memory_order_release);
+          [state release];
+        });
+      }
+    }
   }
   if (pso)
     atomic_fetch_add_explicit(&g_stat_psos, 1, memory_order_relaxed);

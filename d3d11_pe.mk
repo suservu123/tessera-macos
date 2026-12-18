@@ -16,7 +16,7 @@ WINELIBS := -L$(WINE_BUILD)/dlls/winecrt0/arm64ec-windows -L$(WINE_BUILD)/dlls/n
 INC := -I$(P) -I$(B)/gen -I$(R)/include -I$(R)/libs -I$(R)/src -I$(R)/src/util -I$(R)/src/winemetal \
        -I$(R)/src/airconv -I$(R)/src/dxmt -I$(R)/src/dxgi -I$(R)/src/d3d11 -I$(R)/src/d3d10
 
-COMMON_FLAGS := -O2 -g -DNOMINMAX -D_WIN32_WINNT=0xa00 -DDXMT_PAGE_SIZE=4096 -DNDEBUG \
+COMMON_FLAGS := -O2 -DNOMINMAX -D_WIN32_WINNT=0xa00 -DDXMT_PAGE_SIZE=4096 -DNDEBUG \
                 -Wno-missing-field-initializers -Wno-unused-parameter -Wno-cast-function-type \
                 -Wno-unused-private-field -Wno-microsoft-exception-spec -Wno-extern-c-compat \
                 -Wno-unused-const-variable -Wno-missing-braces -fblocks $(INC)

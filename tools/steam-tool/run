@@ -663,7 +663,20 @@ if new != txt:
                 [ -f "$R/anr_runtime_v20/manifest.json" ] && export FSR4_ANR_RUNTIME=${FSR4_ANR_RUNTIME:-$R/anr_runtime_v20}
             fi
         elif [ "$mode" = dx11 ]; then
-            export WINE_INSTALL=$STOCK
+            dx11_gdir=$(dirname "${1:-.}")
+            dx11_exe_lc=$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')
+            dx11_probe_exe="${1:-}"
+            [ "$dx11_exe_lc" = "grim dawn.exe" ] && [ -f "$dx11_gdir/x64/Grim Dawn.exe" ] && [ "${D3D12METAL_GRIM_X64:-1}" != 0 ] && dx11_probe_exe="$dx11_gdir/x64/Grim Dawn.exe"
+            dx11_is_pe64=0
+            if [ -f "$dx11_probe_exe" ] && file -b "$dx11_probe_exe" 2>/dev/null | grep -q "PE32+"; then
+                dx11_is_pe64=1
+            fi
+            if [ "$dx11_is_pe64" = 1 ] && [ "${D3D12METAL_DX11_STOCK:-0}" != 1 ] && \
+               [ -f "$R/runtime-d3d12mtl/lib/wine/aarch64-windows/d3d11.dll" ]; then
+                export WINE_INSTALL=$R/runtime-d3d12mtl
+            else
+                export WINE_INSTALL=$STOCK
+            fi
             # Unreal games choose their RHI by argument; others get no extra argument
             [ -d "$(dirname "${1:-.}")/Engine/Binaries" ] && extra=(-dx11)
             [ "${D3D12METAL_MODE:-auto}" = dx11 ] && extra=(-dx11)
@@ -671,8 +684,6 @@ if new != txt:
             [ -n "${D3D12MTL_FG_ENGINE:-}" ] && export TESSERA_POST_FG_ENGINE="$D3D12MTL_FG_ENGINE"
             [ "${D3D12METAL_HUD:-0}" = 1 ] && export TESSERA_POST_HUD=1
             [ "${D3D12METAL_HUD_DETAIL:-0}" = 1 ] && export TESSERA_POST_HUD_DETAIL=1
-            dx11_gdir=$(dirname "${1:-.}")
-            dx11_exe_lc=$(basename "${1:-}" | tr '[:upper:]' '[:lower:]')
             # Devil May Cry 5: keep TargetPlatform=DirectX11 & UseOptimizeShader=Enable without altering quality presets.
             if { [ "$appid" = 601150 ] || [ -f "$dx11_gdir/dmc5config.ini" ]; } && [ -w "$dx11_gdir/dmc5config.ini" ]; then
                 "$PY" -I -c '
