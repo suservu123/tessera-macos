@@ -1075,7 +1075,7 @@ void draw_fg_osd(Device *d, id<MTL4RenderCommandEncoder> enc, MTLPixelFormat dst
   [enc setRenderPipelineState:item.pso];
   if (show_fg) {
     const char *eng = getenv("D3D12MTL_FG_ENGINE");
-    const bool is_dxm = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
+    const bool is_dxm = eng && (strcasecmp(eng, "next") == 0 || strcasecmp(eng, "dxm") == 0 || strcmp(eng, "1") == 0);
     const int base_idx = mode >= 4 ? 2 : mode == 3 ? 1 : mode >= 1 ? 0 : mode == 0 ? 3 : 4;
     const int idx = base_idx + (is_dxm ? 5 : 0);
     [enc setArgumentTable:item.args[idx] atStages:MTLRenderStageFragment];

@@ -729,9 +729,9 @@ static std::string resolve_anr_runtime_dir(uint32_t w, uint32_t h) {
 
 static bool fg_use_next() {
   const char *e = getenv("D3D12MTL_FG_ENGINE");
-  if (!e || !*e) return true;
-  if (strcasecmp(e, "anr") == 0 || strcasecmp(e, "legacy") == 0 || strcmp(e, "0") == 0) return false;
-  return true;
+  if (!e || !*e) return false;
+  if (strcasecmp(e, "next") == 0 || strcasecmp(e, "dxm") == 0 || strcmp(e, "1") == 0) return true;
+  return false;
 }
 
 const char *fg_engine_label() {
@@ -874,7 +874,17 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
                       : 1;
   const MTLPixelFormat out_fmt = anr_writeable_out_format(src.pixelFormat);
 
-  const bool use_next = fg_use_next();
+  bool use_next = fg_use_next();
+  std::string rdir;
+  if (!use_next) {
+    rdir = resolve_anr_runtime_dir(uw, uh);
+    if (rdir.empty()) {
+      const char *forced = getenv("D3D12MTL_FG_ENGINE");
+      if (!(forced && (strcasecmp(forced, "anr") == 0 || strcasecmp(forced, "legacy") == 0 || strcmp(forced, "0") == 0))) {
+        use_next = true;
+      }
+    }
+  }
 
   const double anr_scale = std::clamp(live_value("D3D12MTL_ANR_SCALE", use_next ? 1.0 : 0.8), 0.25, 1.0);
   uint32_t aw = uw, ah = uh;
@@ -896,14 +906,10 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
              (unsigned long)src.pixelFormat);
     if (A->fail_key == key_buf) return false;
 
-    std::string rdir;
-    if (!use_next) {
-      rdir = resolve_anr_runtime_dir(uw, uh);
-      if (rdir.empty()) {
-        BERR("ANR frame generation: runtime not found (set FSR4_ANR_RUNTIME or place ~/projects/protium-release/anr_runtime_v20); presenting the real frames only");
-        A->fail_key = key_buf;
-        return false;
-      }
+    if (!use_next && rdir.empty()) {
+      BERR("ANR frame generation: runtime not found (set FSR4_ANR_RUNTIME or place ~/projects/protium-release/anr_runtime_v20); presenting the real frames only");
+      A->fail_key = key_buf;
+      return false;
     }
 
     if (A->rt || A->dxm_rt) {

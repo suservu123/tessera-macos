@@ -109,12 +109,15 @@ void pso_qos_note_enqueue(Device *d, uint32_t in_flight) {
     apply_tier(d, pso_qos_current_tier(), pol == PsoQosPolicy::Fast, in_flight);
     return;
   }
-  if (in_flight < 48u) return;
+  if (in_flight < 4u) return;
   QosState &st = state();
   std::lock_guard<std::mutex> g(st.lock);
   const double now = CACurrentMediaTime();
   const bool presenting = st.last_present_t > 0.0 && (now - st.last_present_t) < 0.35;
-  if (!presenting || st.total_presents < 30u) {
+  if (!presenting) {
+    st.active_windows = 0;
+    apply_tier(d, PsoQosTier::Burst, true, in_flight);
+  } else if (st.total_presents < 30u && in_flight >= 24u) {
     st.active_windows = 0;
     apply_tier(d, PsoQosTier::Burst, true, in_flight);
   }

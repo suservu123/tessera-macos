@@ -919,12 +919,14 @@ clang++ -std=c++17 -O2 -fobjc-arc -dynamiclib -arch arm64 \
   -o "$OUT/libfsr4_live.dylib"
 codesign -f -s - "$OUT/libfsr4_live.dylib"
 
-say "Pre-generating FSR 4.1.2 INT8 Lite shader manifests (1080p & 2160p)"
+say "Pre-generating FSR 4.1.2 INT8 Lite shader manifests (1080p & 2160p, normal & ultraperf)"
 for res in 1080 2160; do
   for di in 1 0; do
-    python3 "$OUT/tools/fsr412/compile_fsr412.py" \
-      --root "$OUT" --builddir "$OUT/build" \
-      --res "$res" --depth-inverted "$di" --low-res-mv 1 --optimize 1 --external-post-cnb 1
+    for up in 0 1; do
+      python3 "$OUT/tools/fsr412/compile_fsr412.py" \
+        --root "$OUT" --builddir "$OUT/build" \
+        --res "$res" --depth-inverted "$di" --low-res-mv 1 --optimize 1 --ultra-performance "$up" --external-post-cnb 1
+    done
   done
 done
 

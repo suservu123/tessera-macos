@@ -50,8 +50,8 @@ verb=${1:-}; shift || true
 #   -dxm-fsr4-turbo                      force FSR 4.1.2 Reduced-Grid Turbo (div=3.5 + FrameSkip=2 + 10-bit history + H5; default on M1-M4)
 #   -dxm-d3d11-taa[=probe|fsr4|fsr4-turbo|fsr4-fast|fsr4-full|metalfx]  D3D11 TAA interception with zero-readback CPU CB snapshots
 #   -dxm-d3d11-taa-cb=<slot:off[:ndc]>   explicit constant-buffer slot & byte offset for D3D11 TAA jitter extraction
-#   -dxm-anr-fg[=2x|3x]                  neural 2x/3x frame generation (default built-in DXM-FG Next v3.2; Option+G / F9)
-#   -dxm-fg-engine=<next|anr>            frame gen engine: next=built-in DXM-FG Next v3.2 (default), anr=legacy ANR FG-V.B20
+#   -dxm-anr-fg[=2x|3x]                  neural 2x/3x frame generation (default ANR FG-V.B20; Option+G / F9)
+#   -dxm-fg-engine=<anr|next>            frame gen engine: anr=ANR FG-V.B20 (default), next=built-in DXM-FG Next
 #   -dxm-no-anr-fg                       bypass frame generation (1x native present; Option+G / F9 toggles live)
 #   -dxm-api=dx12|dx11|vulkan|dx9|dx8|auto  force the graphics path (default: detected from the game; auto forgets a fallback)
 #   -dxm-fps=<N>                         unified frame-rate cap (works with VSync, tearing & Frame Gen)

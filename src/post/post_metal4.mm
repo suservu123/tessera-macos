@@ -924,7 +924,7 @@ void tessera_post_config_from_env(TesseraPostConfig *cfg) {
     cfg->fg_mode = (m && atoi(m) >= 3) ? 3 : 2;
   }
   const char *eng = env3("TESSERA_POST_FG_ENGINE", "TESSERA_VK_FG_ENGINE", "D3D12MTL_FG_ENGINE");
-  cfg->fg_use_next = !(eng && (strcasecmp(eng, "anr") == 0 || strcasecmp(eng, "legacy") == 0 || strcmp(eng, "0") == 0));
+  cfg->fg_use_next = eng && (strcasecmp(eng, "next") == 0 || strcasecmp(eng, "dxm") == 0 || strcmp(eng, "1") == 0);
 
   cfg->force_hdr10 = env_bool("TESSERA_POST_HDR", "TESSERA_VK_HDR", nullptr, false);
   cfg->hud = env_bool("TESSERA_POST_HUD", "TESSERA_VK_HUD", "MTL_HUD_ENABLED", false);
