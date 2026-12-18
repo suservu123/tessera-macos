@@ -1816,7 +1816,9 @@ _MetalLayer_setProps(void *obj) {
       if (cs <= 0.0 || cs > fit * 1.5) cs = fit >= 1.0 ? fit : 1.0;
     }
     layer.contentsScale = cs;
-    layer.displaySyncEnabled = props->display_sync_enabled;
+    const char *allow_tear = getenv("TESSERA_D3D11_ALLOW_TEARING");
+    if (!allow_tear || !*allow_tear) allow_tear = getenv("D3D12MTL_ALLOW_TEARING");
+    layer.displaySyncEnabled = (allow_tear && allow_tear[0] == '1') ? props->display_sync_enabled : YES;
     {
       static NSUInteger max_drawables = 0;
       if (max_drawables == 0) {
