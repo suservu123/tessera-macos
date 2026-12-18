@@ -172,10 +172,19 @@ library=
 while IFS= read -r path; do
     [ -f "$path/steamapps/appmanifest_$appid.acf" ] && { library=$path; break; }
 done < <(sed -n 's/^[[:space:]]*"path"[[:space:]]*"\(.*\)"$/\1/p' "$STEAM_ROOT/steamapps/libraryfolders.vdf")
-[ -n "$library" ] || die "app $appid is not installed in any Steam library"
-manifest="$library/steamapps/appmanifest_$appid.acf"
-installdir=$(sed -n 's/^[[:space:]]*"installdir"[[:space:]]*"\(.*\)"$/\1/p' "$manifest")
-game_dir="$library/steamapps/common/$installdir"
+if [ -n "$library" ]; then
+    manifest="$library/steamapps/appmanifest_$appid.acf"
+    installdir=$(sed -n 's/^[[:space:]]*"installdir"[[:space:]]*"\(.*\)"$/\1/p' "$manifest")
+    game_dir="$library/steamapps/common/$installdir"
+elif [ -n "${GAME_EXE:-}" ] && [ -f "$GAME_EXE" ]; then
+    game_dir=$(dirname "$GAME_EXE")
+    case $GAME_EXE in
+        */steamapps/*) library=${GAME_EXE%%/steamapps/*} ;;
+        *) library="$STEAM_ROOT" ;;
+    esac
+else
+    die "app $appid is not installed in any Steam library"
+fi
 [ -d "$game_dir" ] || die "no install folder $game_dir"
 
 if [ -n "${GAME_EXE:-}" ]; then
@@ -324,8 +333,10 @@ FONTS
 # What the game's install scripts ask for, once per prefix: Steam for Windows and for Linux run
 # them before a game's first start, Mac Steam does not (see "installscript" in macos/steamplay).
 # Red Dead Redemption 2's installs the Vulkan runtime that the option below is about.
-STEAMPLAY_WINE="$WINE_INSTALL/bin/wine" WINEDEBUG=-all "$PROTIUM_PYTHON" "$SCRIPT_DIR/steamplay" installscript "$appid" \
-    || log "app $appid: an install script step did not finish (macos/steamplay installscript $appid --again repeats them)"
+if [ -n "${manifest:-}" ]; then
+    STEAMPLAY_WINE="$WINE_INSTALL/bin/wine" WINEDEBUG=-all "$PROTIUM_PYTHON" "$SCRIPT_DIR/steamplay" installscript "$appid" \
+        || log "app $appid: an install script step did not finish (macos/steamplay installscript $appid --again repeats them)"
+fi
 # Steam's own compatibility options for the game, which Proton's script takes the same way.
 # nativevulkanloader: the game is to load Khronos's vulkan-1.dll, which its own installer puts
 # into the prefix (Red Dead Redemption 2; wine.inf says the same for RDR2.exe): only that loader

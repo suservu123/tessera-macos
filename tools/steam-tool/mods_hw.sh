@@ -107,6 +107,32 @@ for p in sys.argv[1:]:
 ' "${pe_cands[@]}" 2>/dev/null || true)
         fi
     fi
+    dotnet_core_hit=""
+    local ddir df dbase dlow
+    local dotnet_dirs=()
+    [ -d "$exe_dir" ] && dotnet_dirs+=("$exe_dir")
+    if [ -n "${game_exe:-}" ]; then
+        gd=$(dirname "$game_exe")
+        [ -d "$gd" ] && [ "$gd" != "$exe_dir" ] && dotnet_dirs+=("$gd")
+    fi
+    for ddir in ${dotnet_dirs[@]+"${dotnet_dirs[@]}"}; do
+        for df in "$ddir"/*.dll "$ddir"/*.DLL; do
+            [ -f "$df" ] || continue
+            dbase=$(basename "$df")
+            dlow=$(printf '%s' "$dbase" | tr '[:upper:]' '[:lower:]')
+            case "$dlow" in
+                coreclr.dll|hostfxr.dll)
+                    dotnet_core_hit="$dbase"
+                    break 2 ;;
+            esac
+        done
+    done
+    if [ -n "$dotnet_core_hit" ]; then
+        [ -n "$mscoree_hit" ] || mscoree_hit="$dotnet_core_hit"
+        export DOTNET_SYSTEM_GLOBALIZATION_USENLS="${DOTNET_SYSTEM_GLOBALIZATION_USENLS:-1}"
+        export DOTNET_EnableWriteXorExecute="${DOTNET_EnableWriteXorExecute:-0}"
+        export COMPlus_EnableWriteXorExecute="${COMPlus_EnableWriteXorExecute:-0}"
+    fi
     base_wdo="mscoree,mshtml="
     [ -n "$mscoree_hit" ] && base_wdo="mshtml="
     if [ -n "$mod_overrides" ] || [ -n "${DXM_EXTRA_DLLS:-}" ] || [ -n "$mscoree_hit" ]; then
