@@ -72,7 +72,7 @@ struct PsoArchiveState {
   std::atomic<uint64_t> prewarm_compiled{0};
   std::atomic<uint64_t> prewarm_total{0};
   std::atomic<double> last_flush{0.0};
-  uint64_t max_psos = 4096;
+  uint64_t max_psos = 16384;
 };
 struct CounterHeapSlice {
   id<MTL4CounterHeap> heap = nil;

@@ -631,7 +631,8 @@ public:
     const d3dmtl_cmd_set_render_targets kept_rts = gfx_.rts;
     const uint8_t kept_vrs_x = gfx_.vrs_x, kept_vrs_y = gfx_.vrs_y;
 
-    if (kind_ == Kind::Compute) {
+    const bool cont_compute = (kind_ == Kind::Compute);
+    if (cont_compute) {
       const MTLStages st = MTLStageDispatch | MTLStageBlit;
       const MTLStages kComp = st | rt_stages();
       if (!cmp_synced_queue_) {
@@ -646,19 +647,29 @@ public:
       sum_->barriers++;
       if (g_lists_continued++ == 0) BLOG("command lists now continue a compute encoder across lists of one submit");
     }
-    encoders_ = 0;
-
-    pending_after_ = MTLStageAll;
-    pending_before_ = MTLStageAll;
-    pending_vs_trans_ = true;
-    pending_vis_ = MTL4VisibilityOptionDevice;
     const bool fenced_from_prev = std::exchange(prev_list_fenced_, false) && !sync_all();
-    if (!cont_render) {
+    if (!cont_render && !cont_compute) {
+      encoders_ = 0;
+      pending_after_ = MTLStageAll;
+      pending_before_ = MTLStageAll;
+      pending_vs_trans_ = true;
+      pending_vis_ = MTL4VisibilityOptionDevice;
       list_synced_render_ = fenced_from_prev;
       list_synced_compute_ = fenced_from_prev;
       unsynced_render_ = false;
       unsynced_compute_ = false;
       must_barrier_ = !fenced_from_prev;
+    } else if (cont_compute) {
+      if (encoders_ == 0) encoders_ = 1;
+      list_synced_render_ = true;
+      list_synced_compute_ = true;
+      unsynced_render_ = false;
+      unsynced_compute_ = true;
+      must_barrier_ = false;
+      pending_after_ = MTLStageDispatch | MTLStageBlit;
+      pending_before_ = 0;
+      pending_vs_trans_ = false;
+      pending_vis_ = MTL4VisibilityOptionDevice;
     }
     gfx_ = {};
     last_use_vrs_ = false;
@@ -3295,20 +3306,87 @@ private:
     }
   }
 
+  void apply_clear_barrier(id<MTL4RenderCommandEncoder> enc, bool skip_incoming, bool pure_load_clear) {
+    if (skip_incoming && stage_barriers_ && !sync_all() && pure_load_clear) {
+      encoders_++;
+      sum_->encoders++;
+      return;
+    }
+    const bool sparse = queue_->sparse_dirty.load(std::memory_order_acquire);
+    if (pure_load_clear && stage_barriers_ && !sync_all() && encoders_ > 0 && !must_barrier_ && !sparse &&
+        !(pending_vis_ & MTL4VisibilityOptionResourceAlias)) {
+      const MTLStages kRender = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile;
+      const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
+      const MTLStages kAll = kRender | kComp;
+      MTLStages q_after = pending_after_;
+      if (unsynced_render_) q_after |= kRender;
+      if (unsynced_compute_) q_after |= kComp;
+      if (!list_synced_render_) q_after = kAll;
+      encoders_++;
+      sum_->encoders++;
+      if (q_after) {
+        const MTL4VisibilityOptions vis = pending_vis_ | MTL4VisibilityOptionDevice;
+        sum_->barriers++;
+        if ((q_after & kAll) == kAll) g_q_bar_all++;
+        else g_q_bar_scoped++;
+        [enc barrierAfterQueueStages:q_after beforeStages:MTLStageFragment | MTLStageTile visibilityOptions:vis];
+        if (q_after & kComp) unsynced_compute_ = false;
+      }
+      pending_after_ = 0;
+      pending_before_ = 0;
+      pending_vs_trans_ = false;
+      pending_vis_ = MTL4VisibilityOptionNone;
+      unsynced_render_ = true;
+      list_synced_render_ = true;
+      return;
+    }
+    must_barrier_ = true;
+    apply_pending_barrier(enc);
+  }
+
+  void mark_after_clear() {
+    const MTLStages kComp = MTLStageDispatch | MTLStageBlit | rt_stages();
+    const MTLStages kAll = MTLStageVertex | MTLStageObject | MTLStageMesh | MTLStageFragment | MTLStageTile | kComp;
+    if (stage_barriers_ && !sync_all() && fine_barriers_) {
+      pending_after_ |= MTLStageFragment | MTLStageTile;
+      pending_before_ |= kAll;
+      pending_vis_ |= MTL4VisibilityOptionDevice;
+      app_barrier_ = true;
+      unsynced_render_ = true;
+      list_synced_render_ = true;
+      must_barrier_ = false;
+    } else {
+      must_barrier_ = true;
+    }
+  }
+
   void flush_clears(int why = -1) {
     std::vector<PendingClear> list;
     list.swap(pclears_);
     pclears_from_prev_list_ = false;
     if (profile_on() && !list.empty()) g_clear_why[why >= 0 ? why : std::min<uint32_t>(cur_op_, 60)] += (uint32_t)list.size();
 
+    d3dmtl_handle seen_tex[64];
+    uint32_t seen_n = 0;
+    auto check_and_mark = [&](d3dmtl_handle th) -> bool {
+      for (uint32_t s = 0; s < seen_n; s++)
+        if (seen_tex[s] == th) return true;
+      if (seen_n < 64u) seen_tex[seen_n++] = th;
+      return false;
+    };
+    bool first_clear = true;
     std::vector<bool> done(list.size());
     for (size_t i = 0; i < list.size(); i++) {
       if (done[i]) continue;
       done[i] = true;
       if (list[i].depth || !clear_batch() || list[i].rtv.num_rects || list[i].rtv.layers > 1) {
-        if (list[i].depth) clear_dsv_slice(&list[i].dsv);
-        else if (list[i].rtv.layers > 1 && !list[i].rtv.num_rects && list[i].rtv.slice == 0) clear_rtv_layered(&list[i].rtv);
-        else clear_rtv_slice(&list[i].rtv, list[i].rtv.slice, list[i].rects.empty() ? nullptr : list[i].rects.data());
+        const d3dmtl_handle th = list[i].depth ? list[i].dsv.dsv.texture : list[i].rtv.texture;
+        const bool dup = check_and_mark(th);
+        const bool skip_in = !first_clear && !dup;
+        first_clear = false;
+        if (list[i].depth) clear_dsv_slice(&list[i].dsv, nullptr, 0, skip_in);
+        else if (list[i].rtv.layers > 1 && !list[i].rtv.num_rects && list[i].rtv.slice == 0) clear_rtv_layered(&list[i].rtv, skip_in);
+        else clear_rtv_slice(&list[i].rtv, list[i].rtv.slice, list[i].rects.empty() ? nullptr : list[i].rects.data(), 0, skip_in);
         continue;
       }
       const d3dmtl_cmd_clear_rtv *group[D3DMTL_MAX_RTS] = {&list[i].rtv};
@@ -3325,7 +3403,11 @@ private:
         done[j] = true;
         group[n++] = &list[j].rtv;
       }
-      if (n == 1) { clear_rtv_slice(group[0], group[0]->slice); continue; }
+      bool any_dup = false;
+      for (uint32_t k = 0; k < n; k++) any_dup |= check_and_mark(group[k]->texture);
+      const bool skip_in = !first_clear && !any_dup;
+      first_clear = false;
+      if (n == 1) { clear_rtv_slice(group[0], group[0]->slice, nullptr, 0, skip_in); continue; }
       end_encoder();
       MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
       for (uint32_t k = 0; k < n; k++) {
@@ -3341,10 +3423,9 @@ private:
       id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
       g_enc_site[3]++;
       if (profile_on()) g_clears_batched += n - 1;
-      must_barrier_ = true;
-      apply_pending_barrier(enc);
+      apply_clear_barrier(enc, skip_in, true);
       [enc endEncoding];
-      must_barrier_ = true;
+      mark_after_clear();
     }
   }
 
@@ -3472,7 +3553,7 @@ private:
     }
   }
 
-  void clear_rtv_layered(const d3dmtl_cmd_clear_rtv *c) {
+  void clear_rtv_layered(const d3dmtl_cmd_clear_rtv *c, bool skip_in_bar = false) {
     erase_discarded_all(c->texture);
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
@@ -3487,13 +3568,13 @@ private:
     pass.renderTargetArrayLength = c->layers;
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[3]++;
-    must_barrier_ = true;
-    apply_pending_barrier(enc);
+    apply_clear_barrier(enc, skip_in_bar, true);
     [enc endEncoding];
-    must_barrier_ = true;
+    mark_after_clear();
   }
 
-  void clear_rtv_slice(const d3dmtl_cmd_clear_rtv *c, uint32_t slice, const int32_t *rects = nullptr, uint64_t pred_ind = 0) {
+  void clear_rtv_slice(const d3dmtl_cmd_clear_rtv *c, uint32_t slice, const int32_t *rects = nullptr,
+                       uint64_t pred_ind = 0, bool skip_in_bar = false) {
     erase_discarded(c->texture, c->level, slice);
     end_encoder();
     MTL4RenderPassDescriptor *pass = [MTL4RenderPassDescriptor new];
@@ -3518,14 +3599,13 @@ private:
                           (unsigned long)tex.pixelFormat);
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[3]++;
-    must_barrier_ = true;
-    apply_pending_barrier(enc);
+    apply_clear_barrier(enc, skip_in_bar, whole && !pred_ind);
     const int32_t full_rect[4] = {0, 0, (int32_t)lw, (int32_t)lh};
     const int32_t *use_rects = (c->num_rects && rects) ? rects : full_rect;
     const uint32_t use_nrects = (c->num_rects && rects) ? c->num_rects : 1u;
     if (!whole && pso) draw_clear_rects(enc, pso, tex, c->level, c->color, use_rects, use_nrects, pred_ind);
     [enc endEncoding];
-    must_barrier_ = true;
+    mark_after_clear();
   }
 
   void clear_dsv(const d3dmtl_cmd_clear_dsv *c) {
@@ -3572,7 +3652,8 @@ private:
     }
   }
 
-  void clear_dsv_slice(const d3dmtl_cmd_clear_dsv *c, const int32_t *rects = nullptr, uint64_t pred_ind = 0) {
+  void clear_dsv_slice(const d3dmtl_cmd_clear_dsv *c, const int32_t *rects = nullptr,
+                       uint64_t pred_ind = 0, bool skip_in_bar = false) {
     erase_discarded(c->dsv.texture, c->dsv.level, c->dsv.slice);
     if (db_mask_valid_ && (c->flags & D3DMTL_CLEAR_DEPTH) && c->dsv.texture == db_mask_dsv_) db_mask_valid_ = false;
     end_encoder();
@@ -3601,8 +3682,7 @@ private:
     }
     id<MTL4RenderCommandEncoder> enc = [cb_ renderCommandEncoderWithDescriptor:pass];
     g_enc_site[4]++;
-    must_barrier_ = true;
-    apply_pending_barrier(enc);
+    apply_clear_barrier(enc, skip_in_bar, !partial);
     if (partial) {
       id<MTLRenderPipelineState> pso = dsv_clear_pipeline(queue_->device, tex.sampleCount);
       id<MTLDepthStencilState> dss = dsv_clear_state(queue_->device, c->flags);
@@ -3633,7 +3713,7 @@ private:
       }
     }
     [enc endEncoding];
-    must_barrier_ = true;
+    mark_after_clear();
   }
 
   void noattach_size(uint32_t *w, uint32_t *h) {
@@ -9750,7 +9830,7 @@ uint32_t device_create(d3dmtl_device_create *a) {
         auto st = std::make_shared<PsoArchiveState>();
         st->path = build_pso_archive_path(gpu_fam);
         st->manifest_path = build_pso_manifest_path();
-        uint64_t max_psos = 4096;
+        uint64_t max_psos = 16384;
         if (const char *e = getenv("D3D12MTL_PSO_ARCHIVE_MAX")) max_psos = strtoull(e, nullptr, 10);
         st->max_psos = max_psos;
         if (const char *e = getenv("D3D12MTL_PSO_MANIFEST_MAX")) st->max_manifest = strtoull(e, nullptr, 10);
@@ -11328,10 +11408,13 @@ static void promote_critical_game_thread(const char *role) {
     sp.sched_priority = sched_get_priority_max(policy);
     rc2 = pthread_setschedparam(pthread_self(), policy, &sp);
   }
-  BLOG("%s thread %p: QoS was %#x, %s (set_rc %d, override %s); sched policy %d priority %d -> %d (rc %d)",
-       role ? role : "game", (void *)pthread_self(), (unsigned)before,
-       off ? "left alone" : "user-interactive P-core", rc, ov ? "on" : "off",
-       policy, prio_before, sp.sched_priority, rc2);
+  static std::atomic<int> promo_logs{0};
+  if (promo_logs.fetch_add(1, std::memory_order_relaxed) < 16) {
+    BLOG("%s thread %p: QoS was %#x, %s (set_rc %d, override %s); sched policy %d priority %d -> %d (rc %d)",
+         role ? role : "game", (void *)pthread_self(), (unsigned)before,
+         off ? "left alone" : "user-interactive P-core", rc, ov ? "on" : "off",
+         policy, prio_before, sp.sched_priority, rc2);
+  }
 }
 
 static bool is_system_helper_thread(const char *name) {
@@ -11339,8 +11422,7 @@ static bool is_system_helper_thread(const char *name) {
 
   static const char *const kPrefixes[] = {
       "com.apple.", "CVDisplayLink", "caulk", "AURemoteIO", "HALC", "MTL", "gputools", "org.khronos.",
-      "d3d12mtl.pso", "d3d12mtl.present_watchdog", "d3d12mtl.stall_watchdog", "tessera.",
-      "winecoreaudio", "winebus",
+      "d3d12mtl.", "tessera.", "winecoreaudio", "winebus",
   };
   for (const char *p : kPrefixes)
     if (strncmp(name, p, strlen(p)) == 0) return true;
@@ -11513,7 +11595,7 @@ uint32_t queue_submit(d3dmtl_queue_submit *a) {
     const uint32_t eff_submits = early_kick ? std::min<uint32_t>((uint32_t)batch_max, 4u) : (uint32_t)batch_max;
     const uint32_t eff_encoders = early_kick ? 20u : 64u;
     const uint32_t eff_draws = early_kick ? 500u : 1400u;
-    const double eff_age_s = early_kick ? 0.0010 : 0.0040;
+    const double eff_age_s = early_kick ? 0.0010 : (pacing_heavy_gpu() ? 0.0015 : 0.0040);
     const uint32_t hard_submits = early_kick ? std::min<uint32_t>((uint32_t)std::max(batch_max, 48), 16u) : (uint32_t)std::max(batch_max, 48);
     const uint32_t hard_encoders = early_kick ? 48u : 160u;
     const uint32_t hard_draws = early_kick ? 1200u : 3500u;
