@@ -16,6 +16,7 @@
 #include "winemetal_metal4.h"
 #include "m4_rgb32_unpack.h"
 #include "m4_physx_fog.h"
+#include "m4_taa_intercept.h"
 #include "m4_diag.h"
 #include "m4_event_listener.h"
 #include "tessera_post.h"
@@ -336,6 +337,13 @@ _MTLDevice_newTexture(void *obj) {
   fill_texture_descriptor(desc, info);
   if (m4_physx_fog_should_make_depth_readable(desc))
     desc.usage |= MTLTextureUsageShaderRead;
+  if (m4_taa_should_augment_texture(desc)) {
+    desc.usage |= MTLTextureUsageShaderRead;
+    if ((desc.usage & MTLTextureUsageRenderTarget) && desc.pixelFormat != MTLPixelFormatDepth32Float &&
+        desc.pixelFormat != MTLPixelFormatDepth32Float_Stencil8 && desc.pixelFormat != MTLPixelFormatDepth16Unorm &&
+        desc.pixelFormat != MTLPixelFormatDepth24Unorm_Stencil8)
+      desc.usage |= MTLTextureUsageShaderWrite;
+  }
   if (desc.pixelFormat == MTLPixelFormatInvalid) {
     [desc release];
     params->ret = 0;
@@ -2851,6 +2859,7 @@ static NTSTATUS
 _MTLBuffer_updateContents(void *obj) {
   struct unixcall_mtlbuffer_updatecontents *params = obj;
   memcpy((void *)((char *)[(id<MTLBuffer>)params->buffer contents] + params->offset), params->data.ptr, params->length);
+  m4_taa_record_buffer_upload((id<MTLBuffer>)params->buffer, params->offset, params->data.ptr, params->length);
   if ([(id<MTLBuffer>)params->buffer storageMode] == MTLStorageModeManaged)
     [(id<MTLBuffer>)params->buffer didModifyRange:NSMakeRange(params->offset, params->length)];
   return STATUS_SUCCESS;

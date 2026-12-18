@@ -25,6 +25,7 @@
 #include "m4_diag.h"
 #include "m4_rgb32_unpack.h"
 #include "m4_physx_fog.h"
+#include "m4_taa_intercept.h"
 #include "tessera_post.h"
 #include "../../common/metal4_safety.h"
 
@@ -2152,6 +2153,9 @@ d3d11_m4_write_shot_ppm(const char *dir, uint64_t seq, id<MTLBuffer> buf, MTLPix
     }
   }
 
+  if (__builtin_expect(final && presents_n > 0 && m4_taa_enabled(), 0))
+    m4_taa_on_frame_present();
+
   if (__builtin_expect(final && presents_n > 0 && m4_physx_fog_enabled(), 0)) {
     id<MTLDrawable> dr = presents_buf[0].drawable;
     if ([dr conformsToProtocol:@protocol(CAMetalDrawable)]) {
@@ -2711,11 +2715,18 @@ resource_id(id<MTLTexture> t) {
   } cur_rast;
   BOOL obj_bound, mesh_bound;
   struct d3d11_m4_track trk;
+  M4TaaPassState taa_st;
+  M4TaaJob taa_job;
+  BOOL taa_pending;
 }
 @end
 
 @implementation D3D11M4RenderEncoder
 - (void)dealloc {
+  if (taa_pending) {
+    m4_taa_release_job(&taa_job);
+    taa_pending = NO;
+  }
   [enc release];
   [cb release];
   atomic_fetch_sub_explicit(&g_stat_live_encoders, 1, memory_order_release);
@@ -2817,6 +2828,7 @@ d3d11_m4_cb_render_encoder(id obj, const struct WMTRenderPassInfo *info) {
     d.storeAction = (MTLStoreAction)info->depth.store_action;
     cb_use_res(cb, (id)info->depth.texture);
     m4_physx_fog_track_depth((id<MTLTexture>)info->depth.texture, (MTLStoreAction)info->depth.store_action);
+    m4_taa_track_depth((id<MTLTexture>)info->depth.texture, (MTLStoreAction)info->depth.store_action);
   }
   if (info->stencil.texture) {
     MTLRenderPassStencilAttachmentDescriptor *s = rpd.stencilAttachment;
@@ -2866,6 +2878,8 @@ d3d11_m4_cb_render_encoder(id obj, const struct WMTRenderPassInfo *info) {
     slot->fragment_table = make_table(dev, 31, 128);
   [e->enc setArgumentTable:slot->vertex_table atStages:MTLRenderStageVertex];
   [e->enc setArgumentTable:slot->fragment_table atStages:MTLRenderStageFragment | MTLRenderStageTile];
+  if (__builtin_expect(m4_taa_enabled(), 0))
+    m4_taa_pass_begin(&e->taa_st, (id<MTLTexture>)info->colors[0].texture, info->depth.texture != 0);
   return [e autorelease];
 }
 
@@ -2946,11 +2960,15 @@ d3d11_m4_render_encode(id obj, const struct wmtcmd_base *next) {
                             NULL);
       e->frag_base[b->index] = gaddr;
       render_set_frag_addr(e, slot->fragment_table, b->index, gaddr ? gaddr + b->offset : 0);
+      if (__builtin_expect(m4_taa_enabled(), 0))
+        m4_taa_pass_set_frag_buf(&e->taa_st, b->index, (id<MTLBuffer>)b->buffer, b->offset);
       break;
     }
     case WMTRenderCommandSetFragmentBufferOffset: {
       const struct wmtcmd_render_setbufferoffset *b = (const void *)next;
       render_set_frag_addr(e, slot->fragment_table, b->index, e->frag_base[b->index] + b->offset);
+      if (__builtin_expect(m4_taa_enabled(), 0))
+        m4_taa_pass_set_frag_buf_offset(&e->taa_st, b->index, b->offset);
       break;
     }
     case WMTRenderCommandSetMeshBuffer: {
@@ -2987,6 +3005,8 @@ d3d11_m4_render_encode(id obj, const struct wmtcmd_base *next) {
       const struct wmtcmd_render_setbytes *b = (const void *)next;
       MTLGPUAddress a = [e->cb bumpAllocate:b->bytes.ptr length:b->length];
       render_set_frag_addr(e, slot->fragment_table, b->index, a);
+      if (__builtin_expect(m4_taa_enabled(), 0))
+        m4_taa_pass_set_frag_bytes(&e->taa_st, b->index, b->bytes.ptr, b->length);
       break;
     }
     case WMTRenderCommandSetFragmentTexture: {
@@ -2995,6 +3015,8 @@ d3d11_m4_render_encode(id obj, const struct wmtcmd_base *next) {
       consume_resource_meta(e->cb, (id<MTL4CommandEncoder>)encoder, &e->trk, (id)t->texture, MTLStageFragment, NO, NULL, NULL,
                             &rid);
       render_set_frag_tex(e, slot->fragment_table, t->index, rid);
+      if (__builtin_expect(m4_taa_enabled(), 0))
+        m4_taa_pass_set_frag_tex(&e->taa_st, t->index, (id<MTLTexture>)t->texture);
       break;
     }
     case WMTRenderCommandSetRasterizerState: {
@@ -3098,6 +3120,11 @@ d3d11_m4_render_encode(id obj, const struct wmtcmd_base *next) {
     }
     case WMTRenderCommandDraw: {
       const struct wmtcmd_render_draw *d = (const void *)next;
+      if (__builtin_expect(m4_taa_enabled(), 0) &&
+          m4_taa_try_intercept_draw(&e->taa_st, d->vertex_count, d->instance_count, &e->taa_job)) {
+        e->taa_pending = YES;
+        break;
+      }
       [encoder drawPrimitives:(MTLPrimitiveType)d->primitive_type
                   vertexStart:d->vertex_start
                   vertexCount:d->vertex_count
@@ -3107,6 +3134,11 @@ d3d11_m4_render_encode(id obj, const struct wmtcmd_base *next) {
     }
     case WMTRenderCommandDrawIndexed: {
       const struct wmtcmd_render_draw_indexed *d = (const void *)next;
+      if (__builtin_expect(m4_taa_enabled(), 0) &&
+          m4_taa_try_intercept_draw(&e->taa_st, d->index_count, d->instance_count, &e->taa_job)) {
+        e->taa_pending = YES;
+        break;
+      }
       MTLGPUAddress ib_addr = 0;
       NSUInteger ib_len = 0;
       consume_resource_meta(e->cb, (id<MTL4CommandEncoder>)encoder, &e->trk, (id)d->index_buffer, MTLStageVertex, NO, &ib_addr,
@@ -3861,6 +3893,12 @@ d3d11_m4_encoder_end(id obj) {
     D3D11M4RenderEncoder *e = (D3D11M4RenderEncoder *)obj;
     [e->enc endEncoding];
     [e->cb->queue commitPending:&e->trk];
+    if (__builtin_expect(e->taa_pending, 0)) {
+      D3D11M4State *ms = d3d11_m4_state(e->cb->queue->device);
+      m4_taa_execute_job(e->cb->queue->device, ms->compiler, e->cb->cb, &e->taa_job, (M4TaaUseResFn)cb_use_res, e->cb);
+      m4_taa_release_job(&e->taa_job);
+      e->taa_pending = NO;
+    }
     return;
   }
   D3D11M4ComputeEncoder *e = (D3D11M4ComputeEncoder *)obj;
@@ -3945,6 +3983,9 @@ d3d11_m4_cb_encode_scaler(id obj, id scaler) {
 
   if ([(id<MTLFXSpatialScalerBase>)scaler fence]) {
     [c prepareEncoder];
+    if (__builtin_expect(m4_taa_fsr4_for_scaler_enabled(), 0) &&
+        m4_taa_try_fsr4_for_scaler(q->device, c->cb, scaler, (M4TaaUseResFn)cb_use_res, c))
+      return;
     cb_use_scaler_resources(c, scaler);
     [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:c->cb];
     return;
@@ -3959,8 +4000,11 @@ d3d11_m4_cb_encode_scaler(id obj, id scaler) {
   [q->queue waitForEvent:q->order value:v];
   [c beginSegment];
   c->segment_has_work = YES;
-  cb_use_scaler_resources(c, scaler);
-  [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:c->cb];
+  if (__builtin_expect(!m4_taa_fsr4_for_scaler_enabled() ||
+                       !m4_taa_try_fsr4_for_scaler(q->device, c->cb, scaler, (M4TaaUseResFn)cb_use_res, c), 1)) {
+    cb_use_scaler_resources(c, scaler);
+    [(id<MTL4FXTemporalScaler>)scaler encodeToCommandBuffer:c->cb];
+  }
   [c closeSegment:NO];
   v = ++q->order_value;
   [q->queue signalEvent:q->order value:v];

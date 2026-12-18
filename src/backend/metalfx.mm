@@ -1,5 +1,6 @@
 #include "backend.hpp"
 #include "dxmfsr.hpp"
+#include "fsr4_lite.hpp"
 #include "metalfx_async.hpp"
 #include "mv_convert.hpp"
 #import <MetalFX/MetalFX.h>
@@ -195,7 +196,10 @@ MetalfxReplayResult metalfx_encode_upscale(
   const float scale_ratio = (float)out_w / (float)std::max<NSUInteger>(1, in_w);
 
   const bool is_native_dlaa = (in_w == out_w && in_h == out_h);
+  const bool want_m3_bridge = run_m3_bridge != nil && use_m3_mfx_bridge(d);
+  const bool want_fsr4_lite = !want_m3_bridge && fsr4_lite_requested();
   const bool sr_on = live_value("D3D12MTL_MFX_SR", 1.0) > 0.0 &&
+                     (!want_fsr4_lite || live_value("D3D12MTL_FSR4_WITH_SR", 0.0) > 0.0) &&
                      (!is_native_dlaa || live_value("D3D12MTL_MFX_DLAA_SR", 0.0) > 0.0);
   float sr_crisp = (float)live_value("D3D12MTL_MFX_CRISP", 0.5);
   float sr_nn = (float)live_value("D3D12MTL_MFX_NN", 1.0);
@@ -218,7 +222,6 @@ MetalfxReplayResult metalfx_encode_upscale(
   static id<MTLFence> pre_fences[4];
   static uint32_t pre_fence_slot = 0;
 
-  const bool want_m3_bridge = run_m3_bridge != nil && use_m3_mfx_bridge(d);
   bool used_m3_bridge = false;
   id<MTLFence> cur_fence = nil;
   bool cur_fence_signaled = false;
@@ -351,8 +354,54 @@ MetalfxReplayResult metalfx_encode_upscale(
     return h;
   }();
 
+  bool used_fsr4_lite = false;
   bool used_dxmfsr = false;
-  if (!want_m3_bridge && live_value("D3D12MTL_DXMFSR", 1.0) > 0.0) {
+  if (want_fsr4_lite) {
+    Fsr4LiteFrame f4;
+    f4.owner = fsr_owner;
+    f4.color = mfx_color;
+    f4.depth = depth;
+    f4.motion = motion;
+    f4.output = mfx_dst;
+    f4.exposure = auto_exposure ? nil : exposure;
+    f4.in_w = (uint32_t)in_w;
+    f4.in_h = (uint32_t)in_h;
+    f4.out_w = (uint32_t)out_w;
+    f4.out_h = (uint32_t)out_h;
+    f4.max_in_w = (uint32_t)max_in_w;
+    f4.max_in_h = (uint32_t)max_in_h;
+    f4.col_ox = (uint32_t)mfx_color_ox;
+    f4.col_oy = (uint32_t)mfx_color_oy;
+    f4.dep_ox = (uint32_t)depth_off_x;
+    f4.dep_oy = (uint32_t)depth_off_y;
+    f4.mv_ox = (uint32_t)mv_off_x;
+    f4.mv_oy = (uint32_t)mv_off_y;
+    f4.out_ox = (uint32_t)mfx_dst_ox;
+    f4.out_oy = (uint32_t)mfx_dst_oy;
+    f4.jitter_x = c->jitter_x;
+    f4.jitter_y = c->jitter_y;
+    f4.mv_scale_x = c->mv_scale_x;
+    f4.mv_scale_y = c->mv_scale_y;
+    f4.pre_exposure = c->pre_exposure;
+    f4.reset = (c->flags & D3DMTL_MFX_RESET) != 0;
+    f4.depth_reversed = (c->flags & D3DMTL_MFX_DEPTH_REVERSED) != 0;
+    f4.jittered_mv = key.jmv;
+    f4.output_res_mv = key.dmv;
+    f4.auto_exposure = key.ae;
+    id<MTLFence> pre_f = nil;
+    if (!cur_fence_signaled) {
+      std::lock_guard<std::mutex> g(lock);
+      for (int fi = 0; fi < 4; fi++)
+        if (!pre_fences[fi]) pre_fences[fi] = [d->mtl newFence];
+      pre_f = pre_fences[pre_fence_slot++ & 3u];
+    }
+    if (pre_f) signal_fence(pre_f);
+    used_fsr4_lite = fsr4_lite_encode(d, cb, pre_f, f4);
+    if (used_fsr4_lite) res.extra_encoders++;
+  }
+  if (!used_fsr4_lite) fsr4_lite_invalidate_owner(d, fsr_owner);
+
+  if (!want_m3_bridge && !used_fsr4_lite && live_value("D3D12MTL_DXMFSR", 1.0) > 0.0) {
     DxmFsrFrame ff;
     ff.owner = fsr_owner;
     ff.color = mfx_color;
@@ -439,7 +488,7 @@ MetalfxReplayResult metalfx_encode_upscale(
     }
   }
 
-  if (!used_m3_bridge && !used_dxmfsr) {
+  if (!used_m3_bridge && !used_dxmfsr && !used_fsr4_lite) {
     MfxAsyncKey akey{(uint64_t)key.cf, (uint64_t)key.df, (uint64_t)key.mf, (uint64_t)key.rf, (uint64_t)key.of,
                      (uint64_t)key.iw, (uint64_t)key.ih, (uint64_t)key.ow, (uint64_t)key.oh,
                      key.ae, key.dmv, key.jmv};
@@ -480,9 +529,9 @@ MetalfxReplayResult metalfx_encode_upscale(
   }
   if (fg_capture_enabled())
     fg_capture_record_upscale(d, q, cb, c, depth, motion, in_w, in_h, out_w, out_h);
-  if (mark_ts) mark_ts(used_dxmfsr ? "DXM-FSR upscale" : (used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale"));
+  if (mark_ts) mark_ts(used_fsr4_lite ? "FSR 4.1.2 Lite upscale" : (used_dxmfsr ? "DXM-FSR upscale" : (used_m3_bridge ? "MetalFX upscale (M3 bridge)" : "MetalFX upscale")));
   res.encoded = true;
-  if (!used_dxmfsr) res.extra_encoders += 1;
+  if (!used_dxmfsr && !used_fsr4_lite) res.extra_encoders += 1;
   if (cnn && cnn_sc && cur_mfx) {
     const bool use_v2 = sr_nn > 0.0f && sr_next >= 2 && cnn->pso_v2_ctx && cnn->pso_v2_tnr &&
                         cnn->weights_v2_ctx && cnn->weights_v2_tnr && cnn_sc->v2_ctx &&
