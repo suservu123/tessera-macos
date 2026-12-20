@@ -54,6 +54,13 @@ configure_ue_engine_ini() {
         fi
         [ "$ue_sig" != "v2:" ] && printf '%s\n%s\n' "$ue_sig" "$ue5" > "$ue_cache"
     fi
+    # ROV ordering is per raster pixel. Keep this experiment opt-in per game.
+    if [ "$ue5" = 1 ] && [ "${mode:-}" = dx12 ] && [ "${D3D12METAL_NANITE:-1}" = 1 ]; then
+        case "${D3D12METAL_NANITE_ROV:-}" in
+            1) export D3D12MTL_A64_ROV=1 D3D12MTL_A64_FBF=0 ;;
+            0) export D3D12MTL_A64_ROV=0 ;;
+        esac
+    fi
     # UE4 games start in D3D11 unless asked (Lies of P): D3D12 needs -dx12 on their command line.
     if [ "$ue5" = 0 ]; then
         case " $* " in *" -dx12 "*|*" -dx11 "*|*" -d3d12 "*) ;; *) extra+=(-dx12) ;; esac

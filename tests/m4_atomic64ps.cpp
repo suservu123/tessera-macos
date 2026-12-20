@@ -3,6 +3,9 @@
 #include "atomic64ps_vs.h"
 
 #include <cstdlib>
+#include <algorithm>
+#include <chrono>
+#include <vector>
 
 static uint32_t hash32(uint32_t x) {
   x ^= x >> 16; x *= 0x7feb352du; x ^= x >> 15; x *= 0x846ca68bu; x ^= x >> 16;
@@ -10,7 +13,9 @@ static uint32_t hash32(uint32_t x) {
 }
 
 int main() {
-  const UINT W = 16, H = 8, N = 64;
+  const bool bench = std::getenv("D3D12MTL_BENCH_A64_PS") != nullptr;
+  const UINT W = bench ? 512 : 16, H = bench ? 288 : 8, N = bench ? 16 : 64;
+  std::vector<double> elapsed;
   Gpu g;
   HR(g.init());
   D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
@@ -48,7 +53,7 @@ int main() {
   g.dev->GetCopyableFootprints(&td, 0, 1, 0, &fp, nullptr, nullptr, &total);
   ID3D12Resource *readback = make_buffer(g.dev, D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
 
-  uint64_t want[W * H] = {};
+  std::vector<uint64_t> want(W * H);
   for (uint32_t i = 0; i < N; i++)
     for (uint32_t y = 0; y < H; y++)
       for (uint32_t x = 0; x < W; x++) {
@@ -58,6 +63,7 @@ int main() {
   UINT bad_px = 0, bad_hi = 0;
   uint64_t first_bad = 0, first_want = 0;
   for (int run = 0; run < 20; run++) {
+    const auto start = std::chrono::steady_clock::now();
     g.begin();
     ID3D12DescriptorHeap *heaps[] = {heap};
     g.list->SetDescriptorHeaps(1, heaps);
@@ -86,6 +92,8 @@ int main() {
     b = transition(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g.list->ResourceBarrier(1, &b);
     g.submit_and_wait();
+    if (bench && run >= 4)
+      elapsed.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
     uint8_t *m = nullptr;
     HR(readback->Map(0, nullptr, (void **)&m));
     for (UINT y = 0; y < H; y++)
@@ -100,7 +108,13 @@ int main() {
       }
     readback->Unmap(0, nullptr);
   }
-  CHECK(bad_hi == 0, "pixel-shader 64-bit InterlockedMax, high word (depth), 20 runs x 128 pixels: %u wrong", bad_hi);
+  if (bench) {
+    std::sort(elapsed.begin(), elapsed.end());
+    const size_t mid = elapsed.size() / 2;
+    printf("A64PS %ux%u x%u median_ms=%.4f bad64=%u bad_depth=%u\n",
+           W, H, N, (elapsed[mid - 1] + elapsed[mid]) / 2, bad_px, bad_hi);
+  }
+  CHECK(bad_hi == 0, "pixel-shader 64-bit InterlockedMax, high word (depth), 20 runs x %u pixels: %u wrong", W * H, bad_hi);
   const bool rov = getenv("D3D12MTL_A64_ROV") && getenv("D3D12MTL_A64_ROV")[0] != '0';
   const bool fbf = getenv("D3D12MTL_A64_FBF") && getenv("D3D12MTL_A64_FBF")[0] != '0';
   if (rov || fbf)

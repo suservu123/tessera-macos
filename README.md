@@ -223,6 +223,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"). Place `-dxm-…` fla
 | Flag | Effect |
 |---|---|
 | `-dxm-no-nanite` / `-dxm-nanite` | Disables / enables UE5 Nanite (default on; emulated 64-bit atomics on M1/M2). |
+| `-dxm-nanite-rov` / `-dxm-no-nanite-rov` | Experimental UE5 DX12 per-game switch for emulated 64-bit pixel atomics with Nanite enabled. ROV disables FBF and affects all eligible pixel shaders in the process. Remove the flag if geometry flickers or performance drops. |
 | `-dxm-nanite-edge=N` | Sets `r.Nanite.MaxPixelsPerEdge` (default `2` on M1; `1` = UE default). |
 | `-dxm-fast-shadows` / `-dxm-no-fast-shadows` | Cascaded Shadow Maps (`CSM`) / Virtual Shadow Maps (`VSM`, default). |
 | `-dxm-gi=game` / `-dxm-lumen` / `-dxm-no-lumen` | Game's own GI (default) / lightweight Lumen / SSGI + SSR. |

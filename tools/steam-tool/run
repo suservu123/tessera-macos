@@ -166,6 +166,8 @@ for a in "$@"; do
         -dxm-sr-next=*) export D3D12MTL_MFX_NEXT=${a#-dxm-sr-next=} ;;
         -dxm-sr-v5) export D3D12MTL_MFX_NEXT=0 ;;
         -dxm-sr-temporal=*) export D3D12MTL_MFX_TEMPORAL=${a#-dxm-sr-temporal=} ;;
+        -dxm-nanite-rov) D3D12METAL_NANITE_ROV=1 ;;
+        -dxm-no-nanite-rov) D3D12METAL_NANITE_ROV=0 ;;
         -dxm-nanite) D3D12METAL_NANITE=1 ;;
         -dxm-no-nanite) D3D12METAL_NANITE=0 ;;
         -dxm-nanite-edge=*) D3D12METAL_NANITE_EDGE=${a#-dxm-nanite-edge=} ;;

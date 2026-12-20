@@ -4106,3 +4106,19 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
 - Defaulted `D3D12METAL_CAPTURE=0` in `tools/steam-tool/run` (`CaptureDisplaysForFullscreen=n`) so stalled fullscreen windows stay at `NSStatusWindowLevel + 1` rather than locking macOS behind `CGShieldingWindowLevel + 1` (`-dxm-capture` opts in).
 - Probed all 12 `BC1..BC7 → RG32Uint/RGBA32Uint` view pairs on M1 Pro (all 12/12 abort on `newTextureViewWithPixelFormat:` and silently corrupt `MTLTextureViewPool`), enabled `bc_cast_shadow` unconditionally for all matching BC→uncompressed views with per-resource `D3DMTL_BARRIER_BC_UAV` barrier tagging (`0` `BIF0` faults / `0` `gpuEvent-wine` on Expedition 33).
 
+
+### 2026-12-20 — Apple7 per-game ROV experiment
+Compared the texture ROV approach in MRFOX1230/ue5-d3dmetal-apple7 (f8bb689)
+with our existing raw-buffer ROV path. No external code imported.
+Use -dxm-nanite-rov in detected UE5 DX12 games only. The setting is process-wide:
+ROV orders same-pixel fragments, so check for artifacts with scattered UAV writes.
+No default change. The shader cache already distinguishes ROV from default.
+
+On M1 Pro, run build/m4_atomic64ps with D3D12MTL_BENCH_A64_PS=1,
+D3D12MTL_ATOMIC64=1, D3D12MTL_ATOMIC64_EMU=1, D3D12MTL_NO_SHADER_CACHE=1,
+D3D12MTL_DXCOMPILER_PATH=build/dxc/lib/libdxcompiler.dylib and
+D3D12MTL_A64_ROV in order 0 1 1 0 0 1. At 512x288 x16, wall time from
+command recording through readback copy and fence wait (4 warmups, 16 timed):
+default medians 1.0041/1.0474/0.9029 ms, ROV 0.7500/0.7405/0.7738 ms.
+Across all 20 iterations per run, default had 353/234/259 low-word mismatches,
+ROV had zero. Both had zero depth mismatches. Synthetic only, no game FPS data.
