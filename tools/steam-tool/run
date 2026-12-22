@@ -87,6 +87,7 @@ verb=${1:-}; shift || true
 #   -dxm-anr-scale=<0.25..1>             FG network scale as a fraction of output (default 1.0 DXM-FG Next, 0.8 legacy ANR)
 #   -dxm-no-sharpen / -dxm-sharpen=N     Unreal: sharpening after the upscale (default 0.5)
 #   -dxm-nanite / -dxm-no-nanite         UE5 Nanite on (default; 64-bit atomics emulated on M1/M2) / off
+#   -dxm-no-nanite-rov                   UE5: Nanite's emulated pixel atomics without ROV ordering (on by default)
 #   -dxm-nanite-edge=<N>                 r.Nanite.MaxPixelsPerEdge (default 2 on M1: +3 % in Expedition 33; 1 = UE default)
 #   -dxm-wpo-bias=<N>                    UE5 VSM clipmap WPO disable distance LOD bias (default 1; 3 = UE default)
 #   -dxm-fast-shadows / -dxm-no-fast-shadows   UE5 cascaded shadow maps / virtual shadow maps (default)

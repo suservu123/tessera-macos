@@ -4110,9 +4110,9 @@ Implemented Waves `P0`, `P1.1–P1.3`, `P1.5–P1.7`, `P2.8`, and Wine patches `
 ### 2026-12-20 — Apple7 per-game ROV experiment
 Compared the texture ROV approach in MRFOX1230/ue5-d3dmetal-apple7 (f8bb689)
 with our existing raw-buffer ROV path. No external code imported.
-Use -dxm-nanite-rov in detected UE5 DX12 games only. The setting is process-wide:
+On by default since 2026-12-22 in detected UE5 DX12 games (-dxm-no-nanite-rov turns it off). Process-wide:
 ROV orders same-pixel fragments, so check for artifacts with scattered UAV writes.
-No default change. The shader cache already distinguishes ROV from default.
+The shader cache already distinguishes ROV from default.
 
 On M1 Pro, run build/m4_atomic64ps with D3D12MTL_BENCH_A64_PS=1,
 D3D12MTL_ATOMIC64=1, D3D12MTL_ATOMIC64_EMU=1, D3D12MTL_NO_SHADER_CACHE=1,
@@ -4121,4 +4121,6 @@ D3D12MTL_A64_ROV in order 0 1 1 0 0 1. At 512x288 x16, wall time from
 command recording through readback copy and fence wait (4 warmups, 16 timed):
 default medians 1.0041/1.0474/0.9029 ms, ROV 0.7500/0.7405/0.7738 ms.
 Across all 20 iterations per run, default had 353/234/259 low-word mismatches,
-ROV had zero. Both had zero depth mismatches. Synthetic only, no game FPS data.
+ROV had zero. Both had zero depth mismatches.
+In Expedition 33 (2026-12-22, loaded save, standing still, 1728x1117, on battery, one 50 s run each):
+off 13.2-13.8 fps, on 13.4-13.9 fps, no GPU error, no visible artifact. A correctness change, not a speed one.
