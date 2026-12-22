@@ -2,6 +2,7 @@
 #include "diag_capture.hpp"
 #include "ps_rootconst_spec.hpp"
 #include "memory_keeper.hpp"
+#include "dxm_warp.hpp"
 #include "pso_batch_promote.hpp"
 #include "dead_draw_elide.hpp"
 #include "rt_pool.hpp"
@@ -12167,6 +12168,7 @@ extern "C" uint32_t d3d12mtl_backend_call(uint32_t code, void *params) {
       feedback_device_cleanup(d);
       vrs_device_cleanup(d);
       tess_ref_device_cleanup(d);
+      dxm_warp_destroy_device(d);
       memory_keeper_destroy_device(d);
       rt_pool_shutdown_device(d);
       delete d;

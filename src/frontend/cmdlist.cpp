@@ -2178,6 +2178,7 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     c->far_plane = f->far_plane;
     c->fov_y = f->fov_y;
     c->flags = f->flags;
+    memcpy(c->clip_to_prev, f->clip_to_prev, sizeof(c->clip_to_prev));
     return S_OK;
   }
   if (guid != kRecord) return ComObject::SetPrivateData(guid, size, data);

@@ -654,6 +654,7 @@ struct d3dmtl_cmd_metalfx_fg_prepare {
   float frame_time_ms, near_plane, far_plane, fov_y;
   uint32_t flags;
   uint32_t pad;
+  float clip_to_prev[16];
 };
 
 struct d3dmtl_cmd_metalfx_upscale {

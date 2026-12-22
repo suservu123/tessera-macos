@@ -138,6 +138,7 @@ Cách dùng: chuột phải vào game → **Properties** → **General** → **L
 | `-dxm-fg` | Bật frame gen ANR cho game không có frame gen (như Elden Ring): chuyển động được ước lượng từ chính khung hình. Khung tạo thêm mềm hơn; HUD đứng yên được giữ nguyên từ khung thật, chỉ chữ HUD đang chạy có thể nhòe. Elden Ring: 32 → 56,8 fps (2x) / 79,6 (3x). Không dùng chung với `-dxm-upscale` |
 | `-dxm-upscale` | Cho game không có upscale: chọn độ phân giải thấp hơn màn hình trong game, MetalFX (spatial) phóng lên bằng cửa sổ rồi qua DXM-SR của mình cho nét (`-dxm-no-sr` để tắt), không đổi chế độ màn hình. Elden Ring 1168x755: 36,8 fps (1728x1117: ~32). Chuột có thể lệch menu ở game không tự co giãn chuột |
 | `-dxm-low-latency` | Chỉ cho tối đa 1 khung chờ trên GPU (giảm trễ khoảng 2 ms; Unreal vốn đã giữ hàng đợi ngắn) |
+| `-dxm-warp` | DXM-Warp (kiểu Reflex 2, mặc định tắt): ngay trước khi hiện, khung hình được dịch theo hướng chuột mới nhất, HUD đứng yên. Cần bật DLSS Frame Generation trong game và dùng chuột/trackpad (tay cầm thì không có tác dụng) |
 | `-dxm-allow-tearing` | Theo đúng VSync tắt của game (sẽ xé hình khi toàn màn hình). Mặc định luôn đồng bộ màn hình, không xé hình |
 | `-dxm-no-mouselook` | Tắt chế độ chuột kiểu Recall (mặc định: game nhận chuyển động chuột trực tiếp khi ẩn con trỏ; lần đầu macOS có thể hỏi quyền Input Monitoring) |
 | `-dxm-no-capture` | Tắt chế độ chiếm màn hình khi game toàn màn hình (mặc định bật: macOS đưa thẳng khung hình ra màn hình; khi tắt, WindowServer phải ghép hình và tốn ~22 % GPU, E33 còn 30 thay vì 36.5 fps) |

@@ -3,6 +3,7 @@
 #include "present_internal.hpp"
 #include "anr_runtime.hpp"
 #include "dxm_fg_next.hpp"
+#include "dxm_warp.hpp"
 #include "fg_pacer.hpp"
 #include <algorithm>
 #include <chrono>
@@ -1584,6 +1585,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
     auto ll_tot_ref = S->ll_total_ms;
     const double t_submit = CACurrentMediaTime();
     const double t_input = (S->last_frame_input_t > 0.0 && S->last_frame_input_t <= t_submit) ? S->last_frame_input_t : t_submit;
+    const WarpFrame warp = dxm_warp_begin(p.clip_to_prev, depth_rev, do_prime, src, depth, f.hudless, rw, rh, t_input);
     A->pending_jobs.fetch_add(1, std::memory_order_acq_rel);
     dispatch_async(A->worker, ^{
       const int rem_pending = std::max(0, A->pending_jobs.fetch_sub(1, std::memory_order_acq_rel) - 1);
@@ -1613,6 +1615,7 @@ static bool anr_fg_present(SwapChain *S, Queue *q, id<MTLTexture> src, const FgF
         id<MTL4CommandBuffer> pcb = [d->mtl newCommandBuffer];
         [pcb beginCommandBufferWithAllocator:pa];
         if (id<MTLResidencySet> rs = S->layer.residencySet) [pcb useResidencySet:rs];
+        tex = dxm_warp_apply(d, pcb, tex, A->real_copy[set_idx], warp);
         if (S->up_active) {
           tex = upscale_encode(S, q, pcb, tex);
           id<MTL4ComputeCommandEncoder> be = [pcb computeCommandEncoder];

@@ -215,6 +215,7 @@ Steam on macOS blocks `VAR=val %command%` ("OS Error 260"). Place `-dxm-…` fla
 | `-dxm-no-hdr` | Forces SDR sRGB output even on XDR displays (also restores stock AMD AGS DLL). |
 | `-dxm-retina` | Exposes native 2× Retina resolutions (e.g., `3456×2234`) to the game. |
 | `-dxm-low-latency[=on\|boost\|off]` / `-dxm-no-low-latency` | Forces **Apple Low Latency (`DXM-LL`)** mode (`D3D12MTL_LOW_LATENCY=1\|2\|0`). By default follows in-game **NVIDIA Reflex (`Off` / `On` / `On + Boost`)** live (auto-`On` for games without Reflex). |
+| `-dxm-warp` | **DXM-Warp** (Reflex 2 style, off by default): just before a picture is shown it is shifted to the newest mouse direction; the HUD stays still. Needs DLSS Frame Generation on in the game and a mouse or trackpad (nothing happens with a gamepad). |
 | `-dxm-allow-tearing` | Follows the game's VSync off (display-synced by default). |
 | `-dxm-no-capture` | Keeps fullscreen windows composited by WindowServer instead of Direct-to-Display capture. |
 

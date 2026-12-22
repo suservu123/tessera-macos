@@ -473,6 +473,7 @@ Result evaluate_fg(ID3D12GraphicsCommandList *list, Params *p, uint64_t n) {
   fp.far_plane = 1.0f;
   fp.fov_y = p->f("DLSSG.CameraFOV", 1.0f);
   if (fp.fov_y > 6.3f) fp.fov_y *= 3.14159265f / 180.0f;
+  if (const void *m = p->p("DLSSG.ClipToPrevClip")) memcpy(fp.clip_to_prev, m, sizeof(fp.clip_to_prev));
   const bool ok = list->SetPrivateData(kFgGuid, sizeof(fp), &fp) == S_OK;
   if (!ok) copy_whole(list, interp, bb);
   if (n < 2 || n % 600 == 0)

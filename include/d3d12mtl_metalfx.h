@@ -35,6 +35,7 @@ struct d3dmtl_metalfx_fg_params {
   uint32_t render_w, render_h;
   float jitter_x, jitter_y, mv_scale_x, mv_scale_y;
   float frame_time_ms, near_plane, far_plane, fov_y;
+  float clip_to_prev[16];
 };
 
 #define D3DMTL_METALFX_DENOISE_GUID_INIT {0x6d4e2f95, 0x3b7a, 0x4c55, {0x9e, 0x1d, 0x0a, 0x8f, 0x3c, 0x2b, 0x7d, 0x10}}

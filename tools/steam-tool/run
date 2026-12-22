@@ -76,6 +76,7 @@ verb=${1:-}; shift || true
 #   -dxm-diag[=full]                     toggleable scene diagnostic capture via Option+D / F10 (saves to ~/Desktop/tessera-diag)
 #   -dxm-diag-dir=<path>                 override diagnostic capture output directory
 #   -dxm-physx-fog[=0.2..2.0] / -dxm-no-physx-fog  Metal 4 depth-aware volumetric ground fog & interactive smoke wake (Option+F live toggle)
+#   -dxm-warp                            DLSS Frame Generation games: shift each picture to the newest mouse direction (D3D12MTL_WARP=1)
 #   -dxm-low-latency                     at most 1 presented frame queued on the GPU (D3D12MTL_MAX_FRAME_LATENCY=1)
 #   -dxm-allow-tearing                   follow the game's VSync off (tears in full screen; synced by default)
 #   -dxm-no-mouselook                    Wine warps the pointer as before (no raw mouse mouselook)
@@ -225,6 +226,7 @@ for a in "$@"; do
         -dxm-low-latency=off|-dxm-low-latency=0|-dxm-no-low-latency)
             export D3D12MTL_LOW_LATENCY=0
             ;;
+        -dxm-warp) export D3D12MTL_WARP=1 ;;
         -dxm-allow-tearing) export D3D12MTL_ALLOW_TEARING=1 ;;
         -dxm-mouselook) D3D12METAL_MOUSELOOK=1 ;;
         -dxm-no-hud) D3D12METAL_HUD=0 ;;
@@ -1220,6 +1222,11 @@ PYEOF
             if [ "$need_hags" = 1 ]; then
                 WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
                     reg add 'HKLM\System\CurrentControlSet\Control\GraphicsDrivers' /v HwSchMode /t REG_DWORD /d 2 /f >/dev/null 2>&1
+            fi
+            # NVIDIA's NGX loader finds nvngx.dll through this value only (without it a freshly installed game has no DLSS).
+            if [ "${dlss_active:-0}" = 1 ] && [ -f "$compat/pfx/system.reg" ] && ! grep -q '^"FullPath"="C:\\\\windows\\\\system32"' "$compat/pfx/system.reg"; then
+                WINEPREFIX="$compat/pfx" WINEDEBUG=-all "${WINE_INSTALL:-$STOCK}/bin/wine" \
+                    reg add 'HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore' /v FullPath /t REG_SZ /d 'C:\windows\system32' /f >/dev/null 2>&1
             fi
             # Wine's services.exe defaults service_pipe_timeout to 10 s (vs Windows' 30 s) and reads
             # ServicesPipeTimeout as REG_SZ (programs/services/services.c). Packed/obfuscated services

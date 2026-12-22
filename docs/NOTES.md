@@ -4139,3 +4139,17 @@ In the game: 7 hangs in 13 starts before, 0 in 12 after.
 Not held: resources reached only through descriptors or GPU addresses.
 The fault log also walks frames on Wine's own syscall stack now. A "STALL: no present for 6 s" line during the first
 10 s of a start is normal loading; a hang is no `fps:` line after 45 s.
+
+## 2026-12-22: DXM-Warp (Reflex 2 style late warp), `-dxm-warp`, off by default
+- `src/backend/dxm_warp.*`: right before each present on the frame-generation path (generated and real pictures) the picture is
+  reprojected with the game's own `DLSSG.ClipToPrevClip` and depth, scaled by how far the mouse moved since that frame's input.
+  The scale is learned per game: camera shift per frame is fitted against mouse motion with a lag of 0-2 frames; below 80 % explained
+  (gamepad, cutscene) nothing is moved. Pixels where the back buffer differs from the HUD-less picture stay.
+- `ClipToPrevClip` is row-major for row vectors (checked in Expedition 33: yaw gives `m[12]` = sin * P00, camera translation sits in
+  row 2). Turning right gives a positive centre shift. The game smooths the camera (about x0.38 per frame at 13 fps after the mouse stops).
+- Mouse motion comes from hooking `-[NSApp sendEvent:]` (deltas of moved / dragged events); no macOS permission needed.
+- `tests/m4_dxm_warp.mm`: direction, size, HUD, edges, scene cut, sRGB; 0.53-0.58 ms of GPU per picture at 1728x1117.
+- In Expedition 33 with a forced amount of 0.25: expected 2.8 px, measured 3 px, HUD change 0, no GPU errors. The learned scale with a
+  real mouse was not tested in a game (the Mac was locked; `keysend` moves the mouse inside Wine, past the hook).
+- Expedition 33 had not loaded our `nvngx.dll` since its reinstall on 12-20: the NGX loader needs
+  `HKLM\SOFTWARE\NVIDIA Corporation\Global\NGXCore` `FullPath`. The Steam tool now writes it when DLSS is on.
