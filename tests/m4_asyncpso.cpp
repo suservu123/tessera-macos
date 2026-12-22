@@ -74,6 +74,11 @@ int main() {
   D3D12_RESOURCE_BARRIER t2 = transition(last, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
   g.list->ResourceBarrier(1, &t2);
   g.list->CopyBufferRegion(rb, 0, last, 0, bytes);
+  // AMD's FSR upscaler DLL does this: the recorded list has to keep the objects alive.
+  ULONG left = 0;
+  for (auto *p : psos) left += p->Release();
+  left += init->Release();
+  CHECK(left == 0, "the list's hold does not show in the app's reference count (%u)", (unsigned)left);
   g.submit_and_wait();
   std::vector<uint32_t> want(N), tmp(N);
   for (uint32_t i = 0; i < N; i++) want[i] = i * 2654435761u;
@@ -90,11 +95,9 @@ int main() {
   uint32_t bad = 0;
   for (uint32_t i = 0; i < N; i++) bad += m[i] != want[i];
   rb->Unmap(0, nullptr);
-  CHECK(bad == 0, "%u pipelines used right after creation give the right result (%u of %u wrong)", P, bad, N);
+  CHECK(bad == 0, "%u pipelines and the copy source released between recording and submit give the right result (%u of %u wrong)", P, bad, N);
 
-  for (auto *p : psos) p->Release();
   rb->Release();
-  init->Release();
   b->Release();
   a->Release();
   heap->Release();

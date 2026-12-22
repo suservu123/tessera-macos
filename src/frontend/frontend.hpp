@@ -307,10 +307,23 @@ public:
     sc_hook_ = nullptr;
     refs_.store(0x40000000u, std::memory_order_relaxed);
     destruction_.fire_all();
-    delete this;
+    internal_release();
+  }
+  void internal_addref() { alive_.fetch_add(1u, std::memory_order_relaxed); }
+  void internal_release() {
+    if (alive_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) delete this;
   }
   ULONG STDMETHODCALLTYPE AddRef() override { return sc_hook_ ? sc_hook_->add_ref() : ComObject::AddRef(); }
-  ULONG STDMETHODCALLTYPE Release() override { return sc_hook_ ? sc_hook_->release() : ComObject::Release(); }
+  ULONG STDMETHODCALLTYPE Release() override {
+    if (sc_hook_) return sc_hook_->release();
+    ULONG r = --refs_;
+    if (r == 0) {
+      refs_.store(0x40000000u, std::memory_order_relaxed);
+      destruction_.fire_all();
+      internal_release();
+    }
+    return r;
+  }
   uint64_t atomic_buffer_va() const { return buffer_va_; }
   uint64_t atomic_buffer_size() const { return buffer_size_; }
 
@@ -406,6 +419,7 @@ private:
   [[maybe_unused]] void *write_watch_ptr_ = nullptr;
   uint32_t texture_type_ = 0;
   SwapChainBufferHook *sc_hook_ = nullptr;
+  std::atomic<uint32_t> alive_{1u};
   struct ViewKey {
     uint32_t k[6];
     bool operator==(const ViewKey &o) const {
@@ -696,6 +710,7 @@ public:
       D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE Mode) override;
 
   bool closed() const { return closed_; }
+  void release_held_resources();
   bool has_as_postbuild() const { return has_as_postbuild_; }
   d3dmtl_stream stream() const { return {(uint64_t)(uintptr_t)words_buf_, words_len_ * 8}; }
 
@@ -793,6 +808,12 @@ private:
   uint32_t primitive_ = 3;
   class PipelineState *traced_pso_ = nullptr, *traced_cs_ = nullptr;
   class PipelineState *cur_pso_ = nullptr, *cur_cs_ = nullptr;
+  // AMD's FSR upscaler DLL releases pipelines and resources between recording and ExecuteCommandLists.
+  std::vector<class PipelineState *> held_psos_;
+  void hold_pso(class PipelineState *p);
+  void release_held_psos();
+  std::vector<Resource *> held_res_;
+  void hold(ID3D12Resource *r);
   bool dyn_depth_bias_set_ = false;
   float dyn_depth_bias_ = 0.0f, dyn_depth_bias_clamp_ = 0.0f, dyn_depth_bias_slope_ = 0.0f;
   uint32_t view_instance_mask_ = 0;
@@ -880,6 +901,20 @@ public:
   PipelineState(Device *device, const D3D12_COMPUTE_PIPELINE_STATE_DESC &desc);
   ~PipelineState();
   HRESULT init();
+  // Same split as RootSignature: a command list keeps the object alive without changing the app's reference count.
+  void internal_addref() { alive_.fetch_add(2u, std::memory_order_relaxed); }
+  void internal_release() {
+    if (alive_.fetch_sub(2u, std::memory_order_acq_rel) == 2u) delete this;
+  }
+  ULONG STDMETHODCALLTYPE Release() override {
+    ULONG r = --refs_;
+    if (r == 0) {
+      refs_.store(0x40000000u, std::memory_order_relaxed);
+      destruction_.fire_all();
+      if (alive_.fetch_sub(1u, std::memory_order_acq_rel) == 1u) delete this;
+    }
+    return r;
+  }
   bool is_compute() const { return compute_; }
   bool traced() const { return traced_; }
   bool skipped() const { return skipped_; }
@@ -921,6 +956,7 @@ public:
   void fill(d3dmtl_cmd_set_pso *c) const;
 
 private:
+  std::atomic<uint32_t> alive_{1u};
   HRESULT init_compute();
   RootSignature *embedded_root_signature(std::initializer_list<const D3D12_SHADER_BYTECODE *> shaders,
                                          bool *out_mismatch = nullptr);

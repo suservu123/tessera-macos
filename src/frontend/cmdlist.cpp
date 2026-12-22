@@ -88,7 +88,31 @@ CommandList::~CommandList() {
     alloc_ = nullptr;
   }
   query_stats_destroy_cmdlist(this);
+  release_held_psos();
+  release_held_resources();
   std::free(words_buf_);
+}
+
+void CommandList::hold_pso(PipelineState *p) {
+  p->internal_addref();
+  held_psos_.push_back(p);
+}
+
+void CommandList::release_held_psos() {
+  for (PipelineState *p : held_psos_) p->internal_release();
+  held_psos_.clear();
+}
+
+void CommandList::hold(ID3D12Resource *p) {
+  auto *r = static_cast<Resource *>(p);
+  if (!r || (!held_res_.empty() && held_res_.back() == r)) return;
+  r->internal_addref();
+  held_res_.push_back(r);
+}
+
+void CommandList::release_held_resources() {
+  for (Resource *r : held_res_) r->internal_release();
+  held_res_.clear();
 }
 
 void CommandList::grow_words(size_t min_words) {
@@ -112,6 +136,8 @@ HRESULT STDMETHODCALLTYPE CommandList::Reset(ID3D12CommandAllocator *pAllocator,
     return E_INVALIDARG;
   }
   alloc_ = alloc;
+  release_held_psos();
+  release_held_resources();
   if (words_cap_ > (512u * 1024u)) {
     std::free(words_buf_);
     words_buf_ = nullptr;
@@ -232,10 +258,12 @@ void STDMETHODCALLTYPE CommandList::SetPipelineState(ID3D12PipelineState *pPipel
     op.kind = BundleOpKind::SetPso;
     op.ptr0 = pPipelineState;
     bundle_ops_.push_back(std::move(op));
+    if (pPipelineState) hold_pso(static_cast<PipelineState *>(pPipelineState));
     return;
   }
   if (!pPipelineState) return;
   auto *p = static_cast<PipelineState *>(pPipelineState);
+  if (p != (p->is_compute() ? cur_cs_ : cur_pso_)) hold_pso(p);
   if (p->is_compute()) {
     emit<d3dmtl_cmd_set_compute_pso>(D3DMTL_CMD_SET_COMPUTE_PSO)->pso = p->handle();
     traced_cs_ = p->traced() ? p : nullptr;
@@ -908,6 +936,7 @@ void STDMETHODCALLTYPE CommandList::RSSetShadingRate(D3D12_SHADING_RATE base, co
 }
 
 void STDMETHODCALLTYPE CommandList::RSSetShadingRateImage(ID3D12Resource *img) {
+  hold(img);
   auto *c = emit<d3dmtl_cmd_set_shading_rate_image>(D3DMTL_CMD_SET_SHADING_RATE_IMAGE);
   if (img) {
     auto *r = static_cast<Resource *>(img);
@@ -1106,6 +1135,7 @@ void STDMETHODCALLTYPE CommandList::ResolveQueryData(ID3D12QueryHeap *heap, D3D1
     return;
   }
   if (!n) return;
+  hold(dst);
   const bool occ = !qh->is_timestamp() &&
                    (type == D3D12_QUERY_TYPE_OCCLUSION || type == D3D12_QUERY_TYPE_BINARY_OCCLUSION);
   const bool ts = qh->is_timestamp() && (type == D3D12_QUERY_TYPE_TIMESTAMP);
@@ -1872,6 +1902,8 @@ void STDMETHODCALLTYPE CommandList::CopyBufferRegion(ID3D12Resource *pDst, UINT6
   if (log_ei && bytes <= 4096 && cb_logged++ < 2000)
     D3D12MTL_ERR("copy buffer %p+%llu <- %p+%llu, %llu B (list %p)", (void *)pDst, (unsigned long long)dst_off, (void *)pSrc,
                  (unsigned long long)src_off, (unsigned long long)bytes, (void *)this);
+  hold(pSrc);
+  hold(pDst);
   auto *c = emit<d3dmtl_cmd_copy_buffer>(D3DMTL_CMD_COPY_BUFFER);
   c->src = static_cast<Resource *>(pSrc)->handle();
   c->dst = static_cast<Resource *>(pDst)->handle();
@@ -1895,6 +1927,8 @@ void STDMETHODCALLTYPE CommandList::ResolveSubresourceRegion(ID3D12Resource *pDs
   auto *dst = static_cast<Resource *>(pDst);
   auto *src = static_cast<Resource *>(pSrc);
   if (!dst || !src) { list_error_ = true; return; }
+  hold(src);
+  hold(dst);
   if (mode == D3D12_RESOLVE_MODE_DECODE_SAMPLER_FEEDBACK || mode == D3D12_RESOLVE_MODE_ENCODE_SAMPLER_FEEDBACK) {
     d3dmtl_cmd_resolve_feedback tmp = {};
     if (!fill_resolve_feedback_cmd(&tmp, dst, dst_sub, dx, dy, src, src_sub, rect, format, mode)) {
@@ -1958,6 +1992,8 @@ void STDMETHODCALLTYPE CommandList::CopyTextureRegion(const D3D12_TEXTURE_COPY_L
   if (in_render_pass_) { list_error_ = true; return; }
   auto *dst = static_cast<Resource *>(pDst->pResource);
   auto *src = static_cast<Resource *>(pSrc->pResource);
+  hold(src);
+  hold(dst);
   bool dst_is_buf = pDst->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
   bool src_is_buf = pSrc->Type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
 
@@ -2103,7 +2139,7 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     if (!r || size < sizeof(*r) || r->version != D3DMTL_METALFX_VERSION || !r->color || !r->depth || !r->motion ||
         !r->diffuse_albedo || !r->specular_albedo || !r->normal || !r->roughness || !r->output)
       return E_INVALIDARG;
-    auto h = [](ID3D12Resource *x) { return x ? static_cast<Resource *>(x)->handle() : (d3dmtl_handle)0; };
+    auto h = [this](ID3D12Resource *x) { hold(x); return x ? static_cast<Resource *>(x)->handle() : (d3dmtl_handle)0; };
     auto *c = emit<d3dmtl_cmd_metalfx_denoise>(D3DMTL_CMD_METALFX_DENOISE);
     c->color = h(r->color); c->depth = h(r->depth); c->motion = h(r->motion);
     c->diffuse_albedo = h(r->diffuse_albedo); c->specular_albedo = h(r->specular_albedo);
@@ -2124,6 +2160,9 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
     if (!f || size < sizeof(*f) || f->version != D3DMTL_METALFX_VERSION || !f->depth || !f->motion) return E_INVALIDARG;
     if (f->flags & D3DMTL_MFX_FG_SKIP_TWO) skip_next_presents(2);
     else if (f->flags & D3DMTL_MFX_FG_SKIP_ONE) skip_next_presents(1);
+    hold(f->depth);
+    hold(f->motion);
+    hold(f->hudless);
     auto *c = emit<d3dmtl_cmd_metalfx_fg_prepare>(D3DMTL_CMD_METALFX_FG_PREPARE);
     c->depth = static_cast<Resource *>(f->depth)->handle();
     c->motion = static_cast<Resource *>(f->motion)->handle();
@@ -2148,7 +2187,7 @@ HRESULT STDMETHODCALLTYPE CommandList::SetPrivateData(REFGUID guid, UINT size, c
       !p->color || !p->depth || !p->motion || !p->output)
     return E_INVALIDARG;
   const bool has_v2 = (p->version >= D3DMTL_METALFX_VERSION_2 && size >= sizeof(*p));
-  auto h = [](ID3D12Resource *r) { return r ? static_cast<Resource *>(r)->handle() : (d3dmtl_handle)0; };
+  auto h = [this](ID3D12Resource *r) { hold(r); return r ? static_cast<Resource *>(r)->handle() : (d3dmtl_handle)0; };
   auto *c = emit<d3dmtl_cmd_metalfx_upscale>(D3DMTL_CMD_METALFX_UPSCALE);
   c->color = h(p->color);
   c->depth = h(p->depth);
@@ -2352,6 +2391,7 @@ void CommandList::clear_uav(D3D12_CPU_DESCRIPTOR_HANDLE cpu, ID3D12Resource *res
     D3D12MTL_ERR("ClearUnorderedAccessView: unknown descriptor; not cleared");
     return;
   }
+  hold(r);
   if (r->is_feedback_map()) {
     auto *c = emit<d3dmtl_cmd_clear_uav>(D3DMTL_CMD_CLEAR_UAV);
     c->dst = r->handle();

@@ -737,6 +737,8 @@ __attribute__((noinline)) void STDMETHODCALLTYPE CommandQueue::ExecuteCommandLis
   }
   d3dmtl_queue_submit a = {queue_, (uint64_t)(uintptr_t)streams, n, 0};
   backend_call(D3DMTL_CALL_QUEUE_SUBMIT, &a);
+  // The backend has replayed the streams and its graves wait for the GPU from here on.
+  for (UINT i = 0; i < n; i++) static_cast<CommandList *>(lists[i])->release_held_resources();
 }
 
 #if defined(__arm64ec__)

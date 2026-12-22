@@ -350,6 +350,8 @@ void STDMETHODCALLTYPE CommandList::CopyTiles(ID3D12Resource *pTiledResource,
   const bool to_tiled = (flags & D3D12_TILE_COPY_FLAG_LINEAR_BUFFER_TO_SWIZZLED_TILED_RESOURCE) != 0;
   const bool to_buf = (flags & D3D12_TILE_COPY_FLAG_SWIZZLED_TILED_RESOURCE_TO_LINEAR_BUFFER) != 0;
   if (!to_tiled && !to_buf) return;
+  hold(tiled);
+  hold(buf);
   constexpr uint64_t kTileBytes = 65536;
 
   if (tiled->is_buffer()) {

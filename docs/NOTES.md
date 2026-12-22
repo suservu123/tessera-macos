@@ -4124,3 +4124,18 @@ Across all 20 iterations per run, default had 353/234/259 low-word mismatches,
 ROV had zero. Both had zero depth mismatches.
 In Expedition 33 (2026-12-22, loaded save, standing still, 1728x1117, on battery, one 50 s run each):
 off 13.2-13.8 fps, on 13.4-13.9 fps, no GPU error, no visible artifact. A correctness change, not a speed one.
+
+### 2026-12-22 — Expedition 33 start hang: objects freed before their list was submitted
+The game froze after its first present in about half of the starts (ROV on or off). `D3D12MTL_FAULT_LOG=1` showed
+SIGSEGV under `Replayer::dispatch_compute` once and under a buffer-to-texture copy another time. AMD's
+`amd_fidelityfx_upscaler_dx12.dll` destroys its context, with pipelines, textures and upload buffers, about 20 ms
+before ExecuteCommandLists replays the list that uses them (9 or more dead handles in every start, fatal only when the
+memory was reused). Wine turns a fault inside a unix call into a longjmp, so `queue_submit`'s lock_guard never unlocked
+and the submission thread then waited for its own lock.
+Fix: `CommandList` holds the pipelines it binds until Reset, and the resources that copies, resolves, clears and
+MetalFX commands name until the list was submitted (from there the backend's graves wait for the GPU). The app's
+reference counts are unchanged. `m4_asyncpso` releases both between recording and submit; the old code crashed 3/3.
+In the game: 7 hangs in 13 starts before, 0 in 12 after.
+Not held: resources reached only through descriptors or GPU addresses.
+The fault log also walks frames on Wine's own syscall stack now. A "STALL: no present for 6 s" line during the first
+10 s of a start is normal loading; a hang is no `fps:` line after 45 s.

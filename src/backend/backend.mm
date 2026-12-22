@@ -9552,12 +9552,15 @@ void fault_log_handler(int sig, siginfo_t *si, void *uc) {
   int nra = 0;
   ras[nra++] = pc;
   ras[nra++] = lr;
-  const uint64_t *fp = (const uint64_t *)((ucontext_t *)uc)->uc_mcontext->__ss.__fp;
-  const uint64_t st_hi = (uint64_t)pthread_get_stackaddr_np(pthread_self());
-  const uint64_t st_lo = st_hi - pthread_get_stacksize_np(pthread_self());
-  for (int i = 0; i < 28 && ((uint64_t)fp & 7) == 0 && (uint64_t)fp >= st_lo && (uint64_t)fp + 16 <= st_hi; i++) {
-    ras[nra++] = fp[1];
-    fp = (const uint64_t *)fp[0];
+  // Wine runs unix calls on its own stack, so probe each frame instead of trusting the pthread's bounds.
+  uint64_t fp = (uint64_t)((ucontext_t *)uc)->uc_mcontext->__ss.__fp;
+  for (int i = 0; i < 28 && fp && !(fp & 7); i++) {
+    uint64_t fr[2];
+    vm_size_t got = 0;
+    if (vm_read_overwrite(mach_task_self(), fp, 16, (vm_address_t)fr, &got) != KERN_SUCCESS || got != 16 || !fr[1]) break;
+    ras[nra++] = fr[1];
+    if (fr[0] <= fp) break;
+    fp = fr[0];
   }
   bool ours = false;
   for (int i = 0; i < nra; i++) {
